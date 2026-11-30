@@ -2641,6 +2641,12 @@ class MoviePilotRepository(context: Context) {
                 mediaYear = media?.str("year") ?: meta?.str("year") ?: "",
                 mediaType = media?.str("type") ?: meta?.str("type") ?: "",
                 seasonEpisode = meta?.str("season_episode") ?: "",
+                downloadType = torrent.str("download_type") ?: "torrent",
+                netdiskPlatform = torrent.str("netdisk_platform") ?: "",
+                shareCode = torrent.str("share_code") ?: "",
+                shareUrl = torrent.str("share_url")
+                    ?: torrent.str("enclosure")?.takeIf { (torrent.str("download_type") ?: "torrent") == "netdisk" }
+                    ?: "",
             )
         }
 

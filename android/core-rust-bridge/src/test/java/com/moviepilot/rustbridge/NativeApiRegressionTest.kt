@@ -1007,6 +1007,33 @@ class NativeApiRegressionTest {
         }
     }
 
+    /** 网盘候选保留平台、分享码与分享链接，PT 候选不写网盘字段。 */
+    @Test fun searchResourcesKeepsNetdiskFields() {
+        ApiFixture().use { api ->
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/search/title")) {
+                    exchange.reply(
+                        200,
+                        """{"success":true,"data":[
+                            {"torrent_info":{"title":"网盘资源","site_name":"CloudSaver","size":0,"download_type":"netdisk","netdisk_platform":"quark","share_code":"abc123","enclosure":"https://pan.quark.cn/s/abc123"}},
+                            {"torrent_info":{"title":"PT 资源","site_name":"站点A","size":1024,"seeders":5}}
+                        ]}""",
+                    )
+                } else exchange.reply(404, "{}")
+            }
+            val repo = repository(); api.login(repo, "a")
+            val items = runBlocking { repo.searchResources("测试") }
+            assertEquals(2, items.size)
+            assertEquals("netdisk", items[0].downloadType)
+            assertEquals("quark", items[0].netdiskPlatform)
+            assertEquals("abc123", items[0].shareCode)
+            assertEquals("https://pan.quark.cn/s/abc123", items[0].shareUrl)
+            assertEquals("torrent", items[1].downloadType)
+            assertEquals("", items[1].netdiskPlatform)
+            assertEquals("", items[1].shareCode)
+        }
+    }
+
     /** 独立内存存储，关闭凭据持久化以避免调用宿主机不存在的 Android Keystore。 */
     private fun repository(): MoviePilotRepository = MoviePilotRepository(MemoryContext.create()).also {
         it.secretStore.keepLogin = false

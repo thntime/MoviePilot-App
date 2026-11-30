@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FilterList
@@ -785,6 +786,9 @@ fun ResourceSearchScreen(
                                         )
                                         Text(item.siteName, color = colors.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
+                                    if (item.netdiskPlatform.isNotBlank()) {
+                                        NativeAdaptiveBadge(netdiskPlatformLabel(item.netdiskPlatform), tint = colors.brand)
+                                    }
                                     if (item.resourcePix.isNotBlank()) NativeAdaptiveBadge(item.resourcePix, tint = colors.info)
                                     if (item.edition.isNotBlank()) NativeAdaptiveBadge(item.edition, tint = colors.textSecondary)
                                     if (item.videoEncode.isNotBlank()) NativeAdaptiveBadge(item.videoEncode, tint = colors.textSecondary)
@@ -819,11 +823,21 @@ fun ResourceSearchScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Icon(Icons.Rounded.Storage, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(13.dp))
-                                            Text(formatBytes(item.size.toDouble()), color = colors.textSecondary, fontSize = 12.sp)
+                                        if (item.downloadType == "netdisk") {
+                                            Icon(Icons.Rounded.Cloud, contentDescription = null, tint = colors.brand, modifier = Modifier.size(13.dp))
+                                            Text(
+                                                item.shareCode.ifBlank { "网盘分享" },
+                                                color = colors.brand,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        } else {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Icon(Icons.Rounded.Storage, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(13.dp))
+                                                Text(formatBytes(item.size.toDouble()), color = colors.textSecondary, fontSize = 12.sp)
+                                            }
+                                            Text("↑ ${group.totalSeeders}", color = colors.success, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                         }
-                                        Text("↑ ${group.totalSeeders}", color = colors.success, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                     Text(item.resourceTeam.ifBlank { item.siteName }, color = colors.textMuted, fontSize = 12.sp)
                                 }
@@ -1758,4 +1772,18 @@ fun formatBytes(bytes: Double): String {
         idx++
     }
     return String.format("%.2f %s", v, units[idx])
+}
+
+/** 网盘平台标识转中文展示名，未知平台直接回显标识。 */
+fun netdiskPlatformLabel(platform: String): String = when (platform.trim().lowercase()) {
+    "quark" -> "夸克"
+    "uc" -> "UC"
+    "pan139" -> "移动云盘"
+    "pan123" -> "123 云盘"
+    "pan115" -> "115"
+    "guangya" -> "光雅"
+    "baidu" -> "百度"
+    "xunlei" -> "迅雷"
+    "tianyi" -> "天翼"
+    else -> platform
 }

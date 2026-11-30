@@ -570,6 +570,14 @@ data class ResourceItemDto(
     val mediaYear: String = "",
     val mediaType: String = "",
     val seasonEpisode: String = "",
+    /** 候选下载类型：torrent 为 PT 种子，netdisk 为网盘分享。 */
+    @SerialName("download_type") val downloadType: String = "torrent",
+    /** 网盘平台标识，例如 quark、uc；PT 条目为空。 */
+    @SerialName("netdisk_platform") val netdiskPlatform: String = "",
+    /** 网盘分享码，界面据此显示可直接打开的分享入口。 */
+    @SerialName("share_code") val shareCode: String = "",
+    /** 网盘分享原始地址；缺分享码时仍可打开。 */
+    @SerialName("share_url") val shareUrl: String = "",
 )
 
 @Serializable
