@@ -10,7 +10,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+SEMVER_RE = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?"
+)
+
+
+def display_version(version: str) -> str:
+    """取平台可接受的三段展示版本，第四段只用于发布标识与排序。"""
+    return ".".join(version.split(".")[:3])
 
 
 def _read_semver_file(path: Path, label: str) -> str:
@@ -49,7 +56,8 @@ def read_platform_versions(root: Path = ROOT) -> tuple[str, str, str, int]:
 
 def version_code_from_semver(version: str, build_number: int) -> int:
     """生成单调递增的 Android/鸿蒙整型版本号（major*1000000 + minor*10000 + patch*100 + build）。"""
-    major, minor, patch = (int(part) for part in version.split("."))
+    parts = [int(part) for part in version.split(".")]
+    major, minor, patch = parts[0], parts[1], parts[2]
     return major * 1_000_000 + minor * 10_000 + patch * 100 + build_number
 
 
@@ -76,7 +84,7 @@ def sync_version(root: Path = ROOT, check: bool = False) -> list[str]:
     ios_yml = root / "ios/project.yml"
     if ios_yml.exists():
         text = ios_yml.read_text(encoding="utf-8")
-        text = re.sub(r"(MARKETING_VERSION:\s*).*", rf"\g<1>{ios_version}", text)
+        text = re.sub(r"(MARKETING_VERSION:\s*).*", rf"\g<1>{display_version(ios_version)}", text)
         text = re.sub(r"(CURRENT_PROJECT_VERSION:\s*).*", rf"\g<1>{build_number}", text)
         apply_or_check(ios_yml, text, check, drifted)
 
@@ -85,7 +93,7 @@ def sync_version(root: Path = ROOT, check: bool = False) -> list[str]:
         pbx_text = ios_pbxproj.read_text(encoding="utf-8")
         pbx_text = re.sub(
             r"(MARKETING_VERSION\s*=\s*)[0-9]+\.[0-9]+\.[0-9]+(;)",
-            rf"\g<1>{ios_version}\2",
+            rf"\g<1>{display_version(ios_version)}\2",
             pbx_text,
         )
         pbx_text = re.sub(
@@ -132,7 +140,7 @@ def sync_version(root: Path = ROOT, check: bool = False) -> list[str]:
         data = json.loads(harmony_app.read_text(encoding="utf-8"))
         data.setdefault("app", {})
         data["app"]["versionCode"] = harmony_version_code
-        data["app"]["versionName"] = harmony_version
+        data["app"]["versionName"] = display_version(harmony_version)
         apply_or_check(harmony_app, json.dumps(data, ensure_ascii=False, indent=2) + "\n", check, drifted)
 
     harmony_root = root / "harmony"
@@ -144,7 +152,7 @@ def sync_version(root: Path = ROOT, check: bool = False) -> list[str]:
             pkg_text = pkg_file.read_text(encoding="utf-8")
             new_pkg_text = re.sub(
                 r'("version"\s*:\s*")[^"]+(")',
-                rf"\g<1>{harmony_version}\2",
+                rf"\g<1>{display_version(harmony_version)}\2",
                 pkg_text,
                 count=1,
             )
@@ -156,7 +164,7 @@ def sync_version(root: Path = ROOT, check: bool = False) -> list[str]:
         cargo_text = cargo_toml.read_text(encoding="utf-8")
         cargo_text = re.sub(
             r'(\[workspace\.package\]\s*\nversion\s*=\s*")[^"]+(")',
-            rf"\g<1>{ios_version}\2",
+            rf"\g<1>{display_version(ios_version)}\2",
             cargo_text,
             count=1,
         )
