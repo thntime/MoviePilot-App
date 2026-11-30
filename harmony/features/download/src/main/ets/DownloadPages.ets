@@ -2,6 +2,7 @@ import {
   RustCoreBridge,
   MoviePilotRepository,
   MpResourceItem,
+  MpNetdiskPreviewFile,
   MpDownloadTask,
   MpSiteItem,
   MpServiceConfig,
@@ -114,6 +115,12 @@ export struct HarmonyResourceSearchPage {
   @State private selectedDownloader: string = '';
   @State private savePath: string = '';
   @State private pushing: boolean = false;
+  @State private showPreviewSheet: boolean = false;
+  @State private previewItem: MpResourceItem | null = null;
+  @State private previewFiles: MpNetdiskPreviewFile[] = [];
+  @State private previewSuggested: string = '';
+  @State private previewError: string = '';
+  @State private previewLoading: boolean = false;
 
   onBack: () => void = () => {};
 
@@ -168,10 +175,37 @@ export struct HarmonyResourceSearchPage {
         this.keyword,
         this.resolvedSearchSiteIds()
       );
-    } catch {
+    } catch (err) {
       this.resources = [];
+      this.notice = err instanceof Error ? err.message : '搜索失败，请稍后重试';
     }
     this.loading = false;
+  }
+
+  /**
+   * 打开网盘分享预览并加载文件清单。
+   *
+   * 失败时把原因写进 previewError，弹窗据此显示无权限或失败原因，不静默成空列表。
+   *
+   * @param item 被预览的网盘资源条目
+   */
+  private async openNetdiskPreview(item: MpResourceItem): Promise<void> {
+    this.previewItem = item;
+    this.previewFiles = [];
+    this.previewSuggested = '';
+    this.previewError = '';
+    this.previewLoading = true;
+    this.showPreviewSheet = true;
+    try {
+      const repo = MoviePilotRepository.shared();
+      const shareUrl = (item.shareUrl ?? '').trim().length > 0 ? (item.shareUrl ?? '') : item.enclosure;
+      const data = await repo.previewNetdiskShare(shareUrl, item.netdiskPlatform ?? '');
+      this.previewFiles = data.files;
+      this.previewSuggested = data.suggestedEpisodeSelection;
+    } catch (err) {
+      this.previewError = err instanceof Error ? err.message : '预览失败';
+    }
+    this.previewLoading = false;
   }
 
   private sortLabel(): string {
@@ -889,6 +923,69 @@ export struct HarmonyResourceSearchPage {
   }
 
   @Builder
+  netdiskPreviewBuilder() {
+    Column({ space: 12 }) {
+      HarmonySheetHeader({
+        title: '预览分享',
+        cancelText: '关闭',
+        onCancel: () => { this.showPreviewSheet = false; }
+      })
+      if (this.previewItem !== null) {
+        Text(this.previewItem.title)
+          .fontSize(13)
+          .fontColor(mpSecondaryText(this.isDark))
+          .maxLines(2)
+          .width('100%')
+      }
+      if (this.previewLoading) {
+        LoadingProgress().width(48).height(48).color(this.accentHex)
+      } else if (this.previewError.length > 0) {
+        Text(this.previewError)
+          .fontSize(13)
+          .fontColor('#FF453A')
+          .width('100%')
+      } else if (this.previewFiles.length === 0) {
+        Text('暂无文件')
+          .fontSize(13)
+          .fontColor(mpSecondaryText(this.isDark))
+      } else {
+        if (this.previewSuggested.length > 0) {
+          Text(`建议集数：${this.previewSuggested}`)
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#BF5AF2')
+            .width('100%')
+        }
+        Text(`共 ${this.previewFiles.length} 个条目`)
+          .fontSize(12)
+          .fontColor(mpSecondaryText(this.isDark))
+          .width('100%')
+        List({ space: 6 }) {
+          ForEach(this.previewFiles, (file: MpNetdiskPreviewFile) => {
+            ListItem() {
+              Row() {
+                Text(file.name)
+                  .fontSize(13)
+                  .fontColor(mpPrimaryText(this.isDark))
+                  .layoutWeight(1)
+                  .maxLines(1)
+                Text(file.isDir ? '目录' : formatByteSize(file.size))
+                  .fontSize(12)
+                  .fontColor(mpSecondaryText(this.isDark))
+              }
+              .width('100%')
+            }
+          }, (file: MpNetdiskPreviewFile) => `${file.fileId}|${file.name}`)
+        }
+        .layoutWeight(1)
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(16)
+  }
+
+  @Builder
   downloadConfirmBuilder() {
     Column({ space: 12 }) {
       HarmonySheetHeader({
@@ -1269,6 +1366,13 @@ export struct HarmonyResourceSearchPage {
                           .fontSize(12)
                           .fontWeight(FontWeight.Bold)
                           .fontColor('#BF5AF2')
+                        Text('预览')
+                          .fontSize(12)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(this.accentHex)
+                          .onClick(() => {
+                            this.openNetdiskPreview(row);
+                          })
                       } else {
                         Text(formatByteSize(row.sizeBytes)).fontSize(12).fontColor(mpPrimaryText(this.isDark))
                         Text(`  ↑ ${row.seeders}`).fontSize(12).fontWeight(FontWeight.Bold).fontColor('#34C759')
@@ -1322,6 +1426,14 @@ export struct HarmonyResourceSearchPage {
         blurStyle: BlurStyle.COMPONENT_REGULAR,
         dragBar: true,
         showClose: false,
+        backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
+      })
+      Blank().width(0).height(0).bindSheet($$this.showPreviewSheet, this.netdiskPreviewBuilder(), {
+        detents: HarmonyAdaptiveLayout.adaptiveSheetDetents(this.windowHeightVp),
+        preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
+        blurStyle: BlurStyle.COMPONENT_REGULAR,
+        dragBar: true,
+        showClose: true,
         backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
       })
       Blank().width(0).height(0).bindSheet($$this.showDownloadSheet, this.downloadConfirmBuilder(), {

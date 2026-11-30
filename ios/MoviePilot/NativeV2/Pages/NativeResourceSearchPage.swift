@@ -72,6 +72,10 @@ struct NativeResourceSearchPage: View {
   @State private var canLoadMore = false
   @State private var selectedForDownload: NativeResourceContext?
   @State private var feedback: NativeResourceFeedback?
+  @State private var previewItem: NativeResourceContext?
+  @State private var previewResult: NativeNetdiskPreview?
+  @State private var previewError: String?
+  @State private var previewLoading = false
   @FocusState private var searchFocused: Bool
 
   /// 初始化站点资源检索页，支持直达上次结果、按外部深链关键字检索或直接浏览站点首页。
@@ -207,6 +211,10 @@ struct NativeResourceSearchPage: View {
     }
     .sheet(isPresented: $showsAllFiltersSheet) {
       NativeResourceAllFiltersSheet(results: results, filter: $filter)
+    }
+    .sheet(item: $previewItem) { item in
+      netdiskPreviewSheet(item)
+        .nativeGlassSheet()
     }
     .sheet(item: $selectedForDownload) { item in
       let siblings = sameSpecSiblings(for: item)
@@ -749,6 +757,10 @@ struct NativeResourceSearchPage: View {
                 systemImage: "link"
               )
               .foregroundStyle(NativeTheme.brand)
+              Button("预览") { previewItem = item }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.plain)
+                .foregroundStyle(NativeTheme.brand)
             } else {
               Label(item.sizeText, systemImage: "internaldrive")
               Label("\(item.torrent.seeders ?? 0)", systemImage: "arrow.up")
@@ -1017,6 +1029,16 @@ struct NativeResourceSearchPage: View {
         endpoint, as: NativeResourceSearchEnvelope.self, requiring: requirement
       ).value
       try Task.checkCancellation()
+      // 后端明确失败时把原因显示出来，不能退化成「没有资源」的空列表。
+      if envelope.success == false {
+        results = []
+        canLoadMore = false
+        loadFailed = true
+        let reason = envelope.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        feedback = NativeResourceFeedback(
+          isError: true, message: reason.isEmpty ? "搜索失败，请稍后重试。" : reason)
+        return
+      }
       results = envelope.items
       canLoadMore = !envelope.items.isEmpty && queryMode != .lastResults
     } catch is CancellationError {
@@ -1027,6 +1049,81 @@ struct NativeResourceSearchPage: View {
         feedback = NativeResourceFeedback(isError: true, message: "检索站点资源失败，请稍后重试。")
       }
     }
+  }
+
+  /// 打开网盘分享预览并加载文件清单；失败时把原因写进弹窗状态，不静默。
+  private func loadPreview(_ item: NativeResourceContext) async {
+    previewLoading = true
+    previewError = nil
+    previewResult = nil
+    defer { previewLoading = false }
+    do {
+      previewResult = try await previewNetdiskShare(item)
+    } catch {
+      previewError = error.localizedDescription
+    }
+  }
+
+  /// 调用 `POST /api/v1/netdisk/share/preview`，account_id 留空由后端使用平台主账号。
+  private func previewNetdiskShare(_ item: NativeResourceContext) async throws -> NativeNetdiskPreview {
+    let direct = (item.torrent.shareURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let fallback = (item.torrent.enclosure ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let shareURL = direct.isEmpty ? fallback : direct
+    guard !shareURL.isEmpty else {
+      throw NSError(
+        domain: "netdisk", code: 1, userInfo: [NSLocalizedDescriptionKey: "缺少分享地址"])
+    }
+    let body = try JSONSerialization.data(withJSONObject: [
+      "url": shareURL,
+      "password": "",
+      "platform": item.torrent.netdiskPlatform ?? "",
+    ])
+    let endpoint = try APIEndpoint(path: ["netdisk", "share", "preview"], method: .post, body: body)
+    let result = try await session.request(endpoint, as: NativeNetdiskPreview.self)
+    return try result.value
+  }
+
+  /// 网盘分享预览弹窗：加载态、错误态、文件清单与建议集数。
+  @ViewBuilder
+  private func netdiskPreviewSheet(_ item: NativeResourceContext) -> some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text("预览分享").font(.headline)
+      Text(item.torrent.title ?? "").font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+      if previewLoading {
+        ProgressView().frame(maxWidth: .infinity).padding(.vertical, 24)
+      } else if let err = previewError {
+        Text(err).font(.footnote).foregroundStyle(NativeTheme.danger).padding(.vertical, 16)
+      } else if let data = previewResult {
+        if !data.suggestedEpisodeSelection.isEmpty {
+          Text("建议集数：\(data.suggestedEpisodeSelection)")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(NativeTheme.brand)
+        }
+        Text("共 \(data.files.count) 个条目").font(.caption).foregroundStyle(.secondary)
+        ScrollView {
+          VStack(spacing: 8) {
+            ForEach(data.files) { file in
+              HStack {
+                Text(file.name).font(.footnote).lineLimit(1)
+                Spacer(minLength: 8)
+                Text(
+                  file.isDir
+                    ? "目录"
+                    : ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file)
+                )
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+              }
+            }
+          }
+        }
+        .frame(maxHeight: 360)
+      } else {
+        Text("暂无文件").font(.footnote).foregroundStyle(.secondary)
+      }
+    }
+    .padding(20)
+    .task { await loadPreview(item) }
   }
 
   /// 分页加载下一页站点资源并按稳定键去重。
@@ -2158,5 +2255,31 @@ private func netdiskPlatformLabel(_ platform: String) -> String {
   case "xunlei": return "迅雷"
   case "tianyi": return "天翼"
   default: return platform
+  }
+}
+
+/// 网盘分享预览中的单个文件或目录。
+private struct NativeNetdiskFile: Decodable, Sendable, Identifiable {
+  let fileId: String
+  let name: String
+  let size: Int
+  let isDir: Bool
+  var id: String { fileId.isEmpty ? name : fileId }
+  private enum CodingKeys: String, CodingKey {
+    case fileId = "file_id"
+    case name, size
+    case isDir = "is_dir"
+  }
+}
+
+/// 网盘分享预览结果：文件清单、后端建议选中的文件与建议集数。
+private struct NativeNetdiskPreview: Decodable, Sendable {
+  let files: [NativeNetdiskFile]
+  let selectedFileIds: [String]
+  let suggestedEpisodeSelection: String
+  private enum CodingKeys: String, CodingKey {
+    case files
+    case selectedFileIds = "selected_file_ids"
+    case suggestedEpisodeSelection = "suggested_episode_selection"
   }
 }

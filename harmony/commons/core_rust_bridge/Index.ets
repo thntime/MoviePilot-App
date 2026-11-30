@@ -83,6 +83,8 @@ export {
   MpSubscribeItem,
   MpSiteItem,
   MpResourceItem,
+  MpNetdiskPreviewFile,
+  MpNetdiskPreview,
   MpDownloadTask,
   MpStorageFile,
   MpTransferHistoryItem,

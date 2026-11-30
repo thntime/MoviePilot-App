@@ -293,6 +293,21 @@ export interface MpResourceItem {
   shareUrl?: string;
 }
 
+/** 网盘分享预览中的单个文件或目录。 */
+export interface MpNetdiskPreviewFile {
+  fileId: string;
+  name: string;
+  size: number;
+  isDir: boolean;
+}
+
+/** 网盘分享预览结果：文件清单、后端建议选中的文件与建议集数。 */
+export interface MpNetdiskPreview {
+  files: MpNetdiskPreviewFile[];
+  selectedFileIds: string[];
+  suggestedEpisodeSelection: string;
+}
+
 export interface MpDownloadTask {
   hash: string;
   title: string;
@@ -3827,6 +3842,60 @@ export class MoviePilotRepository {
       shareCode: strVal(ti, 'share_code'),
       shareUrl: strVal(ti, 'share_url') || (strVal(ti, 'download_type') === 'netdisk' ? strVal(ti, 'enclosure') : ''),
       rawJson: JSON.stringify(r)
+    };
+  }
+
+  /**
+   * 预览网盘分享文件树。
+   *
+   * 调用 `POST /api/v1/netdisk/share/preview`；非超级管理员返回 403 时抛出可读原因，
+   * 界面据此提示无权限而不是显示空列表。
+   *
+   * @param shareUrl 分享原始地址
+   * @param platform 网盘平台标识，空串时由后端按链接识别
+   * @returns 文件清单、后端建议选中的文件与建议集数
+   */
+  async previewNetdiskShare(shareUrl: string, platform: string = ''): Promise<MpNetdiskPreview> {
+    const payload = JSON.stringify({ url: shareUrl, password: '', platform: platform });
+    const resp = await this.postJson(['netdisk', 'share', 'preview'], payload);
+    if (resp.status === 403) {
+      throw new Error('需要管理员权限才能预览分享');
+    }
+    if (resp.status < 200 || resp.status >= 300) {
+      throw new Error(`预览请求失败（HTTP ${resp.status}）`);
+    }
+    const root = asRec(JSON.parse(resp.body) as Object);
+    if (root === null || !boolVal(root, 'success', false)) {
+      const message = root === null ? '' : strVal(root, 'message');
+      throw new Error(message.length > 0 ? message : '预览失败');
+    }
+    const data = asRec(root['data'] as Object);
+    if (data === null) {
+      throw new Error('预览响应缺少数据');
+    }
+    const rawFiles = asArr(data['files'] as Object);
+    const files: MpNetdiskPreviewFile[] = [];
+    for (let i = 0; i < rawFiles.length; i++) {
+      const f = asRec(rawFiles[i]);
+      if (f === null) {
+        continue;
+      }
+      files.push({
+        fileId: strVal(f, 'file_id'),
+        name: strVal(f, 'name'),
+        size: Math.round(numVal(f, 'size', 0)),
+        isDir: boolVal(f, 'is_dir', false),
+      });
+    }
+    const rawSelected = asArr(data['selected_file_ids'] as Object);
+    const selectedFileIds: string[] = [];
+    for (let i = 0; i < rawSelected.length; i++) {
+      selectedFileIds.push(String(rawSelected[i]));
+    }
+    return {
+      files: files,
+      selectedFileIds: selectedFileIds,
+      suggestedEpisodeSelection: strVal(data, 'suggested_episode_selection'),
     };
   }
 
