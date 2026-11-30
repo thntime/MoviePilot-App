@@ -1067,6 +1067,28 @@ class NativeApiRegressionTest {
         }
     }
 
+    /** 搜索失败时记录原因、成功后清空，供界面区分请求失败与空结果。 */
+    @Test fun searchResourcesRecordsFailureMessage() = runBlocking {
+        ApiFixture().use { api ->
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/search/title")) {
+                    exchange.reply(200, """{"success":false,"message":"未搜索到任何资源"}""")
+                } else exchange.reply(404, "{}")
+            }
+            val repo = repository(); api.login(repo, "a")
+            val items = repo.searchResources("测试")
+            assertTrue(items.isEmpty())
+            assertEquals("未搜索到任何资源", repo.lastSearchError)
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/search/title")) {
+                    exchange.reply(200, """{"success":true,"data":[]}""")
+                } else exchange.reply(404, "{}")
+            }
+            repo.searchResources("测试")
+            assertNull(repo.lastSearchError)
+        }
+    }
+
     /** 独立内存存储，关闭凭据持久化以避免调用宿主机不存在的 Android Keystore。 */
     private fun repository(): MoviePilotRepository = MoviePilotRepository(MemoryContext.create()).also {
         it.secretStore.keepLogin = false

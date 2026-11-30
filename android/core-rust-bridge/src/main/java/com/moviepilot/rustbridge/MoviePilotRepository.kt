@@ -2609,6 +2609,10 @@ class MoviePilotRepository(context: Context) {
 
     // ==================== 站点资源（Rust 9 维筛选分组） & 下载 ====================
 
+    /** 最近一次关键词搜索的失败原因；成功后清空，界面据此区分「请求失败」与「确实没有资源」。 */
+    var lastSearchError: String? = null
+        private set
+
     suspend fun searchResources(keyword: String, siteIds: List<Int> = emptyList()): List<ResourceItemDto> {
         fun parseItems(body: String?): List<ResourceItemDto> = extractArray(body).mapNotNull { el ->
             val obj = el.asObj() ?: return@mapNotNull null
@@ -2663,7 +2667,22 @@ class MoviePilotRepository(context: Context) {
         } else {
             val q = mutableListOf("keyword" to keyword)
             if (siteIds.isNotEmpty()) q += "sites" to siteIds.joinToString(",")
-            return parseItems(authedRequest(listOf("search", "title"), query = q).getOrNull()?.body)
+            val resp = authedRequest(listOf("search", "title"), query = q).getOrNull()
+            if (resp == null) {
+                lastSearchError = "搜索请求未发出"
+                return emptyList()
+            }
+            if (resp.status !in 200..299) {
+                lastSearchError = "搜索请求失败（HTTP ${resp.status}）"
+                return emptyList()
+            }
+            val root = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
+            if (root != null && root.bool("success") == false) {
+                lastSearchError = root.str("message")?.takeIf { it.isNotBlank() } ?: "搜索失败"
+                return emptyList()
+            }
+            lastSearchError = null
+            return parseItems(resp.body)
         }
     }
 

@@ -170,6 +170,7 @@ fun ResourceSearchScreen(
 
     var selectedGroupForDownload by remember { mutableStateOf<ResourceGroupDto?>(null) }
     var previewTarget by remember { mutableStateOf<ResourceItemDto?>(null) }
+    var searchError by remember { mutableStateOf<String?>(null) }
     var downloadToast by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     val sortLabels = remember {
@@ -213,6 +214,7 @@ fun ResourceSearchScreen(
             isLoading = true
             val idsList = resolvedSearchSiteIds(mode, customIds)
             val fetched = repository.searchResources(keyword, idsList)
+            searchError = repository.lastSearchError
             rawItems = if (fetched.isNotEmpty() || keyword.isNotBlank() || idsList.isNotEmpty()) {
                 fetched
             } else {
@@ -240,6 +242,7 @@ fun ResourceSearchScreen(
             }
         }
         val fetched = repository.searchResources(keyword, resolvedSearchSiteIds())
+        searchError = repository.lastSearchError
         rawItems = if (fetched.isNotEmpty()) {
             fetched
         } else {
@@ -724,9 +727,20 @@ fun ResourceSearchScreen(
                 Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = margin), contentAlignment = Alignment.TopCenter) {
                     CinematicPanel(padding = 28.dp, showsShadow = false) {
                         Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(38.dp))
-                            Text("暂无匹配的站点资源", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            Text("可输入关键词搜索，或选择具体站点后点击「浏览」查看最新种子。", color = colors.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
+                            val err = searchError
+                            Icon(Icons.Rounded.Search, contentDescription = null, tint = if (err != null) colors.danger else colors.textMuted, modifier = Modifier.size(38.dp))
+                            Text(
+                                if (err != null) "搜索失败" else "暂无匹配的站点资源",
+                                color = if (err != null) colors.danger else colors.textPrimary,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                err ?: "可输入关键词搜索，或选择具体站点后点击「浏览」查看最新种子。",
+                                color = colors.textSecondary,
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center,
+                            )
                         }
                     }
                 }
