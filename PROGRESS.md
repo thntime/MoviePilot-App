@@ -24,3 +24,7 @@
 - [x] 任务 1 iOS：搜索 envelope success=false 时显示后端 message 并置 loadFailed。
 - [x] 任务 1 鸿蒙：runSearch 失败写 notice，不再静默空列表。
 - CI run 46412328493：ssot-and-rust / android / harmony 均 success，iOS 仍在排队（macOS runner 紧张，未验证 iOS 改动）。
+### CI 状态（2026-11-30 20:28）
+
+- run 46417365999：ssot-and-rust / android / harmony 均 success；ios 从 19:56 起持续 queued，未分配 macos-26 运行器，详见 BLOCKED.md。
+- 本机 python tools/sync-all.py --check 通过。
