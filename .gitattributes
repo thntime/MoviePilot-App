@@ -3,3 +3,6 @@ integration/*.patch -whitespace
 
 # plugin-shell 资源按字节哈希校验，禁止换行转换，保证各平台与仓库字节一致。
 shared/plugin-shell/** -text
+android/core-plugin-host/src/main/assets/plugin_shell/** -text
+harmony/entry/src/main/resources/rawfile/plugin_shell/** -text
+ios/MoviePilot/Resources/PluginShell/** -text
