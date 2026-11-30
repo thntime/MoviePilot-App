@@ -34,3 +34,9 @@
 - 用户决定先不管 iOS 的 CI 验证。
 - 最终状态：Android 与鸿蒙的模型、列表展示、预览弹窗、搜索错误提示全部完成且 CI success；iOS 同套代码已提交但未获 CI 验证；sync-all --check 通过。
 - run 46418716574：android / harmony / ssot-and-rust success，ios cancelled。
+### 四段版本改造与重新打包（2026-11-30 23:25）
+
+- 版本体系改为 a.b.c.n：VERSION=2.0.16.1，BUILD_NUMBER=37，versionCode=2001637。
+- sync-version.py 支持四段；iOS MARKETING_VERSION、鸿蒙 versionName、Rust Cargo version 取前三段；Android versionName 保留四段。
+- release.yml tag 正则放开四段；verify-hap.py 与 build-ipa.sh 按前三段比对平台字段。
+- release run 46447882294：prepare / build-android / build-harmony success，build-ios 持续 queued（macOS 运行器配额），publish-release 依赖三端，release 尚未发布。
