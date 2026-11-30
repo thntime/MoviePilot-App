@@ -703,6 +703,9 @@ struct NativeResourceSearchPage: View {
             if let siteName = resolvedSiteName(for: item) {
               NativeAdaptiveBadge(siteName, tint: appearance.accentColor, filled: true)
             }
+            if let platform = item.torrent.netdiskPlatform, !platform.isEmpty {
+              NativeAdaptiveBadge(netdiskPlatformLabel(platform), tint: NativeTheme.brand)
+            }
             if let promo = item.promoBadge {
               NativeAdaptiveBadge(promo, tint: NativeTheme.success)
             }
@@ -740,9 +743,17 @@ struct NativeResourceSearchPage: View {
               .lineLimit(2)
           }
           HStack(spacing: 14) {
-            Label(item.sizeText, systemImage: "internaldrive")
-            Label("\(item.torrent.seeders ?? 0)", systemImage: "arrow.up")
-              .foregroundStyle(NativeTheme.success)
+            if item.torrent.downloadType == "netdisk" {
+              Label(
+                (item.torrent.shareCode?.isEmpty == false) ? (item.torrent.shareCode ?? "") : "网盘分享",
+                systemImage: "link"
+              )
+              .foregroundStyle(NativeTheme.brand)
+            } else {
+              Label(item.sizeText, systemImage: "internaldrive")
+              Label("\(item.torrent.seeders ?? 0)", systemImage: "arrow.up")
+                .foregroundStyle(NativeTheme.success)
+            }
             if let peers = item.torrent.peers, peers > 0 {
               Label("\(peers)", systemImage: "arrow.down")
                 .foregroundStyle(NativeTheme.pink)
@@ -2021,6 +2032,14 @@ private struct NativeTorrentPayload: Codable, Sendable {
   let volumeFactor: String?
   let mediaSource: String?
   let mediaID: String?
+  /// 候选下载类型：torrent 为 PT 种子，netdisk 为网盘分享。
+  let downloadType: String?
+  /// 网盘平台标识，例如 quark、uc。
+  let netdiskPlatform: String?
+  /// 网盘分享码。
+  let shareCode: String?
+  /// 网盘分享原始地址。
+  let shareURL: String?
 
   private enum CodingKeys: String, CodingKey {
     case site, title, description, imdbid, enclosure, size, seeders, peers, grabs, pubdate,
@@ -2041,6 +2060,10 @@ private struct NativeTorrentPayload: Codable, Sendable {
     case volumeFactor = "volume_factor"
     case mediaSource = "media_source"
     case mediaID = "media_id"
+    case downloadType = "download_type"
+    case netdiskPlatform = "netdisk_platform"
+    case shareCode = "share_code"
+    case shareURL = "share_url"
   }
 
   /// 兼容 `/api/v1/search/*` 与 `/api/v1/site/resource/{site_id}` 返回的不同站点字段类型（数字/字符串/布尔混排）。
@@ -2115,5 +2138,25 @@ private struct NativeTorrentPayload: Codable, Sendable {
     volumeFactor = lossyString(.volumeFactor)
     mediaSource = lossyString(.mediaSource)
     mediaID = lossyString(.mediaID)
+    downloadType = lossyString(.downloadType)
+    netdiskPlatform = lossyString(.netdiskPlatform)
+    shareCode = lossyString(.shareCode)
+    shareURL = lossyString(.shareURL)
+  }
+}
+
+/// 网盘平台标识转中文展示名，未知平台直接回显标识。
+private func netdiskPlatformLabel(_ platform: String) -> String {
+  switch platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+  case "quark": return "夸克"
+  case "uc": return "UC"
+  case "pan139": return "移动云盘"
+  case "pan123": return "123 云盘"
+  case "pan115": return "115"
+  case "guangya": return "光雅"
+  case "baidu": return "百度"
+  case "xunlei": return "迅雷"
+  case "tianyi": return "天翼"
+  default: return platform
   }
 }

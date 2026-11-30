@@ -283,6 +283,14 @@ export interface MpResourceItem {
   downloadVolumeFactor?: number;
   uploadVolumeFactor?: number;
   rawJson?: string;
+  /** 候选下载类型：torrent 为 PT 种子，netdisk 为网盘分享。 */
+  downloadType?: string;
+  /** 网盘平台标识，例如 quark、uc。 */
+  netdiskPlatform?: string;
+  /** 网盘分享码。 */
+  shareCode?: string;
+  /** 网盘分享原始地址。 */
+  shareUrl?: string;
 }
 
 export interface MpDownloadTask {
@@ -3814,6 +3822,10 @@ export class MoviePilotRepository {
       labels: labels,
       downloadVolumeFactor: numVal(ti, 'downloadvolumefactor', -1),
       uploadVolumeFactor: numVal(ti, 'uploadvolumefactor', -1),
+      downloadType: strVal(ti, 'download_type', 'torrent'),
+      netdiskPlatform: strVal(ti, 'netdisk_platform'),
+      shareCode: strVal(ti, 'share_code'),
+      shareUrl: strVal(ti, 'share_url') || (strVal(ti, 'download_type') === 'netdisk' ? strVal(ti, 'enclosure') : ''),
       rawJson: JSON.stringify(r)
     };
   }

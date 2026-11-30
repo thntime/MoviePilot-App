@@ -1243,6 +1243,9 @@ export struct HarmonyResourceSearchPage {
                       if (row.volumeFactor.length > 0) {
                         NativeAdaptiveBadge({ text: row.volumeFactor, tintHex: '#34C759' })
                       }
+                      if ((row.netdiskPlatform ?? '').length > 0) {
+                        NativeAdaptiveBadge({ text: netdiskPlatformLabel(row.netdiskPlatform ?? ''), tintHex: '#BF5AF2' })
+                      }
                     }.width('100%')
 
                     Text(row.title)
@@ -1261,10 +1264,17 @@ export struct HarmonyResourceSearchPage {
                     }
 
                     Row() {
-                      Text(formatByteSize(row.sizeBytes)).fontSize(12).fontColor(mpPrimaryText(this.isDark))
-                      Text(`  ↑ ${row.seeders}`).fontSize(12).fontWeight(FontWeight.Bold).fontColor('#34C759')
-                      if (row.peers > 0) {
-                        Text(`  ↓ ${row.peers}`).fontSize(12).fontColor(mpSecondaryText(this.isDark))
+                      if (row.downloadType === 'netdisk') {
+                        Text((row.shareCode ?? '').length > 0 ? row.shareCode : '网盘分享')
+                          .fontSize(12)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor('#BF5AF2')
+                      } else {
+                        Text(formatByteSize(row.sizeBytes)).fontSize(12).fontColor(mpPrimaryText(this.isDark))
+                        Text(`  ↑ ${row.seeders}`).fontSize(12).fontWeight(FontWeight.Bold).fontColor('#34C759')
+                        if (row.peers > 0) {
+                          Text(`  ↓ ${row.peers}`).fontSize(12).fontColor(mpSecondaryText(this.isDark))
+                        }
                       }
                       Blank()
                       Text('推送下载 ›').fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.accentHex)
@@ -1481,5 +1491,21 @@ export struct HarmonyDownloadsPage {
         .layoutWeight(1)
       }
     }.width('100%').height('100%')
+  }
+}
+
+/** 网盘平台标识转中文展示名，未知平台直接回显标识。 */
+function netdiskPlatformLabel(platform: string): string {
+  switch (platform.trim().toLowerCase()) {
+    case 'quark': return '夸克';
+    case 'uc': return 'UC';
+    case 'pan139': return '移动云盘';
+    case 'pan123': return '123 云盘';
+    case 'pan115': return '115';
+    case 'guangya': return '光雅';
+    case 'baidu': return '百度';
+    case 'xunlei': return '迅雷';
+    case 'tianyi': return '天翼';
+    default: return platform;
   }
 }
