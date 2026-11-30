@@ -12,6 +12,8 @@
 
 - [x] 任务 4 CI 启用：ci.yml 从 disabled_manually 恢复；run 46407726129 的 ssot-and-rust / harmony / android 均 success，iOS job 仍在排队。
 - [x] 任务 2 Android：ResourceItemDto 补 download_type/netdisk_platform/share_code/share_url，parseItems 解析，列表显示平台徽章与分享码（网盘条目不再显示 0 B / 0 做种）；新增 searchResourcesKeepsNetdiskFields 回归测试。
-- [ ] 任务 2 iOS / 鸿蒙：模型与列表展示
+- [x] 任务 2 iOS：NativeTorrentPayload 补四字段，卡片显示平台徽章与分享码（share_url 回退 enclosure）。
+- [x] 任务 2 鸿蒙：MpResourceItem 补四字段，DownloadPages 显示平台徽章与分享码。
+- CI run 46410171209：ssot-and-rust / android / harmony 均 success，iOS 仍在排队。
 - [ ] 任务 1 三端错误提示与空结果区分
 - [ ] 任务 3 分享预览（三端）
