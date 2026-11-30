@@ -19,5 +19,8 @@
 - [ ] 任务 1 iOS / 鸿蒙：错误提示与空结果区分
 - CI run 46414232496：ssot-and-rust / android / harmony success，iOS 排队中。
 - [x] 任务 3 Android：新增 previewNetdiskShare（POST /netdisk/share/preview，403 转权限提示）、NetdiskPreviewSheet 弹窗、搜索页预览入口；补两条单测（响应解析、403 提示）。
-- [ ] 任务 3 iOS / 鸿蒙：预览入口与弹窗
+- [x] 任务 3 iOS：NativeNetdiskPreview/File 模型、previewNetdiskShare（POST JSON）、网盘条目「预览」按钮与 sheet 弹窗（加载/错误/文件清单/建议集数）。
+- [x] 任务 3 鸿蒙：MpNetdiskPreview/File、previewNetdiskShare、预览按钮与 bindSheet 弹窗。
+- [x] 任务 1 iOS：搜索 envelope success=false 时显示后端 message 并置 loadFailed。
+- [x] 任务 1 鸿蒙：runSearch 失败写 notice，不再静默空列表。
 - CI run 46412328493：ssot-and-rust / android / harmony 均 success，iOS 仍在排队（macOS runner 紧张，未验证 iOS 改动）。
