@@ -1,2 +1,5 @@
 # 补丁中的单空格上下文行属于统一 diff 格式，保留才能正确应用。
 integration/*.patch -whitespace
+
+# plugin-shell 资源按字节哈希校验，禁止换行转换，保证各平台与仓库字节一致。
+shared/plugin-shell/** -text
