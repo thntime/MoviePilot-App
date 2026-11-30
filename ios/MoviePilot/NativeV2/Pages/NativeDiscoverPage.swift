@@ -115,6 +115,7 @@ struct NativeDiscoverMedia: Identifiable, Hashable {
   let mediaServerItemID: String?
   let mediaServerName: String?
   let mediaServerItemType: String?
+  let watchState: MediaServerWatchState?
 
   /// 后端尚无海报时 posterReference 可为空，卡片显示克制的原生缺图态。
   init(
@@ -123,7 +124,8 @@ struct NativeDiscoverMedia: Identifiable, Hashable {
     identity: NativeMediaIdentity? = nil,
     mediaServerItemID: String? = nil,
     mediaServerName: String? = nil,
-    mediaServerItemType: String? = nil
+    mediaServerItemType: String? = nil,
+    watchState: MediaServerWatchState? = nil
   ) {
     self.id = id
     self.title = title
@@ -135,6 +137,7 @@ struct NativeDiscoverMedia: Identifiable, Hashable {
     self.mediaServerItemID = mediaServerItemID
     self.mediaServerName = mediaServerName
     self.mediaServerItemType = mediaServerItemType
+    self.watchState = watchState
   }
 }
 
@@ -661,9 +664,9 @@ struct NativeDiscoverPage: View {
   private func ambientSurface(progress: CGFloat) -> some View {
     ZStack {
       CinematicBackground()
-      if colorScheme == .dark {
-        Color(red: 10 / 255, green: 10 / 255, blue: 22 / 255)
-          .opacity(max(0, 1 - Double(progress) * 1.15) * 0.55)
+      if colorScheme == .dark && !appearance.pureBlackDark {
+        Color(red: 10 / 255, green: 11 / 255, blue: 18 / 255)
+          .opacity(max(0, 1 - Double(progress) * 1.15) * 0.45)
       }
     }
   }
@@ -688,26 +691,27 @@ struct NativeDiscoverPage: View {
     let fadeBase =
       isLight
       ? NativeTheme.topVeilColor(for: .light, appearance: appearance)
-      : Color(red: 10 / 255, green: 10 / 255, blue: 22 / 255)
+      : (appearance.pureBlackDark
+        ? Color.black : NativeTheme.topVeilColor(for: .dark, appearance: appearance))
     return ZStack(alignment: .bottom) {
       NativeDiscoverHeroBackdropStrip(
         pager: heroPager, items: content.featuredItems, fallbackIndex: selectedFeatureIndex,
         width: width, height: backdropHeight, artwork: artwork
       )
       .blur(radius: blurRadius, opaque: false)
-      // 仅底部多段平滑融底：默认首屏顶部保持 100% 无遮挡，仅在向上滚动后呈现顶部渐变模糊。
+      // 仅底部多段平滑融底：默认首屏顶部保持 100% 无遮挡，中下段适度提前承托确保片名与海报画面层次清晰。
       LinearGradient(
         stops: isLight
           ? [
             .init(color: .clear, location: 0.34),
-            .init(color: fadeBase.opacity(0.56), location: 0.62),
-            .init(color: fadeBase.opacity(0.92), location: 0.82),
+            .init(color: fadeBase.opacity(0.58), location: 0.60),
+            .init(color: fadeBase.opacity(0.92), location: 0.80),
             .init(color: fadeBase, location: 1),
           ]
           : [
-            .init(color: .clear, location: 0.36),
-            .init(color: fadeBase.opacity(0.45), location: 0.64),
-            .init(color: fadeBase.opacity(0.86), location: 0.86),
+            .init(color: .clear, location: 0.34),
+            .init(color: fadeBase.opacity(0.54), location: 0.60),
+            .init(color: fadeBase.opacity(0.90), location: 0.82),
             .init(color: fadeBase, location: 1),
           ], startPoint: .top, endPoint: .bottom
       )
@@ -972,14 +976,29 @@ struct NativeDiscoverPage: View {
                     .aspectRatio(16.0 / 9.0, contentMode: .fill)
                     .frame(width: cardWidth, height: cardWidth * 9.0 / 16.0).clipped()
                   LinearGradient(
-                    colors: [.clear, .black.opacity(0.68)], startPoint: .center, endPoint: .bottom)
+                    colors: [.clear, .black.opacity(0.72)], startPoint: .center, endPoint: .bottom)
                   VStack(alignment: .leading, spacing: 6) {
-                    Text(item.progressLabel)
-                      .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                    HStack(alignment: .bottom, spacing: 8) {
+                      Text(item.progressLabel)
+                        .font(.caption.weight(.semibold)).foregroundStyle(.white)
+                      Spacer(minLength: 4)
+                      Image(systemName: "play.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .offset(x: 0.6)
+                        .frame(width: 24, height: 24)
+                        .background {
+                          Circle()
+                            .fill(.ultraThinMaterial)
+                            .overlay { Circle().fill(Color.black.opacity(0.28)) }
+                            .overlay { Circle().strokeBorder(.white.opacity(0.24), lineWidth: 0.6) }
+                        }
+                        .accessibilityHidden(true)
+                    }
                     GeometryReader { bar in
                       ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.28))
-                        Capsule().fill(.white.opacity(0.92))
+                        Capsule().fill(.white.opacity(0.26))
+                        Capsule().fill(.white.opacity(0.94))
                           .frame(width: bar.size.width * item.normalizedProgress)
                       }
                     }
@@ -1079,6 +1098,7 @@ struct NativeDiscoverPage: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("native-discover-poster-\(item.id)")
+            .accessibilityValue(item.watchState?.accessibilityLabel ?? "")
             .onAppear {
               if rail.hasMore && !loadingRailIDs.contains(rail.id)
                 && index >= max(rail.items.count - 3, 0)
@@ -1164,6 +1184,7 @@ struct NativeDiscoverPage: View {
           type: item.identity?.type,
           enabled: showExistsBadge
         )
+        .overlay(alignment: .topTrailing) { latestWatchBadge(item) }
       Text(item.title)
         .font(.subheadline.weight(.medium))
         .foregroundStyle(.primary.opacity(0.95))
@@ -1200,6 +1221,7 @@ struct NativeDiscoverPage: View {
           type: item.identity?.type,
           enabled: showExistsBadge
         )
+        .overlay(alignment: .topTrailing) { latestWatchBadge(item) }
       Text(item.title)
         .font(.footnote.weight(.medium))
         .foregroundStyle(.primary.opacity(0.95))
@@ -1215,6 +1237,29 @@ struct NativeDiscoverPage: View {
     .multilineTextAlignment(.center)
     .frame(width: posterWidth, alignment: .center)
     .contentShape(Rectangle())
+  }
+
+  /// 最新入库独立展示未看集数或明确看完状态，普通推荐仍使用原有库存角标。
+  @ViewBuilder
+  private func latestWatchBadge(_ item: NativeDiscoverMedia) -> some View {
+    if let state = item.watchState,
+      state.accessibilityLabel != nil
+    {
+      Group {
+        if let count = state.unplayedEpisodeCount, count > 0 {
+          Text(String(count)).font(.system(size: 11, weight: .bold)).monospacedDigit()
+        } else {
+          Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
+        }
+      }
+      .foregroundStyle(.white)
+      .padding(.horizontal, 5)
+      .frame(minWidth: 21, minHeight: 21)
+      .background(Color(red: 0.17, green: 0.78, blue: 0.34), in: Capsule())
+      .overlay { Capsule().strokeBorder(.white.opacity(0.92), lineWidth: 1.4) }
+      .padding(6)
+      .accessibilityHidden(true)
+    }
   }
 
   /// 优先展示简洁年份，缺少年份时才回退展示评分等简短摘要。
@@ -1366,9 +1411,9 @@ struct NativeDiscoverPage: View {
     }
     .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
     .padding(.horizontal, 9)
-    .padding(.vertical, 10)
-    .contentShape(.rect(cornerRadius: CinematicStyle.radius))
-    .background { CinematicPanel(padding: 0) { Color.clear } }
+    .padding(.vertical, 9)
+    .contentShape(.rect(cornerRadius: 18))
+    .background { CinematicPanel(padding: 0, cornerRadius: 18, style: .subtle) { Color.clear } }
   }
 
   /// 区块头部遵循 Cinematic 极简层级：左侧粗标题、右侧单个原生箭头并保留 44pt 触控区。
@@ -1812,7 +1857,7 @@ struct NativeDiscoverLogoBanner: View {
   var textAlignment: TextAlignment = .center
   var fallbackColor: Color? = nil
   @ObservedObject private var mediaLanguageStore = NativeMediaLanguageStore.shared
-  @State private var logoImage: UIImage?
+  @State private var logoImage: NativeImageAsset?
 
   var body: some View {
     let preferredLanguage = mediaLanguageStore.preferredMediaLanguage(for: session)
@@ -1824,7 +1869,7 @@ struct NativeDiscoverLogoBanner: View {
     let verdictKey =
       "\(key)|\(NativeMediaLogoLanguagePolicy.baseLanguageCode(preferredLanguage) ?? preferredLanguage)"
     let cachedVerdict = Self.languageVerdictCache.withLock { $0[verdictKey] }
-    let resolved: UIImage? = {
+    let resolved: NativeImageAsset? = {
       switch decision {
       case .confirmedMismatch:
         return nil
@@ -1838,9 +1883,7 @@ struct NativeDiscoverLogoBanner: View {
 
     return Group {
       if let resolved {
-        Image(uiImage: resolved)
-          .resizable()
-          .scaledToFit()
+        NativeImageView(asset: resolved, contentMode: .fit)
           .frame(maxWidth: maxWidth, maxHeight: maxHeight)
           .shadow(color: .black.opacity(0.55), radius: 12, y: 4)
           .accessibilityLabel(fallbackTitle)
@@ -1875,7 +1918,7 @@ struct NativeDiscoverLogoBanner: View {
         return
       }
 
-      let candidate: UIImage?
+      let candidate: NativeImageAsset?
       if let cached = NativeMediaArtworkCache.shared.memoryImage(for: key) {
         candidate = cached
       } else {
@@ -1917,7 +1960,7 @@ struct NativeDiscoverLogoBanner: View {
         return
       }
 
-      guard let cgImage = candidate.cgImage else { return }
+      guard let cgImage = candidate.firstFrame.cgImage else { return }
       let origLang = originalLanguage
       let accepted = await Task.detached(priority: .userInitiated) {
         Self.verifyLogoMatchesMediaLanguage(

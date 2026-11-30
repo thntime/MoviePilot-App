@@ -93,6 +93,7 @@ export struct HarmonyMediaServerDetailPage {
   @State private activeSeasonIdx: number = 0;
   @State private episodes: MpMediaServerEpisode[] = [];
   @State private loadingEpisodes: boolean = false;
+  @State private updatingPlayedItemId: string = '';
   @State private selectedEpisodeId: string = '';
   @State private fallbackEpisodeSources: MpMediaServerSource[] = [];
   @State private selectedSourceIdx: number = 0;
@@ -252,6 +253,20 @@ export struct HarmonyMediaServerDetailPage {
   private onPlaybackSyncRevisionChanged(): void {
     if (this.playbackSyncRevision > 0 && !this.loading) {
       this.loadAll();
+    }
+  }
+
+  /** 写入确认后广播刷新分集、详情与父级计数，失败时保留原状态。 */
+  private async setEpisodePlayed(ep: MpMediaServerEpisode): Promise<void> {
+    if (this.updatingPlayedItemId.length > 0) { return; }
+    this.updatingPlayedItemId = ep.itemId;
+    const result = await MoviePilotRepository.shared().setMediaServerPlayed(ep.server || this.targetServer(), ep.itemId, !ep.played);
+    this.statusMsg = result.message;
+    this.statusIsError = !result.success;
+    this.updatingPlayedItemId = '';
+    if (result.success) {
+      const revision = AppStorage.get<number>(PLAYBACK_SYNC_REVISION_KEY) ?? 0;
+      AppStorage.setOrCreate<number>(PLAYBACK_SYNC_REVISION_KEY, revision + 1);
     }
   }
 
@@ -1008,18 +1023,17 @@ export struct HarmonyMediaServerDetailPage {
                       .borderRadius({ bottomLeft: 14, bottomRight: 14 })
                       .linearGradient({ angle: 180, colors: [['#00000000', 0], ['#C8000000', 1]] })
 
-                    if (ep.played) {
-                      Stack() {
-                        SymbolGlyph($r('sys.symbol.checkmark'))
-                          .fontSize(11)
-                          .fontColor([Color.White])
-                      }
-                      .width(22)
-                      .height(22)
-                      .borderRadius(11)
-                      .backgroundColor('#E034C759')
-                      .position({ right: 8, top: 8 })
+                    Stack() {
+                      SymbolGlyph($r(ep.played ? 'sys.symbol.checkmark' : 'sys.symbol.play_fill'))
+                        .fontSize(16)
+                        .fontColor([Color.White])
                     }
+                    .width(30)
+                    .height(30)
+                    .borderRadius(15)
+                    .backgroundColor(ep.played ? '#E034C759' : '#80000000')
+                    .position({ right: 8, bottom: 8 })
+                    .accessibilityText(ep.played ? '已播放，再次播放' : '播放')
 
                     Column({ space: 5 }) {
                       Row() {
@@ -1054,7 +1068,7 @@ export struct HarmonyMediaServerDetailPage {
                       }
                     }
                     .width(228)
-                    .padding({ left: 8, right: 8, bottom: 8 })
+                    .padding({ left: 8, right: 44, bottom: 8 })
 
                     if (this.selectedEpisodeId === ep.itemId) {
                       Column()
@@ -1074,6 +1088,15 @@ export struct HarmonyMediaServerDetailPage {
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .width(228)
+
+                  Button(this.updatingPlayedItemId === ep.itemId ? '正在保存…' : ep.played ? '已播放 · 取消' : ep.playedKnown === false ? '状态未知 · 标记已播放' : '未播放 · 标记已播放')
+                    .fontSize(11)
+                    .fontColor(ep.played ? '#34C759' : mpSecondaryText(this.isDark))
+                    .backgroundColor(Color.Transparent)
+                    .padding(0)
+                    .height(28)
+                    .enabled(this.updatingPlayedItemId.length === 0)
+                    .onClick(() => this.setEpisodePlayed(ep))
 
                   if (ep.overview.length > 0 || ep.premiereDate.length > 0) {
                     Text(ep.overview.length > 0 ? ep.overview : ep.premiereDate)
@@ -1617,56 +1640,51 @@ export struct HarmonyMediaServerDetailPage {
               showStreamCards: true
             })
           } else {
-            // 3. 剧情简介与类型标签
+            // 3. 剧情简介与类型标签（与影视详情页保持裸排样式）
             if ((this.detail && (this.detail.overview.length > 0 || this.detail.genres.length > 0)) || this.item.overview.length > 0) {
-              Column() {
-                CinematicPanel({ panelPadding: 16, cornerRadius: 18 }) {
-                  Column({ space: 10 }) {
-                    Row() {
-                      Text('剧情简介')
-                        .fontSize(16)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(mpPrimaryText(this.isDark))
-                        .layoutWeight(1)
-                      if (((this.detail ? this.detail.overview : this.item.overview) || '').length > 68) {
-                        Text(this.overviewExpanded ? '收起 ▴' : '展开 ▾')
-                          .fontSize(12.5)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(this.accentHex)
-                          .onClick(() => { this.overviewExpanded = !this.overviewExpanded; })
-                      }
-                    }
-                    .width('100%')
-
-                    if ((this.detail ? this.detail.overview : this.item.overview).length > 0) {
-                      Text(this.detail ? this.detail.overview : this.item.overview)
-                        .fontSize(14)
-                        .fontColor(mpSecondaryText(this.isDark))
-                        .lineHeight(22)
-                        .maxLines(this.overviewExpanded ? 99 : 3)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .width('100%')
-                        .onClick(() => {
-                          if (((this.detail ? this.detail.overview : this.item.overview) || '').length > 68) {
-                            this.overviewExpanded = !this.overviewExpanded;
-                          }
-                        })
-                    }
-
-                    if (this.detail && this.detail.genres.length > 0) {
-                      Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                        ForEach(this.detail.genres, (g: string) => {
-                          NativeAdaptiveBadge({ text: g })
-                        }, (g: string) => `ms_genre_${g}`)
-                      }
-                    }
+              Column({ space: 8 }) {
+                Row() {
+                  Text('剧情简介')
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(mpPrimaryText(this.isDark))
+                    .layoutWeight(1)
+                  if (((this.detail ? this.detail.overview : this.item.overview) || '').length > 68) {
+                    Text(this.overviewExpanded ? '收起' : '展开全部')
+                      .fontSize(12.5)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.accentHex)
+                      .onClick(() => { this.overviewExpanded = !this.overviewExpanded; })
                   }
-                  .alignItems(HorizontalAlign.Start)
-                  .width('100%')
+                }
+                .width('100%')
+
+                if ((this.detail ? this.detail.overview : this.item.overview).length > 0) {
+                  Text(this.detail ? this.detail.overview : this.item.overview)
+                    .fontSize(14)
+                    .fontColor(mpSecondaryText(this.isDark))
+                    .lineHeight(22)
+                    .maxLines(this.overviewExpanded ? 99 : 4)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
+                    .onClick(() => {
+                      if (((this.detail ? this.detail.overview : this.item.overview) || '').length > 68) {
+                        this.overviewExpanded = !this.overviewExpanded;
+                      }
+                    })
+                }
+
+                if (this.detail && this.detail.genres.length > 0) {
+                  Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
+                    ForEach(this.detail.genres, (g: string) => {
+                      NativeAdaptiveBadge({ text: g })
+                    }, (g: string) => `ms_genre_${g}`)
+                  }
                 }
               }
+              .alignItems(HorizontalAlign.Start)
               .width('100%')
-              .padding({ left: 16, right: 16 })
+              .padding({ left: 18, right: 18, top: 2, bottom: 2 })
             }
 
             // 4. 剧集列表（16:9 横版剧照横滑）或音乐专辑曲目单

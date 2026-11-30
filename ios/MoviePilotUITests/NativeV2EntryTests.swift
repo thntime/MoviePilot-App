@@ -4,7 +4,8 @@ import XCTest
 /// API-only 服务通过真实按钮验收原生入口，不启动前端或借用网页登录结果。
 @MainActor
 final class NativeV2EntryTests: XCTestCase {
-  private let base = "http://127.0.0.1:5330/"
+  private let base =
+    ProcessInfo.processInfo.environment["MOVIEPILOT_NATIVE_V2_BASE"] ?? "http://127.0.0.1:5330/"
   private let arguments = [
     "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
     "-nativeV2.appearance.animateBackground", "NO",
@@ -799,6 +800,11 @@ final class NativeV2EntryTests: XCTestCase {
     openOverflowItem("native-overflow-plugin-market", app: app)
     XCTAssertTrue(app.scrollViews["native-plugin-market-scroll"].waitForExistence(timeout: 15))
 
+    if ProcessInfo.processInfo.environment["MOVIEPILOT_NATIVE_V2_LIVE_SCOPE"] == "dropdowns" {
+      try await verifyLiveVuePluginDropdowns(app)
+      return
+    }
+
     let signInCard = app.descendants(matching: .any)[
       "native-installed-card-AutoSignIn"
     ].firstMatch
@@ -874,6 +880,63 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertTrue(app.scrollViews["native-plugin-market-scroll"].waitForExistence(timeout: 12))
   }
 
+  /// 在真实订阅助手中展开多选及单选菜单并取图，不选择选项或保存服务端配置。
+  private func verifyLiveVuePluginDropdowns(_ app: XCUIApplication) async throws {
+    continueAfterFailure = false
+    let plugin = app.descendants(matching: .any)[
+      "native-installed-card-SubscribeAssistantEnhanced"
+    ].firstMatch
+    reveal(plugin, app: app)
+    XCTAssertTrue(plugin.waitForExistence(timeout: 12))
+    tap(plugin, app: app)
+    XCTAssertTrue(
+      app.descendants(matching: .any)["native-vue-local-runtime-ready"].waitForExistence(
+        timeout: 30))
+    // iOS 将图标分组入口映射为 Other，而不是浏览器中的 button。
+    let groups = app.otherElements["选择配置分组"].firstMatch
+    XCTAssertTrue(groups.waitForExistence(timeout: 10))
+    tap(groups, app: app)
+    let completion = app.staticTexts["订阅补全"].firstMatch
+    XCTAssertTrue(completion.waitForExistence(timeout: 8))
+    tap(completion, app: app)
+
+    try tapLivePluginDropdown("暂停订阅补搜场景", app: app)
+    // iOS 未向 XCTest 暴露 Teleport 选项；等待动画结束后通过实际画面验收菜单内容和材质。
+    try await Task.sleep(nanoseconds: 800_000_000)
+    capture("native-v2-live-plugin-dropdown-multiselect")
+
+    tap(app.staticTexts["2. 暂停订阅补搜"], app: app)
+    try tapLivePluginDropdown("补搜间隔（小时）", app: app)
+    try await Task.sleep(nanoseconds: 800_000_000)
+    capture("native-v2-live-plugin-dropdown-select")
+
+    tap(app.staticTexts["2. 暂停订阅补搜"], app: app)
+    // 关闭入口属于 WebView 页头，不使用后台原生列表的滚动视口判断其可见性。
+    let close = app.webViews.firstMatch.buttons["关闭"].firstMatch
+    XCTAssertTrue(close.waitForExistence(timeout: 5))
+    XCTAssertTrue(close.isHittable)
+    close.tap()
+    XCTAssertTrue(app.scrollViews["native-plugin-market-scroll"].waitForExistence(timeout: 10))
+  }
+
+  /// WKWebView 将只读选择框暴露为带 value 的 Other；按同一行标签与实际命中区域关联控件。
+  private func tapLivePluginDropdown(_ title: String, app: XCUIApplication) throws {
+    let label = app.staticTexts[title].firstMatch
+    XCTAssertTrue(label.waitForExistence(timeout: 8))
+    reveal(label, app: app)
+    let labelFrame = label.frame
+    let candidates = app.otherElements.matching(NSPredicate(format: "value != nil AND value != ''"))
+      .allElementsBoundByIndex
+    let control = try XCTUnwrap(
+      candidates.first { element in
+        let frame = element.frame
+        return frame.minX >= labelFrame.maxX - 4
+          && abs(frame.midY - labelFrame.midY) < 12
+          && frame.height <= 44 && element.isHittable
+      })
+    tap(control, app: app)
+  }
+
   /// 从隔离的一次性输入通道接收真实凭据，只保存在当前 UI 测试进程的内存。
   private func readLiveBackendInput() async throws -> LiveBackendInput {
     let environment = ProcessInfo.processInfo.environment
@@ -888,6 +951,71 @@ final class NativeV2EntryTests: XCTestCase {
       throw XCTSkip("一次性本机输入已由另一项验收消费。")
     }
     return try JSONDecoder().decode(LiveBackendInput.self, from: data)
+  }
+
+  /// 用真实 AgentPets 的舞台与渲染器验证弹窗往返；运行脚本负责恢复原有服务端选择。
+  func testLiveAgentPetRestoresAfterDialogs() async throws {
+    let input = try await readLiveBackendInput()
+    let backend = try XCTUnwrap(URLComponents(string: input.backendURL))
+    XCTAssertEqual(backend.scheme, "http")
+    XCTAssertEqual(backend.host, "127.0.0.1")
+    let app = XCUIApplication()
+    defer { app.terminate() }
+    app.launchArguments =
+      arguments + [
+        "-moviepilot.instance.selected.v1", "", "-nativeV2.showFloatingAssistant", "YES",
+      ]
+    app.launch()
+    let address = app.textFields["native-v2-address"]
+    XCTAssertTrue(address.waitForExistence(timeout: 15))
+    address.tap()
+    let clear = app.buttons["native-v2-clear-address"]
+    if clear.exists { clear.tap() }
+    address.typeText(input.backendURL + "\n")
+    let username = app.textFields["native-v2-username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 15))
+    username.tap()
+    username.typeText(input.username + "\n")
+    app.secureTextFields["native-v2-password"].typeText(input.password + "\n")
+    dismissKeyboard(app)
+    if app.switches["native-v2-remember-session"].value as? String == "1" {
+      toggle("native-v2-remember-session", to: false, app: app)
+    }
+    tap(app.buttons["native-v2-login"], app: app)
+    XCTAssertTrue(tabButton("发现", app: app).waitForExistence(timeout: 30))
+
+    for name in ["放映猫", "小映"] {
+      let current = app.buttons["native-agent-plugin-pet-stage"]
+      let renderer = app.buttons["native-agent-plugin-pet-renderer"]
+      if renderer.exists {
+        renderer.tap()
+      } else {
+        XCTAssertTrue(current.waitForExistence(timeout: 25), "真实助手必须挂载完成")
+        current.tap()
+      }
+      let picker = app.buttons["native-agent-pet-picker"]
+      XCTAssertTrue(picker.waitForExistence(timeout: 10))
+      picker.tap()
+      let option = app.buttons["native-agent-pet-option-\(name)"]
+      XCTAssertTrue(option.waitForExistence(timeout: 10))
+      tap(option, app: app)
+      app.buttons["保存"].tap()
+      let close = app.buttons["native-agent-sheet-close"]
+      XCTAssertTrue(close.waitForExistence(timeout: 10))
+      close.tap()
+      for _ in 0..<2 {
+        let avatar = name == "放映猫" ? renderer : app.buttons["native-agent-plugin-pet-stage"]
+        XCTAssertTrue(avatar.waitForExistence(timeout: 20))
+        let restored = XCTNSPredicateExpectation(
+          predicate: NSPredicate(format: "hittable == true"), object: avatar)
+        let result = await XCTWaiter.fulfillment(of: [restored], timeout: 10)
+        XCTAssertEqual(result, .completed, "真实助手关闭弹窗后应恢复显示和点击：\(avatar.value ?? "")")
+        XCTAssertFalse(app.buttons["native-agent-floating-mascot"].exists)
+        avatar.tap()
+        XCTAssertTrue(close.waitForExistence(timeout: 10))
+        close.tap()
+      }
+    }
   }
 
   /// 从发现栏打开全部、加载下一页并进入选中作品；图片只由当前服务代理。
@@ -1578,6 +1706,125 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
+  /// 验证内置助手闲置时实际移到屏幕边缘，关闭聊天后仍能再次贴边并响应点击。
+  func testBuiltinAgentPetDocksAndRestoresAfterDialogs() async throws {
+    let app = try await signInToNativeBusiness(extra: [
+      "-nativeV2.showFloatingAssistant", "YES", "-nativeV2.mascot.x", "0.98",
+    ])
+    defer { app.terminate() }
+    let mascot = app.buttons["native-agent-floating-mascot"]
+    XCTAssertTrue(mascot.waitForExistence(timeout: 10))
+    for _ in 0..<2 {
+      let deadline = Date().addingTimeInterval(10)
+      while Date() < deadline {
+        if mascot.frame.midX > app.frame.maxX - 32 { break }
+        try await Task.sleep(for: .milliseconds(300))
+      }
+      XCTAssertGreaterThan(
+        mascot.frame.midX, app.frame.maxX - 32,
+        "主场景活跃时应启动贴边计时，将部分身体移到屏幕外")
+      XCTAssertTrue(mascot.isHittable, "贴边后露出的部分仍应可点击")
+      mascot.tap()
+      let close = app.buttons["native-agent-sheet-close"]
+      XCTAssertTrue(close.waitForExistence(timeout: 8))
+      close.tap()
+      XCTAssertTrue(mascot.waitForExistence(timeout: 8))
+    }
+  }
+
+  /// 验证真实插件渲染器与全屏舞台在选择、聊天弹窗和主标签往返后恢复显示及交互。
+  func testAgentPetRestoresAfterPickerDismissal() async throws {
+    let app = try await signInToNativeBusiness(extra: ["-nativeV2.showFloatingAssistant", "YES"])
+    defer { app.terminate() }
+    try await configure("a", mode: "pet-cookie-refresh-once")
+    let sourceRequestsBefore = try await stats()["a"]?["GET api/v1/media/source"] ?? 0
+    let mascot = app.buttons["native-agent-floating-mascot"]
+    XCTAssertTrue(mascot.waitForExistence(timeout: 10))
+    openMascotPetPicker(mascot, app: app)
+    app.buttons["取消"].tap()
+    XCTAssertTrue(mascot.waitForExistence(timeout: 10))
+    XCTAssertTrue(mascot.isHittable, "取消形象弹窗后，助手应恢复显示和交互")
+
+    openMascotPetPicker(mascot, app: app)
+    tap(app.buttons["native-agent-pet-option-测试渲染助手"], app: app)
+    app.buttons["保存"].tap()
+    let renderer = app.buttons["native-agent-plugin-pet-renderer"]
+    XCTAssertTrue(renderer.waitForExistence(timeout: 15))
+    let initialReady = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "hittable == true"), object: renderer)
+    let initialResult = await XCTWaiter.fulfillment(of: [initialReady], timeout: 10)
+    XCTAssertEqual(
+      initialResult, .completed,
+      "保存形象后应恢复交互：\(renderer.value ?? "无状态")")
+    XCTAssertFalse(mascot.exists, "有效的插件入口应实际挂载，不能回退到内置形象冒充成功")
+    for _ in 0..<2 {
+      renderer.tap()
+      XCTAssertTrue(app.buttons["native-agent-sheet-close"].waitForExistence(timeout: 8))
+      app.buttons["native-agent-sheet-close"].tap()
+      XCTAssertTrue(renderer.waitForExistence(timeout: 8))
+      let restored = XCTNSPredicateExpectation(
+        predicate: NSPredicate(format: "hittable == true"), object: renderer)
+      let result = await XCTWaiter.fulfillment(of: [restored], timeout: 8)
+      if result != .completed {
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let hierarchy = XCTAttachment(string: app.debugDescription)
+        hierarchy.lifetime = .keepAlways
+        add(hierarchy)
+      }
+      XCTAssertEqual(
+        result, .completed,
+        "关闭聊天弹窗后，插件形象应恢复交互：\(renderer.value ?? "无状态") frame=\(renderer.frame)")
+    }
+
+    tap(tabButton("我的", app: app), app: app)
+    XCTAssertTrue(renderer.waitForExistence(timeout: 8))
+    tap(tabButton("发现", app: app), app: app)
+    XCTAssertTrue(renderer.waitForExistence(timeout: 8))
+
+    tap(renderer, app: app)
+    XCTAssertTrue(app.buttons["native-agent-pet-picker"].waitForExistence(timeout: 8))
+    app.buttons["native-agent-pet-picker"].tap()
+    tap(app.buttons["native-agent-pet-option-测试舞台助手"], app: app)
+    app.buttons["保存"].tap()
+    XCTAssertTrue(app.buttons["native-agent-sheet-close"].waitForExistence(timeout: 8))
+    app.buttons["native-agent-sheet-close"].tap()
+    let stage = app.buttons["native-agent-plugin-pet-stage"]
+    for _ in 0..<2 {
+      XCTAssertTrue(stage.waitForExistence(timeout: 15))
+      XCTAssertTrue(stage.isHittable, "关闭形象选择或聊天弹窗后，全屏舞台应恢复显示")
+      tap(stage, app: app)
+      XCTAssertTrue(app.buttons["native-agent-sheet-close"].waitForExistence(timeout: 8))
+      app.buttons["native-agent-sheet-close"].tap()
+    }
+    XCTAssertTrue(stage.waitForExistence(timeout: 8))
+    XCTAssertTrue(stage.isHittable)
+    XCTAssertFalse(mascot.exists)
+
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/user/config/AgentPet"], 2)
+    XCTAssertEqual(counts["a"]?["pet-resource-first-401"], 1)
+    XCTAssertEqual(
+      counts["a"]?["GET api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js"], 2)
+    XCTAssertGreaterThan(counts["a"]?["GET api/v1/media/source"] ?? 0, sourceRequestsBefore)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 系统密码保存提示可能晚于长按出现；关闭该提示后重新展开菜单，避免滚动不存在的菜单项。
+  private func openMascotPetPicker(_ mascot: XCUIElement, app: XCUIApplication) {
+    _ = dismissSystemPasswordSavePromptIfPresent(app)
+    mascot.press(forDuration: 1)
+    if dismissSystemPasswordSavePromptIfPresent(app) {
+      mascot.press(forDuration: 1)
+    }
+    let action = app.buttons["更换助手形象"]
+    XCTAssertTrue(action.waitForExistence(timeout: 8))
+    guard action.exists else { return }
+    action.tap()
+    XCTAssertTrue(app.navigationBars["更换助手形象"].waitForExistence(timeout: 8))
+  }
+
   /// P6.5：验证原生智能助手 SSE 流式回复解析、工具调用摘要与历史会话读取，零 WebView。
   func testNativeAgentChatStreamAndSessionHistory() async throws {
     let app = try await signInToNativeBusiness()
@@ -1630,6 +1877,160 @@ final class NativeV2EntryTests: XCTestCase {
     let counts = try await stats()
     XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
     XCTAssertEqual(counts["a"]?["GET api/v1/message/agent/sessions/sess-1"], beforeOpen + 1)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 最新入库真实未看集数、已看完与未知各自显示，刷新后采用新的用户状态。
+  func testNativeLatestWatchBadgesRefresh() async throws {
+    let app = try await signInToNativeBusiness(mode: "watch-state")
+    defer { app.terminate() }
+    let pending = app.descendants(matching: .any)["native-discover-poster-latest|Emby|series-100"]
+      .firstMatch
+    reveal(pending, app: app)
+    XCTAssertTrue(pending.waitForExistence(timeout: 12))
+    XCTAssertEqual(pending.value as? String, "还有 8 集未看")
+    let done = app.descendants(matching: .any)["native-discover-poster-latest|Emby|done"].firstMatch
+    XCTAssertTrue(done.exists)
+    XCTAssertEqual(done.value as? String, "已看完")
+    let unknown = app.descendants(matching: .any)["native-discover-poster-latest|Emby|unknown"]
+      .firstMatch
+    XCTAssertTrue(unknown.exists)
+    XCTAssertEqual(unknown.value as? String ?? "", "")
+    capture("native-latest-watch-badges")
+    let before = try await stats()["a"]?["GET api/v1/mediaserver/latest"] ?? 0
+    try await configure("a", mode: "watch-state-refreshed")
+    // 通过现有模块保存流程强制刷新同一发现页，验证已有卡片的状态替换与实际网络请求。
+    let manage = app.buttons["native-discover-manage-modules"]
+    reveal(manage, app: app)
+    tap(manage, app: app)
+    XCTAssertTrue(app.buttons["native-modules-save"].waitForExistence(timeout: 8))
+    toggle("native-module-toggle-doubanShowing", to: true, app: app)
+    tap(app.buttons["native-modules-save"], app: app)
+    XCTAssertTrue(app.buttons["native-discover-more-豆瓣热映"].waitForExistence(timeout: 12))
+    reveal(pending, app: app)
+    let updated = NSPredicate(format: "value == %@", "还有 7 集未看")
+    await fulfillment(of: [expectation(for: updated, evaluatedWith: pending)], timeout: 12)
+    let after = try await stats()
+    XCTAssertGreaterThan(after["a"]?["GET api/v1/mediaserver/latest"] ?? 0, before)
+    XCTAssertEqual(after["unexpected"], [:])
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 从发现页进入媒体库，验证整剧、单季、已看完与未知角标，并通过下拉刷新采用新计数。
+  func testNativeLibraryWatchBadgesRefresh() async throws {
+    let app = try await signInToNativeBusiness(mode: "watch-state")
+    defer { app.terminate() }
+    let library = app.descendants(matching: .any)["native-discover-provider-library|lib-tv"].firstMatch
+    reveal(library, app: app)
+    XCTAssertTrue(library.waitForExistence(timeout: 12))
+    tap(library, app: app)
+    let pending = app.descendants(matching: .any)["native-mediaserver-item-series-100"].firstMatch
+    XCTAssertTrue(pending.waitForExistence(timeout: 12))
+    XCTAssertEqual(pending.value as? String, "还有 8 集未看")
+    let season = app.descendants(matching: .any)["native-mediaserver-item-season-pending"].firstMatch
+    XCTAssertEqual(season.value as? String, "还有 3 集未看")
+    let done = app.descendants(matching: .any)["native-mediaserver-item-done"].firstMatch
+    XCTAssertEqual(done.value as? String, "已看完")
+    let unknown = app.descendants(matching: .any)["native-mediaserver-item-unknown"].firstMatch
+    XCTAssertEqual(unknown.value as? String ?? "", "")
+    capture("native-library-watch-badges")
+    let before = try await stats()["a"]?["GET api/v1/mediaserver/browse"] ?? 0
+    try await configure("a", mode: "watch-state-refreshed")
+    app.scrollViews.firstMatch.swipeDown()
+    let updated = NSPredicate(format: "value == %@", "还有 7 集未看")
+    await fulfillment(of: [expectation(for: updated, evaluatedWith: pending)], timeout: 12)
+    let after = try await stats()
+    XCTAssertGreaterThan(after["a"]?["GET api/v1/mediaserver/browse"] ?? 0, before)
+    XCTAssertEqual(after["unexpected"], [:])
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 从真实插件页读取 GIF/APNG/WebP 像素变化，离开并返回后保持播放且不重复请求。
+  func testNativeAnimatedImagesKeepPlayingAfterReturn() async throws {
+    let app = try await signInToNativeBusiness(mode: "animated-images")
+    defer { app.terminate() }
+    openOverflowItem("native-overflow-plugin-market", app: app)
+    let plugin = app.descendants(matching: .any)["native-installed-card-DemoPlugin"].firstMatch
+    XCTAssertTrue(plugin.waitForExistence(timeout: 12))
+    tap(plugin, app: app)
+    for label in ["GIF", "APNG", "WebP"] {
+      let tile = app.descendants(matching: .any)["native-plugin-image-\(label)"].firstMatch
+      reveal(tile, app: app)
+      XCTAssertTrue(tile.waitForExistence(timeout: 10))
+      try await assertAnimatedPixels(tile)
+    }
+    let png = app.descendants(matching: .any)["native-plugin-image-PNG"].firstMatch
+    reveal(png, app: app)
+    XCTAssertTrue(png.waitForExistence(timeout: 10))
+    XCTAssertEqual(try imageColor(png.screenshot().image), "red")
+    app.navigationBars.buttons.element(boundBy: 0).tap()
+    XCTAssertTrue(plugin.waitForExistence(timeout: 10))
+    tap(plugin, app: app)
+    let gif = app.descendants(matching: .any)["native-plugin-image-GIF"].firstMatch
+    reveal(gif, app: app)
+    try await assertAnimatedPixels(gif)
+    let counts = try await stats()
+    for name in ["two-frames.gif", "two-frames.png", "two-frames.webp", "static.png"] {
+      XCTAssertEqual(counts["a"]?["image:\(name)"], 1)
+    }
+    XCTAssertNil(counts["a"]?["image-auth-rejected"])
+  }
+
+  /// 比较显示像素而非播放器内部状态，确保图片确实呈现了两帧。
+  private func assertAnimatedPixels(_ tile: XCUIElement) async throws {
+    var colors = Set<String>()
+    for _ in 0..<16 {
+      colors.insert(try imageColor(tile.screenshot().image))
+      if colors.contains("red") && colors.contains("blue") { return }
+      try await Task.sleep(for: .milliseconds(83))
+    }
+    XCTFail("动图没有显示两种帧颜色：\(colors)")
+  }
+
+  /// 在独立 RGBA 上下文采样图片中心，避免截图编码或屏幕缩放影响比较。
+  private func imageColor(_ image: UIImage) throws -> String {
+    let cgImage = try XCTUnwrap(image.cgImage)
+    var pixel = [UInt8](repeating: 0, count: 4)
+    let color = try pixel.withUnsafeMutableBytes { bytes -> String in
+      let context = try XCTUnwrap(
+        CGContext(
+          data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+          space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+      context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+      let channels = bytes.bindMemory(to: UInt8.self)
+      if channels[0] > 140 && channels[2] < 100 { return "red" }
+      if channels[2] > 140 && channels[0] < 100 { return "blue" }
+      return "other"
+    }
+    return color
+  }
+
+  /// 验证告警子组件中的百分比、属性别名和重叠进度条在原生数据页完整呈现。
+  func testNativePluginNestedProgressBars() async throws {
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openOverflowItem("native-overflow-plugin-market", app: app)
+    let plugin = app.descendants(matching: .any)["native-installed-card-DemoPlugin"].firstMatch
+    XCTAssertTrue(plugin.waitForExistence(timeout: 10))
+    tap(plugin, app: app)
+    XCTAssertTrue(app.staticTexts["进度适配回归"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["嵌套进度条"].exists)
+    let bars = app.otherElements.matching(
+      NSPredicate(format: "identifier BEGINSWITH %@", "native-plugin-progress-"))
+    XCTAssertTrue(bars.firstMatch.waitForExistence(timeout: 8))
+    XCTAssertEqual(bars.count, 3)
+    let values = bars.allElementsBoundByIndex.compactMap { $0.value as? String }.sorted()
+    XCTAssertEqual(values, ["1%", "100%", "42%"])
+    let overlaid = bars.allElementsBoundByIndex.filter { ($0.value as? String) != "1%" }
+    XCTAssertEqual(overlaid.count, 2)
+    if overlaid.count == 2 {
+      XCTAssertEqual(overlaid[0].frame.minY, overlaid[1].frame.minY, accuracy: 1)
+      XCTAssertEqual(overlaid[0].frame.height, 10, accuracy: 1)
+    }
+    XCTAssertEqual(app.webViews.count, 0)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["GET api/v1/plugin/page/DemoPlugin"], 1)
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
@@ -1763,14 +2164,15 @@ final class NativeV2EntryTests: XCTestCase {
     tap(tabButton("更多", app: app), app: app)
     XCTAssertFalse(app.descendants(matching: .any)["native-overflow-user-header"].exists)
 
+    // 一级主标签页保留浮动智能助手形象，推入二级页面后自动隐藏避免遮挡正文与操作按钮
+    XCTAssertTrue(app.buttons["native-agent-floating-mascot"].waitForExistence(timeout: 8))
+
     // 通过「更多」右上角齿轮按钮推入「设置」中心，验证站点/用户双卡、站点范围、目录/刮削保存/网络诊断
     openSettingsHub(app: app)
     XCTAssertTrue(app.buttons["native-workspace-sites"].waitForExistence(timeout: 10))
     let usersEntry = app.buttons["native-workspace-users"]
     XCTAssertTrue(usersEntry.exists)
-
-    // 验证浮动智能助手形象存在
-    XCTAssertTrue(app.buttons["native-agent-floating-mascot"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.buttons["native-agent-floating-mascot"].exists)
 
     // 先进入顶部的「用户管理」验证右上角已有新增按钮时右下角统一保持「搜索」，并通过长按菜单编辑用户权限
     tap(usersEntry, app: app)
@@ -2041,7 +2443,7 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
-  /// 单独授权 PT 搜索的普通账号仍能管理本身会话并在设置中绑定个人媒体服务器账号，影视和管理端点保持不可达。
+  /// 单独授权 PT 搜索的普通账号可在播放偏好中绑定个人媒体服务器账号，影视和管理端点保持不可达。
   func testNativeBusinessHidesUnpermittedEntries() async throws {
     let app = try await signInToNativeBusiness("b", mode: "resource-search-only")
     defer { app.terminate() }
@@ -2055,11 +2457,13 @@ final class NativeV2EntryTests: XCTestCase {
 
     openSettingsHub(app: app)
     XCTAssertFalse(app.buttons["native-settings-mediaservers"].exists)
-    let bindEntry = app.buttons["native-settings-mediaserver-bindings"]
-    XCTAssertTrue(bindEntry.waitForExistence(timeout: 8))
-    tap(bindEntry, app: app)
+    let playbackEntry = app.buttons["native-settings-playback"]
+    reveal(playbackEntry, app: app)
+    XCTAssertTrue(playbackEntry.waitForExistence(timeout: 8))
+    tap(playbackEntry, app: app)
     XCTAssertTrue(
-      app.scrollViews["native-mediaserver-bindings-scroll"].waitForExistence(timeout: 8))
+      app.descendants(matching: .any)["native-playback-video-engine"].firstMatch
+        .waitForExistence(timeout: 8))
     let bindBtn = app.buttons["native-mediaserver-bind-Emby"]
     XCTAssertTrue(bindBtn.waitForExistence(timeout: 8))
     tap(bindBtn, app: app)
@@ -2114,6 +2518,136 @@ final class NativeV2EntryTests: XCTestCase {
     let strmToggle = app.switches["native-playback-strm-direct"]
     XCTAssertTrue(strmToggle.waitForExistence(timeout: 10))
     XCTAssertEqual(strmToggle.value as? String, "1")
+  }
+
+  /// 验证章节高亮、横竖屏锁定恢复、铺满与方向互不干扰、小窗入口和更多菜单。
+  func testNativeVideoChapterSeekKeepsCurrentMarker() async throws {
+    let app = try await signInToNativeBusiness("a", mode: "mediaserver")
+    defer { app.terminate() }
+    tap(tabButton("发现", app: app), app: app)
+    let resume = app.buttons.matching(
+      NSPredicate(format: "identifier BEGINSWITH 'native-discover-continue-'")
+    )
+    .firstMatch
+    reveal(resume, app: app)
+    XCTAssertTrue(resume.waitForExistence(timeout: 10))
+    tap(resume, app: app)
+    let pause = app.buttons["暂停"].firstMatch
+    XCTAssertTrue(pause.waitForExistence(timeout: 10))
+    pause.tap()
+    let chapter = app.buttons["playback-chapter-10000"].firstMatch
+    XCTAssertTrue(chapter.waitForExistence(timeout: 8))
+    chapter.tap()
+    let selected = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in chapter.isSelected }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
+    XCTAssertEqual(app.staticTexts["playback-elapsed"].firstMatch.label, "00:10")
+    XCTAssertTrue(app.buttons["播放"].firstMatch.exists)
+    let aspect = app.buttons["video-playback-aspect"].firstMatch
+    let orientation = app.buttons["video-playback-orientation"].firstMatch
+    let pip = app.buttons["video-playback-pip"].firstMatch
+    let more = app.buttons["video-playback-more"].firstMatch
+    XCTAssertTrue(aspect.isHittable)
+    XCTAssertTrue(orientation.isHittable)
+    XCTAssertTrue(pip.exists)
+    XCTAssertEqual(aspect.value as? String, "适应")
+    aspect.tap()
+    XCTAssertEqual(aspect.value as? String, "铺满裁剪")
+    XCTAssertGreaterThan(app.windows.firstMatch.frame.height, app.windows.firstMatch.frame.width)
+    XCTAssertTrue(app.buttons["播放"].firstMatch.exists)
+    XCTAssertEqual(app.staticTexts["playback-elapsed"].firstMatch.label, "00:10")
+    aspect.tap()
+    XCTAssertEqual(aspect.value as? String, "适应")
+    try await assertVideoScreenLockRecovery(app, landscape: false)
+    capture("player-refined-portrait-chapters")
+    more.tap()
+    XCTAssertTrue(app.buttons["章节"].firstMatch.waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["画面填充"].firstMatch.exists)
+    XCTAssertFalse(app.buttons["画面适应"].firstMatch.exists)
+    capture("player-more-portrait")
+    app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.4)).tap()
+    orientation.tap()
+    let landscape = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in
+        app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height
+      }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 8), .completed)
+    XCTAssertEqual(aspect.value as? String, "适应")
+    try await assertVideoScreenLockRecovery(app, landscape: true)
+    capture("player-refined-landscape-chapters")
+    aspect.tap()
+    XCTAssertEqual(aspect.value as? String, "铺满裁剪")
+    XCTAssertGreaterThan(app.windows.firstMatch.frame.width, app.windows.firstMatch.frame.height)
+    capture("player-landscape-fill")
+    aspect.tap()
+    more.tap()
+    XCTAssertTrue(app.buttons["章节"].firstMatch.waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["画面填充"].firstMatch.exists)
+    capture("player-more-landscape")
+    app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.4)).tap()
+    orientation.tap()
+    let portrait = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in
+        app.windows.firstMatch.frame.height > app.windows.firstMatch.frame.width
+      }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [portrait], timeout: 8), .completed)
+    app.buttons["播放"].firstMatch.tap()
+    try await assertVideoScreenLockRecovery(app, landscape: false, playing: true)
+  }
+
+  /// 在两个方向等待解锁图标隐藏后轻触唤回，分别校验暂停与播放时的防误触和状态保持。
+  private func assertVideoScreenLockRecovery(
+    _ app: XCUIApplication, landscape: Bool, playing: Bool = false
+  ) async throws {
+    let lock = app.buttons["video-playback-lock"].firstMatch
+    let orientation = app.buttons["video-playback-orientation"].firstMatch
+    let progress = app.sliders["playback-progress"].firstMatch
+    let elapsed = app.staticTexts["playback-elapsed"].firstMatch
+    let currentTime = elapsed.label
+    let originalDeviceOrientation = XCUIDevice.shared.orientation
+    defer { XCUIDevice.shared.orientation = originalDeviceOrientation }
+    XCTAssertTrue(lock.isHittable)
+    lock.tap()
+    XCTAssertEqual(lock.value as? String, "已锁定")
+    // 隐藏控件先检查存在性，避免 XCTest 自动查找重试耗尽解锁图标的三秒显示窗口。
+    XCTAssertFalse(orientation.exists && orientation.isHittable)
+    XCTAssertFalse(progress.exists && progress.isHittable)
+    let more = app.buttons["video-playback-more"].firstMatch
+    XCTAssertFalse(more.exists && more.isHittable)
+
+    let hidden = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in !lock.exists || !lock.isHittable }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 6), .completed)
+    XCUIDevice.shared.orientation = landscape ? .portrait : .landscapeLeft
+    try await Task.sleep(for: .milliseconds(600))
+    let frame = app.windows.firstMatch.frame
+    XCTAssertEqual(frame.width > frame.height, landscape)
+    XCUIDevice.shared.orientation = originalDeviceOrientation
+    try await Task.sleep(for: .milliseconds(600))
+
+    // 锁定后双击右侧不能快进；单击只恢复解锁入口，不能恢复普通控制层。
+    app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.45)).doubleTap()
+    app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap()
+    let revealed = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in lock.exists && lock.isHittable }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [revealed], timeout: 5), .completed)
+    XCTAssertEqual(lock.value as? String, "已锁定")
+    XCTAssertFalse(orientation.exists && orientation.isHittable)
+    XCTAssertFalse(progress.exists && progress.isHittable)
+    lock.tap()
+    XCTAssertEqual(lock.value as? String, "未锁定")
+    XCTAssertTrue(orientation.isHittable)
+    XCTAssertTrue(progress.isHittable)
+    XCTAssertTrue(app.buttons[playing ? "暂停" : "播放"].firstMatch.isHittable)
+    if playing {
+      XCTAssertNotEqual(elapsed.label, currentTime)
+    } else {
+      XCTAssertEqual(elapsed.label, currentTime)
+    }
+    let unlockedFrame = app.windows.firstMatch.frame
+    XCTAssertEqual(unlockedFrame.width > unlockedFrame.height, landscape)
+    let name = landscape ? "player-lock-recovered-landscape" : "player-lock-recovered-portrait"
+    capture(playing ? name + "-playing" : name)
   }
 
   /// 端到端验收多内核播放设置持久化、真实视频起播与三内核（AVPlayer / MPV / VLCKit）热切换。
@@ -2226,6 +2760,46 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(initialEngineValue, "native")
     capture("multi-engine-03-player-initial")
 
+    // 章节点击、竖屏分行与固定方向切换都复用同一播放会话。
+    let pause = app.buttons["暂停"].firstMatch
+    if pause.isHittable { pause.tap() }
+    let chapter = app.buttons["playback-chapter-10000"].firstMatch
+    XCTAssertTrue(chapter.waitForExistence(timeout: 8))
+    chapter.tap()
+    let elapsed = app.staticTexts["playback-elapsed"].firstMatch
+    XCTAssertTrue(
+      NSPredicate(format: "label == %@", "00:10").evaluate(with: elapsed)
+        || XCTWaiter.wait(
+          for: [
+            XCTNSPredicateExpectation(
+              predicate: NSPredicate(format: "label == %@", "00:10"), object: elapsed)
+          ], timeout: 5) == .completed
+    )
+    let lock = app.buttons["video-playback-lock"].firstMatch
+    let slider = app.sliders["playback-progress"].firstMatch
+    XCTAssertGreaterThan(lock.frame.midY, slider.frame.midY + 20)
+    capture("player-portrait-chapters")
+    let orientation = app.buttons["video-playback-orientation"].firstMatch
+    orientation.tap()
+    let landscape = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in
+        app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height
+      }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 8), .completed)
+    XCTAssertLessThan(abs(lock.frame.midY - slider.frame.midY), 20)
+    capture("player-landscape-chapters")
+    lock.tap()
+    XCTAssertEqual(lock.value as? String, "已锁定")
+    lock.tap()
+    XCTAssertEqual(lock.value as? String, "未锁定")
+    XCTAssertGreaterThan(app.windows.firstMatch.frame.width, app.windows.firstMatch.frame.height)
+    orientation.tap()
+    let portrait = XCTNSPredicateExpectation(
+      predicate: NSPredicate { _, _ in
+        app.windows.firstMatch.frame.height > app.windows.firstMatch.frame.width
+      }, object: nil)
+    XCTAssertEqual(XCTWaiter.wait(for: [portrait], timeout: 8), .completed)
+
     // 3. 依次在播放器右上角弹出菜单内校验播放方式展示，并一键热切换至 MPV 全能 -> VLCKit 兼容 -> AVPlayer 原生
     let switchSequence: [(title: String, expectedValue: String, shot: String)] =
       [
@@ -2255,7 +2829,7 @@ final class NativeV2EntryTests: XCTestCase {
             NSPredicate(format: "label CONTAINS %@", "播放方式")
           ).firstMatch.exists)
       }
-      XCTAssertTrue(
+      XCTAssertFalse(
         app.buttons.matching(
           NSPredicate(format: "label BEGINSWITH %@", "使用外部播放器打开")
         ).firstMatch.exists)
@@ -2278,16 +2852,31 @@ final class NativeV2EntryTests: XCTestCase {
       }
       capture(step.shot)
       if step.expectedValue == "enhanced" {
-        // 旋转至横屏并收起控制层，验证 MPV 全能内核竖屏转横屏后画面完整居中铺满而非裁切在左下角。
-        XCUIDevice.shared.orientation = .landscapeLeft
-        defer { XCUIDevice.shared.orientation = .portrait }
-        try await Task.sleep(nanoseconds: 1_600_000_000)
-        let landscapeWin = app.windows.firstMatch
-        if app.buttons["video-playback-more"].firstMatch.isHittable {
-          landscapeWin.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-          try await Task.sleep(nanoseconds: 500_000_000)
-        }
+        // 固定方向覆盖传感器后，改用真实按钮验收 MPV 横屏居中与无控制层画面。
+        let rotation = app.buttons["video-playback-orientation"].firstMatch
+        rotation.tap()
+        XCTAssertEqual(
+          XCTWaiter.wait(
+            for: [
+              XCTNSPredicateExpectation(
+                predicate: NSPredicate { _, _ in
+                  app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height
+                }, object: nil)
+            ], timeout: 8), .completed)
+        let canvas = app.windows.firstMatch.coordinate(
+          withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        canvas.tap()
         capture("multi-engine-04b-engine-mpv-landscape")
+        canvas.tap()
+        rotation.tap()
+        XCTAssertEqual(
+          XCTWaiter.wait(
+            for: [
+              XCTNSPredicateExpectation(
+                predicate: NSPredicate { _, _ in
+                  app.windows.firstMatch.frame.height > app.windows.firstMatch.frame.width
+                }, object: nil)
+            ], timeout: 8), .completed)
       }
     }
 
@@ -3512,9 +4101,24 @@ final class NativeV2EntryTests: XCTestCase {
         // 固定原始 ID；删除后不能让 index 0 自动指向下一个实例，误判目标仍存在。
         let row = app.buttons[candidate.identifier]
         reveal(row, app: app)
-        row.swipeLeft()
-        app.buttons["删除"].tap()
-        app.alerts.buttons["删除"].tap()
+        let deleteButton = app.buttons["删除"].firstMatch
+        for attempt in 0..<3 {
+          if attempt == 0 {
+            row.swipeLeft()
+          } else {
+            let start = row.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+            let end = row.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+            start.press(forDuration: 0.05, thenDragTo: end)
+          }
+          if deleteButton.waitForExistence(timeout: 3) {
+            break
+          }
+        }
+        XCTAssertTrue(deleteButton.waitForExistence(timeout: 5))
+        deleteButton.tap()
+        let confirmDelete = app.alerts.buttons["删除"].firstMatch
+        XCTAssertTrue(confirmDelete.waitForExistence(timeout: 5))
+        confirmDelete.tap()
         let gone = XCTNSPredicateExpectation(
           predicate: NSPredicate(format: "exists == false"), object: row)
         XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 15), .completed)
@@ -3531,13 +4135,29 @@ final class NativeV2EntryTests: XCTestCase {
     return app
   }
 
+  /// 确保输入框在冷启动模拟器下真正获得键盘焦点后再执行 `typeText`，避免竞态失败。
+  private func focusTextField(_ field: XCUIElement, app: XCUIApplication) {
+    let focusedPredicate = NSPredicate(format: "hasKeyboardFocus == 1")
+    for attempt in 0..<3 {
+      if attempt == 0 {
+        tap(field, app: app)
+      } else {
+        field.tap()
+      }
+      let exp = XCTNSPredicateExpectation(predicate: focusedPredicate, object: field)
+      if XCTWaiter.wait(for: [exp], timeout: 3) == .completed {
+        return
+      }
+    }
+  }
+
   /// 输入完整部署子路径，回车只发送初始化探测，不直接发送账号密码。
   private func connect(_ name: String, app: XCUIApplication, wait: Bool = true) {
     let field = app.textFields["native-v2-address"]
-    tap(field, app: app)
+    focusTextField(field, app: app)
     if app.buttons["native-v2-clear-address"].exists {
       app.buttons["native-v2-clear-address"].tap()
-      tap(field, app: app)
+      focusTextField(field, app: app)
     }
     field.typeText(base + name + "/\n")
     if wait {
@@ -3558,9 +4178,14 @@ final class NativeV2EntryTests: XCTestCase {
   /// 合成密码只填写，不用回车提前移除键盘工具栏；由「完成」按钮统一收起键盘。
   private func enterCredentials(_ name: String, app: XCUIApplication) {
     let username = app.textFields["native-v2-username"]
-    tap(username, app: app)
+    focusTextField(username, app: app)
     username.typeText("native-" + name + "\n")
     let password = app.secureTextFields["native-v2-password"]
+    let focused = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "hasKeyboardFocus == 1"), object: password)
+    if XCTWaiter.wait(for: [focused], timeout: 2) != .completed {
+      focusTextField(password, app: app)
+    }
     password.typeText("fixture-" + name + "123")
     dismissKeyboard(app)
   }
@@ -3596,6 +4221,7 @@ final class NativeV2EntryTests: XCTestCase {
     return dismissMatchedPasswordPrompt(prompt)
   }
 
+  /// 仅识别系统密码保存提示，避免误关闭业务 Sheet 或助手菜单。
   private func systemPasswordSavePromptSheet(_ app: XCUIApplication) -> XCUIElement {
     app.sheets.matching(
       NSPredicate(
@@ -3604,6 +4230,7 @@ final class NativeV2EntryTests: XCTestCase {
     ).firstMatch
   }
 
+  /// 明确拒绝保存合成凭据，并等待系统提示移出可访问性树。
   @discardableResult
   private func dismissMatchedPasswordPrompt(_ prompt: XCUIElement) -> Bool {
     let decline = prompt.buttons.matching(
@@ -3627,72 +4254,92 @@ final class NativeV2EntryTests: XCTestCase {
     element.tap()
   }
 
+  private static let priorityScrollIdentifiers: [String] = [
+    "native-media-detail-scroll", "native-person-detail-scroll",
+    "native-more-scroll", "native-diag-scroll", "native-appearance-scroll",
+    "native-notification-settings-scroll", "native-widget-settings-scroll",
+    "native-sysmod-scroll",
+    "native-plugin-page-scroll", "native-dashboard-scroll",
+    "native-agent-scroll", "native-plugin-market-scroll", "native-music-artist-scroll",
+    "native-music-album-scroll", "native-music-scroll", "native-subscribe-editor-scroll",
+    "native-community-scroll",
+    "native-explore-scroll",
+    "native-downloads-scroll", "native-subscriptions-scroll", "native-calendar-scroll",
+    "native-resource-search-scroll", "native-history-scroll", "native-sites-scroll",
+    "native-messages-scroll", "native-files-scroll", "native-workflows-scroll",
+    "native-settings-scroll", "native-users-scroll",
+    "native-media-search-scroll", "native-discover-grid", "native-discover-page",
+  ]
+
+  private static let toolbarActionIdentifiers: Set<String> = [
+    "native-plugin-selection-done", "native-cron-apply", "native-cron-cancel",
+    "native-cron-field-apply", "native-combobox-apply", "native-combobox-cancel",
+    "native-modules-save", "native-modules-cancel",
+    "native-subscribe-editor-save", "native-subscribe-editor-cancel",
+    "native-agent-new", "native-agent-sessions", "native-agent-sessions-close",
+    "native-workflow-node-editor-apply", "native-workflow-node-editor-cancel",
+    "native-workflow-catalog-close",
+    "native-user-editor-save", "native-user-editor-cancel",
+    "native-more-settings-btn",
+    "native-subscriptions-community", "native-subscriptions-calendar",
+    "native-subscriptions-history",
+  ]
+
+  private static let navigationActionLabels: Set<String> = [
+    "发现", "订阅", "我的", "更多", "探索", "设置", "搜索", "保存", "添加节点", "新建目录", "新增用户", "新建对话",
+  ]
+
+  /// 单次谓词批量解析当前活跃滚动容器，避免每次点击遍历 30+ 不存在的 ScrollView 造成大量 XPC 往返。
+  private func resolveActiveScrollContainer(_ app: XCUIApplication) -> XCUIElement {
+    let forms = app.collectionViews.allElementsBoundByIndex
+    if let modulesList = forms.first(where: { $0.identifier == "native-modules-list" }) {
+      return modulesList
+    }
+    let matchedScrolls = app.scrollViews.matching(
+      NSPredicate(format: "identifier IN %@", Self.priorityScrollIdentifiers)
+    ).allElementsBoundByIndex
+    if !matchedScrolls.isEmpty {
+      var hittableByID: [String: XCUIElement] = [:]
+      for candidate in matchedScrolls where candidate.isHittable {
+        hittableByID[candidate.identifier] = candidate
+      }
+      for identifier in Self.priorityScrollIdentifiers {
+        if let hit = hittableByID[identifier] {
+          return hit
+        }
+      }
+    }
+    for formID in [
+      "native-cron-mode-form", "native-cron-field-form", "native-cron-form", "native-combobox-form",
+    ] {
+      if let form = forms.first(where: { $0.identifier == formID }) {
+        return form
+      }
+    }
+    if !forms.isEmpty {
+      return (app.buttons["native-plugin-selection-done"].exists ? forms.last : forms.first) ?? app
+    }
+    return app
+  }
+
   /// Form 延迟创建行且部分 SwiftUI 后代会误报 hittable，必须检查点击中心在可见区域内。
   private func reveal(_ element: XCUIElement, app: XCUIApplication) {
     _ = dismissSystemPasswordSavePromptIfPresent(app)
-    _ = element.waitForExistence(timeout: 2)
+    if !element.exists {
+      _ = element.waitForExistence(timeout: 2)
+    }
+    // 已处于当前安全视口内且可命中的控件直接返回，跳过昂贵的滚动容器扫描。
+    if visible(element, app: app, scroll: nil) { return }
     // 键盘候选栏也是 CollectionView；正文继续取首个 Form，只有已打开选择弹层才取其末个 Form。
-    let forms = app.collectionViews.allElementsBoundByIndex
-    let cronMode = app.collectionViews["native-cron-mode-form"]
-    let cronField = app.collectionViews["native-cron-field-form"]
-    let cron = app.collectionViews["native-cron-form"]
-    let combobox = app.collectionViews["native-combobox-form"]
-    let modulesList = app.collectionViews["native-modules-list"]
-    let detailScroll = app.scrollViews.matching(identifier: "native-media-detail-scroll")
-      .allElementsBoundByIndex.last(where: { $0.isHittable })
-    let personScroll = app.scrollViews.matching(identifier: "native-person-detail-scroll")
-      .allElementsBoundByIndex.last(where: { $0.isHittable })
-    let workspaceScroll = [
-      "native-more-scroll", "native-diag-scroll", "native-appearance-scroll",
-      "native-notification-settings-scroll", "native-widget-settings-scroll",
-      "native-sysmod-scroll",
-      "native-plugin-page-scroll", "native-dashboard-scroll",
-      "native-agent-scroll", "native-plugin-market-scroll", "native-music-artist-scroll",
-      "native-music-album-scroll", "native-music-scroll", "native-subscribe-editor-scroll",
-      "native-community-scroll",
-      "native-explore-scroll",
-      "native-downloads-scroll", "native-subscriptions-scroll", "native-calendar-scroll",
-      "native-resource-search-scroll", "native-history-scroll", "native-sites-scroll",
-      "native-messages-scroll", "native-files-scroll", "native-workflows-scroll",
-      "native-settings-scroll", "native-users-scroll",
-    ].compactMap { identifier in
-      app.scrollViews.matching(identifier: identifier).allElementsBoundByIndex.last(where: {
-        $0.isHittable
-      })
-    }.first
-    let mediaSearch = app.scrollViews["native-media-search-scroll"]
-    let discoverGrid = app.scrollViews["native-discover-grid"]
-    let discoverPage = app.scrollViews["native-discover-page"]
-    let scroll =
-      (modulesList.exists ? modulesList : nil)
-      ?? detailScroll
-      ?? personScroll
-      ?? workspaceScroll
-      ?? (mediaSearch.exists && mediaSearch.isHittable
-        ? mediaSearch
-        : discoverGrid.exists && discoverGrid.isHittable
-          ? discoverGrid
-          : discoverPage.exists && discoverPage.isHittable
-            ? discoverPage
-            : cronMode.exists
-              ? cronMode
-              : cronField.exists
-                ? cronField
-                : cron.exists
-                  ? cron
-                  : combobox.exists
-                    ? combobox
-                    : (app.buttons["native-plugin-selection-done"].exists
-                      ? forms.last : forms.first)
-                      ?? app)
+    let scroll = resolveActiveScrollContainer(app)
     for direction in [true, false] {
       for _ in 0..<12 {
         _ = dismissSystemPasswordSavePromptIfPresent(app)
         if visible(element, app: app, scroll: scroll) { return }
+        let area = viewport(app, scroll: scroll)
         let upward =
           element.exists
-          ? element.frame.midY > viewport(app, scroll: scroll).midY : direction
-        let area = viewport(app, scroll: scroll)
+          ? element.frame.midY > area.midY : direction
         let origin = app.coordinate(withNormalizedOffset: .zero)
         let x = area.minX + min(32, area.width * 0.1)
         // 矮横屏的长距离惯性滚动会在目标上下反复越过；按差值短拖并停稳，再查询原生命中区域。
@@ -3723,11 +4370,17 @@ final class NativeV2EntryTests: XCTestCase {
   }
 
   /// 系统导航、键盘与底部安全区不能被当作表单的有效点击区域。
-  private func viewport(_ app: XCUIApplication, scroll: XCUIElement) -> CGRect {
-    let window = app.windows.firstMatch.frame
-    var rect = scroll.frame.intersection(window).insetBy(dx: 0, dy: 12)
-    let bar = app.navigationBars.allElementsBoundByIndex.last ?? app.navigationBars.firstMatch
-    if bar.exists, bar.frame.maxY > rect.minY {
+  private func viewport(
+    _ app: XCUIApplication,
+    scroll: XCUIElement?,
+    windowFrame: CGRect? = nil,
+    navBars: [XCUIElement]? = nil
+  ) -> CGRect {
+    let window = windowFrame ?? app.windows.firstMatch.frame
+    let baseRect = scroll.map { $0.frame.intersection(window) } ?? window
+    var rect = baseRect.insetBy(dx: 0, dy: 12)
+    let bars = navBars ?? app.navigationBars.allElementsBoundByIndex
+    if let bar = bars.last, bar.exists, bar.frame.maxY > rect.minY {
       let bottom = rect.maxY
       rect.origin.y = bar.frame.maxY + 6
       rect.size.height = max(0, bottom - rect.minY)
@@ -3740,50 +4393,46 @@ final class NativeV2EntryTests: XCTestCase {
 
   /// 以真实元素中心验证命中点，保留普通 isHittable 检查而不使用坐标直接点击控件。
   private func visible(
-    _ element: XCUIElement, app: XCUIApplication, scroll: XCUIElement
+    _ element: XCUIElement, app: XCUIApplication, scroll: XCUIElement?
   ) -> Bool {
     // 被导航栏完全遮挡的 SwiftUI Menu 在查询 isHittable 时会抛出激活点错误，先检查几何范围再查询。
     guard element.exists else { return false }
-    if [
-      "native-plugin-selection-done", "native-cron-apply", "native-cron-cancel",
-      "native-cron-field-apply", "native-combobox-apply", "native-combobox-cancel",
-      "native-modules-save", "native-modules-cancel",
-      "native-subscribe-editor-save", "native-subscribe-editor-cancel",
-      "native-agent-new", "native-agent-sessions", "native-agent-sessions-close",
-      "native-workflow-node-editor-apply", "native-workflow-node-editor-cancel",
-      "native-workflow-catalog-close",
-      "native-user-editor-save", "native-user-editor-cancel",
-      "native-more-settings-btn",
-      "native-subscriptions-community", "native-subscriptions-calendar",
-      "native-subscriptions-history",
-    ].contains(element.identifier) {
+    let frame = element.frame
+    guard !frame.isEmpty else { return false }
+    let center = CGPoint(x: frame.midX, y: frame.midY)
+    let window = app.windows.firstMatch.frame
+    guard window.contains(center) else { return false }
+
+    let identifier = element.identifier
+    if Self.toolbarActionIdentifiers.contains(identifier) {
       // iPad 原生 sheet 的工具栏 AX 框可能仍用局部坐标；这是导航动作，不属于滚动内容。
-      return app.windows.firstMatch.frame.contains(
-        CGPoint(x: element.frame.midX, y: element.frame.midY)) && element.isHittable
+      return element.isHittable
     }
-    if !element.identifier.isEmpty {
-      for bar in app.navigationBars.allElementsBoundByIndex
-      where bar.buttons.matching(identifier: element.identifier).firstMatch.exists {
-        return bar.frame.contains(CGPoint(x: element.frame.midX, y: element.frame.midY))
-          && element.isHittable
+
+    let navBars = app.navigationBars.allElementsBoundByIndex
+    if !identifier.isEmpty {
+      for bar in navBars
+      where bar.frame.contains(center)
+        && bar.buttons.matching(identifier: identifier).firstMatch.exists
+      {
+        return element.isHittable
       }
     }
-    if [
-      "发现", "订阅", "我的", "更多", "探索", "设置", "搜索", "保存", "添加节点", "新建目录", "新增用户", "新建对话",
-    ].contains(element.label),
-      app.windows.firstMatch.frame.contains(CGPoint(x: element.frame.midX, y: element.frame.midY)),
-      element.isHittable
-    {
+
+    let safeArea = viewport(app, scroll: scroll, windowFrame: window, navBars: navBars)
+    if safeArea.contains(center), element.isHittable {
       return true
     }
-    for tabBar in app.tabBars.allElementsBoundByIndex {
-      let center = CGPoint(x: element.frame.midX, y: element.frame.midY)
-      if tabBar.frame.contains(center), element.isHittable {
+
+    if Self.navigationActionLabels.contains(element.label), element.isHittable {
+      return true
+    }
+    for tabBar in app.tabBars.allElementsBoundByIndex where tabBar.frame.contains(center) {
+      if element.isHittable {
         return true
       }
     }
-    return viewport(app, scroll: scroll).contains(
-      CGPoint(x: element.frame.midX, y: element.frame.midY)) && element.isHittable
+    return false
   }
 
   /// SwiftUI 的带标题开关包含实际 UISwitch，直接操作该控件并验证真实值。
@@ -4000,6 +4649,38 @@ final class NativeV2EntryTests: XCTestCase {
     }
   }
 
+  /// 联邦插件没有自带关闭按钮时，系统横杠仍允许下拉退出并再次打开。
+  func testNativeVuePluginSheetDismissesWithoutCloseButton() async throws {
+    let app = try await signInToNativeBusiness(mode: "vue-no-close")
+    defer { app.terminate() }
+    openOverflowItem("native-overflow-plugin-market", app: app)
+    let card = app.descendants(matching: .any)["native-installed-card-VueCompatDemo"].firstMatch
+    reveal(card, app: app)
+    XCTAssertTrue(card.waitForExistence(timeout: 10))
+    tap(card, app: app)
+    let webView = app.webViews.firstMatch
+    XCTAssertTrue(webView.waitForExistence(timeout: 15))
+    XCTAssertTrue(webView.staticTexts["合成联邦插件运行正常"].waitForExistence(timeout: 20))
+    XCTAssertFalse(app.buttons["native-vue-plugin-sheet-close"].exists)
+    XCTAssertFalse(webView.buttons["关闭插件"].exists)
+    capture("vue-plugin-system-grabber")
+    let window = app.windows.firstMatch
+    // 横杠位于弹窗顶部内侧，不能从弹窗外的状态栏区域发起手势。
+    let sheetTop = window.coordinate(withNormalizedOffset: .zero).withOffset(
+      CGVector(dx: webView.frame.midX, dy: webView.frame.minY + 8))
+    let sheetBottom = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
+    sheetTop.press(
+      forDuration: 0.1, thenDragTo: sheetBottom, withVelocity: .slow, thenHoldForDuration: 0.2)
+    await fulfillment(
+      of: [expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: webView)],
+      timeout: 10)
+    XCTAssertTrue(card.waitForExistence(timeout: 8))
+    tap(card, app: app)
+    XCTAssertTrue(webView.staticTexts["合成联邦插件运行正常"].waitForExistence(timeout: 15))
+    let counts = try await stats()
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
   /// Route A 端到端真机视觉与桥接验收：
   /// 1. 在完全无前端 HTML / 3000 端口的纯 API 夹具上，打开 Vue 联邦插件 `VueCompatDemo`；
   /// 2. 校验 `mp-plugin://shell/` 本地预热运行时加载合成 ESM `remoteEntry.js`、Native Bridge 鉴权 API 代理与零令牌安全；
@@ -4198,6 +4879,11 @@ final class NativeV2EntryTests: XCTestCase {
 
   /// 画面只保留合成实例，明确作为运行验收而非尚未实现业务页的设计图。
   private func capture(_ name: String) {
+    if ProcessInfo.processInfo.environment["MOVIEPILOT_CI"] == "1",
+      !name.contains("unreachable")
+    {
+      return
+    }
     let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
     attachment.name = name
     attachment.lifetime = .keepAlways

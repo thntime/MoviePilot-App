@@ -1,3 +1,4 @@
+import CoreImage
 import CryptoKit
 import Foundation
 import ImageIO
@@ -259,7 +260,7 @@ struct NativeSiteIconView: View {
   let siteID: Int
   var size: CGFloat = 40
   var active: Bool = true
-  @State private var image: UIImage?
+  @State private var image: NativeImageAsset?
 
   private var cornerRadius: CGFloat {
     max(6, (size * 0.24).rounded())
@@ -271,13 +272,9 @@ struct NativeSiteIconView: View {
       if let resolved = image ?? NativeEntityIconCache.shared.image(for: cacheKey) {
         let ratio = resolved.size.height > 0 ? resolved.size.width / resolved.size.height : 1.0
         if abs(ratio - 1.0) <= 0.22 {
-          Image(uiImage: resolved)
-            .resizable()
-            .scaledToFill()
+          NativeImageView(asset: resolved)
         } else {
-          Image(uiImage: resolved)
-            .resizable()
-            .scaledToFit()
+          NativeImageView(asset: resolved, contentMode: .fit)
         }
       } else {
         Image("logo-site")
@@ -296,6 +293,7 @@ struct NativeSiteIconView: View {
     "site|\(session.scope.instanceID.uuidString)|\(session.scope.userID)|\(siteID)"
   }
 
+  /// 按会话加载并缓存原始图片，取消后不再更新复用组件。
   private func load() async {
     let key = cacheKey
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
@@ -327,7 +325,7 @@ struct NativeSiteIconView: View {
   }
 }
 
-/// 插件真实图标视图：兼容绝对 URL、同源 `/plugin_icon/<name>` 与官方仓库回退图标；统一裁剪为圆角方形轮廓。
+/// 插件真实图标视图：兼容绝对 URL、同源 `/plugin_icon/<name>` 与官方仓库回退图标；统一裁剪为圆角方形轮廓，深色下自动叠加轻柔压光罩以驯服纯白底图标眩光。
 @MainActor
 struct NativePluginIconView: View {
   let session: NativeSession
@@ -335,21 +333,19 @@ struct NativePluginIconView: View {
   var size: CGFloat = 44
   var cornerRadius: CGFloat = 12
   var inactive: Bool = false
-  @State private var image: UIImage?
+  @Environment(\.colorScheme) private var colorScheme
+  @State private var image: NativeImageAsset?
 
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    let isDark = colorScheme == .dark
     Group {
       if let resolved = image ?? NativeEntityIconCache.shared.image(for: cacheKey) {
         let ratio = resolved.size.height > 0 ? resolved.size.width / resolved.size.height : 1.0
         if abs(ratio - 1.0) <= 0.22 {
-          Image(uiImage: resolved)
-            .resizable()
-            .scaledToFill()
+          NativeImageView(asset: resolved)
         } else {
-          Image(uiImage: resolved)
-            .resizable()
-            .scaledToFit()
+          NativeImageView(asset: resolved, contentMode: .fit)
         }
       } else {
         Image("logo-plugin")
@@ -359,6 +355,18 @@ struct NativePluginIconView: View {
     }
     .frame(width: size, height: size)
     .clipShape(shape)
+    .overlay {
+      if isDark {
+        // 深色模式下轻度压暗纯白底图标高光并补齐精致内框线，消除第三方白底图块突兀感。
+        shape
+          .fill(Color.black.opacity(0.08))
+          .overlay {
+            shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
+          }
+      } else {
+        shape.strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
+      }
+    }
     .saturation(inactive ? 0.35 : 1.0)
     .opacity(inactive ? 0.72 : 1.0)
     .task(id: cacheKey) { await load() }
@@ -369,6 +377,7 @@ struct NativePluginIconView: View {
     "plugin|\(session.scope.instanceID.uuidString)|\(session.scope.userID)|\(iconReference ?? "")"
   }
 
+  /// 按会话加载并缓存原始图片，取消后不再更新复用组件。
   private func load() async {
     let key = cacheKey
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
@@ -436,14 +445,12 @@ struct NativePluginAuthorAvatarView: View {
   let authorURL: String?
   let authorName: String?
   var size: CGFloat = 20
-  @State private var image: UIImage?
+  @State private var image: NativeImageAsset?
 
   var body: some View {
     Group {
       if let image {
-        Image(uiImage: image)
-          .resizable()
-          .scaledToFill()
+        NativeImageView(asset: image)
           .clipShape(Circle())
       } else {
         Image(systemName: "person.crop.circle.fill")
@@ -461,6 +468,7 @@ struct NativePluginAuthorAvatarView: View {
     Self.resolveGitHubAvatarURL(authorURL: authorURL, authorName: authorName)
   }
 
+  /// 按会话加载并缓存原始图片，取消后不再更新复用组件。
   private func load() async {
     image = nil
     guard let url = resolvedAvatarURL else { return }
@@ -519,7 +527,7 @@ struct NativeUserAvatarView: View {
   let name: String
   var isSuperuser: Bool = false
   var size: CGFloat = 40
-  @State private var image: UIImage?
+  @State private var image: NativeImageAsset?
 
   var body: some View {
     ZStack {
@@ -529,9 +537,7 @@ struct NativeUserAvatarView: View {
             ? Color(red: 0.54, green: 0.38, blue: 0.80).opacity(0.65)
             : .white.opacity(0.14))
       if let resolved = image ?? NativeEntityIconCache.shared.image(for: cacheKey) {
-        Image(uiImage: resolved)
-          .resizable()
-          .scaledToFill()
+        NativeImageView(asset: resolved)
           .frame(width: size, height: size)
           .clipShape(Circle())
       } else {
@@ -559,6 +565,7 @@ struct NativeUserAvatarView: View {
     "user|\(session.scope.instanceID.uuidString)|\(session.scope.userID)|\(avatar ?? "")"
   }
 
+  /// 按会话加载并缓存原始图片，取消后不再更新复用组件。
   private func load() async {
     let key = cacheKey
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
@@ -585,40 +592,76 @@ struct NativeUserAvatarView: View {
   }
 }
 
-/// 底部导航栏「我的」圆形用户头像渲染器：仅当用户实际设置了头像时返回原色圆形位图。
+/// 底部导航栏「我的」圆形用户头像渲染器：未选中态轻度降饱和并配细白环以融入单色底栏，选中态恢复全彩高亮与主题外环。
 enum NativeUserAvatarRenderer {
+  /// 取选中态的静态导航快照；系统标签图标不参与内容动画。
   @MainActor
   static func loadTabAvatar(
     session: NativeSession,
     avatar: String?,
     pointSize: CGFloat = 25
   ) async -> UIImage? {
+    await loadTabAvatarPair(session: session, avatar: avatar, pointSize: pointSize)?.active
+  }
+
+  /// 使用内容首帧生成系统标签的选中与未选中快照。
+  @MainActor
+  static func loadTabAvatarPair(
+    session: NativeSession,
+    avatar: String?,
+    pointSize: CGFloat = 25
+  ) async -> (inactive: UIImage, active: UIImage)? {
     guard let raw = avatar?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
     else { return nil }
-    let cacheKey =
-      "tab-avatar|\(session.scope.instanceID.uuidString)|\(session.scope.generation.uuidString)|\(raw)"
-    if let cached = NativeEntityIconCache.shared.image(for: cacheKey) {
-      return cached
+    let activeKey =
+      "tab-avatar-active|\(session.scope.instanceID.uuidString)|\(session.scope.generation.uuidString)|\(raw)"
+    let inactiveKey =
+      "tab-avatar-inactive|\(session.scope.instanceID.uuidString)|\(session.scope.generation.uuidString)|\(raw)"
+    if let cachedActive = NativeEntityIconCache.shared.image(for: activeKey),
+      let cachedInactive = NativeEntityIconCache.shared.image(for: inactiveKey)
+    {
+      return (inactive: cachedInactive.firstFrame, active: cachedActive.firstFrame)
     }
     guard
       let source = await NativeEntityIconLoader.loadImage(
         reference: raw, session: session, maximumPixelSize: Int(pointSize * 3))
     else { return nil }
-    let rendered = renderCircularTabIcon(source, pointSize: pointSize)
-    NativeEntityIconCache.shared.store(rendered, for: cacheKey)
-    return rendered
+    let active = renderCircularTabIcon(source.firstFrame, pointSize: pointSize, isSelected: true)
+    let mutedSource = desaturatedImage(source.firstFrame, saturation: 0.62) ?? source.firstFrame
+    let inactive = renderCircularTabIcon(mutedSource, pointSize: pointSize, isSelected: false)
+    NativeEntityIconCache.shared.store(NativeImageAsset(image: active), for: activeKey)
+    NativeEntityIconCache.shared.store(NativeImageAsset(image: inactive), for: inactiveKey)
+    return (inactive: inactive, active: active)
   }
 
+  /// 降低未选中态头像饱和度。
+  private static func desaturatedImage(_ source: UIImage, saturation: CGFloat) -> UIImage? {
+    guard let ciInput = CIImage(image: source),
+      let filter = CIFilter(name: "CIColorControls")
+    else { return nil }
+    filter.setValue(ciInput, forKey: kCIInputImageKey)
+    filter.setValue(saturation, forKey: kCIInputSaturationKey)
+    filter.setValue(0.0, forKey: kCIInputBrightnessKey)
+    guard let output = filter.outputImage else { return nil }
+    let context = CIContext(options: [.useSoftwareRenderer: false])
+    guard let cgImage = context.createCGImage(output, from: ciInput.extent) else { return nil }
+    return UIImage(cgImage: cgImage, scale: source.scale, orientation: source.imageOrientation)
+  }
+
+  /// 按导航栏点尺寸裁剪首帧，保留现有头像外环。
   @MainActor
-  private static func renderCircularTabIcon(_ source: UIImage, pointSize: CGFloat) -> UIImage {
+  private static func renderCircularTabIcon(
+    _ source: UIImage, pointSize: CGFloat, isSelected: Bool
+  ) -> UIImage {
     let targetSize = CGSize(width: pointSize, height: pointSize)
     let format = UIGraphicsImageRendererFormat()
     format.opaque = false
     format.scale = UIScreen.main.scale
     let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
     let circular = renderer.image { context in
+      let inset: CGFloat = isSelected ? 0.9 : 0.6
       let rect = CGRect(origin: .zero, size: targetSize)
-      let path = UIBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5))
+      let path = UIBezierPath(ovalIn: rect.insetBy(dx: inset, dy: inset))
       context.cgContext.saveGState()
       path.addClip()
 
@@ -631,11 +674,15 @@ enum NativeUserAvatarRenderer {
         y: (rect.height - drawHeight) / 2,
         width: drawWidth,
         height: drawHeight)
-      source.draw(in: drawRect)
+      source.draw(in: drawRect, blendMode: .normal, alpha: isSelected ? 1.0 : 0.86)
       context.cgContext.restoreGState()
 
-      UIColor.white.withAlphaComponent(0.32).setStroke()
-      path.lineWidth = 0.8
+      let ringColor =
+        isSelected
+        ? UIColor.white.withAlphaComponent(0.72)
+        : UIColor.white.withAlphaComponent(0.28)
+      ringColor.setStroke()
+      path.lineWidth = isSelected ? 1.25 : 0.75
       path.stroke()
     }
     return circular.withRenderingMode(.alwaysOriginal)
@@ -655,7 +702,7 @@ enum NativeEntityIconLoader {
     reference: String,
     session: NativeSession,
     maximumPixelSize: Int
-  ) async -> UIImage? {
+  ) async -> NativeImageAsset? {
     let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
 
@@ -692,7 +739,7 @@ enum NativeEntityIconLoader {
   }
 
   /// 使用无 Cookie、无凭据的临时会话拉取静态图标资源。
-  static func fetchEphemeralImage(url: URL, maximumPixelSize: Int) async -> UIImage? {
+  static func fetchEphemeralImage(url: URL, maximumPixelSize: Int) async -> NativeImageAsset? {
     let config = URLSessionConfiguration.ephemeral
     config.httpCookieStorage = nil
     config.httpShouldSetCookies = false
@@ -713,7 +760,7 @@ enum NativeEntityIconLoader {
   }
 
   /// 解码 `data:image/...;base64,...` 图标字符串。
-  private static func decodeDataURI(_ raw: String, maximumPixelSize: Int) -> UIImage? {
+  private static func decodeDataURI(_ raw: String, maximumPixelSize: Int) -> NativeImageAsset? {
     guard let commaIndex = raw.firstIndex(of: ",") else { return nil }
     let header = raw[..<commaIndex].lowercased()
     guard header.contains("base64") else { return nil }
@@ -726,20 +773,8 @@ enum NativeEntityIconLoader {
   }
 
   /// 使用 ImageIO 安全缩放到图标显示像素上限。
-  private static func decodeThumbnail(_ data: Data, maximumPixelSize: Int) -> UIImage? {
-    let limit = max(maximumPixelSize, 48)
-    if let source = CGImageSourceCreateWithData(data as CFData, nil),
-      let cgImage = CGImageSourceCreateThumbnailAtIndex(
-        source, 0,
-        [
-          kCGImageSourceCreateThumbnailFromImageAlways: true,
-          kCGImageSourceCreateThumbnailWithTransform: true,
-          kCGImageSourceThumbnailMaxPixelSize: limit,
-        ] as CFDictionary)
-    {
-      return UIImage(cgImage: cgImage)
-    }
-    return UIImage(data: data)
+  private static func decodeThumbnail(_ data: Data, maximumPixelSize: Int) -> NativeImageAsset? {
+    NativeImageAsset(data: data, limit: max(maximumPixelSize, 48))
   }
 }
 
@@ -747,18 +782,21 @@ enum NativeEntityIconLoader {
 @MainActor
 final class NativeEntityIconCache {
   static let shared = NativeEntityIconCache()
-  private let storage = NSCache<NSString, UIImage>()
+  private let storage = NSCache<NSString, NativeImageAsset>()
 
+  /// 限制实体图标首帧与原始字节的总内存成本。
   private init() {
     storage.totalCostLimit = 24 * 1024 * 1024
   }
 
-  func image(for key: String) -> UIImage? {
+  /// 同步读取缓存的首帧与动画资源。
+  func image(for key: String) -> NativeImageAsset? {
     storage.object(forKey: key as NSString)
   }
 
-  func diskImage(for key: String, scopeDir: String, limit: Int) async -> UIImage? {
-    let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+  /// 后台读取原始缓存字节，再按目标尺寸解码首帧。
+  func diskImage(for key: String, scopeDir: String, limit: Int) async -> NativeImageAsset? {
+    let decoded: NativeImageAsset? = await Task.detached(priority: .userInitiated) {
       guard let url = Self.diskFileURL(for: key, scopeDir: scopeDir),
         let data = try? Data(contentsOf: url), !data.isEmpty
       else { return nil }
@@ -770,20 +808,22 @@ final class NativeEntityIconCache {
     return decoded
   }
 
-  func store(_ image: UIImage, for key: String, scopeDir: String? = nil) {
-    let cost = (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0)
+  /// 动画保存原始字节，系统生成的静态快照才编码为 PNG。
+  func store(_ image: NativeImageAsset, for key: String, scopeDir: String? = nil) {
+    let cost = image.cost
     storage.setObject(image, forKey: key as NSString, cost: max(cost, 1024))
-    if let scopeDir, let png = image.pngData() {
+    if let scopeDir, let bytes = image.frames?.data ?? image.firstFrame.pngData() {
       Task.detached(priority: .utility) {
         if let url = Self.diskFileURL(for: key, scopeDir: scopeDir) {
           let dir = url.deletingLastPathComponent()
           try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-          try? png.write(to: url, options: .atomic)
+          try? bytes.write(to: url, options: .atomic)
         }
       }
     }
   }
 
+  /// 清除当前用户的磁盘缓存与共享内存引用。
   func clearSession(_ session: NativeSession) {
     storage.removeAllObjects()
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
@@ -794,12 +834,14 @@ final class NativeEntityIconCache {
     }
   }
 
+  /// 按实例和用户选择图标缓存目录。
   nonisolated private static func cacheDirectory(scopeDir: String) -> URL? {
     FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
       .appendingPathComponent("MoviePilotIconCache", isDirectory: true)
       .appendingPathComponent(scopeDir, isDirectory: true)
   }
 
+  /// 对缓存键散列，避免把 URL 或用户数据写入文件名。
   nonisolated private static func diskFileURL(for key: String, scopeDir: String) -> URL? {
     guard let dir = cacheDirectory(scopeDir: scopeDir) else { return nil }
     let digest = SHA256.hash(data: Data(key.utf8))

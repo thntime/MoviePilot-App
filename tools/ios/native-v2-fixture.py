@@ -6,6 +6,7 @@ import base64
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -208,6 +209,22 @@ class NativeHandler(BaseHTTPRequestHandler):
 
     def reply_image(self, reference):
         """生成合成海报渐变，区分不同结果与横幅，不访问外部网络。"""
+        if "/animated/" in reference:
+            name = reference.rsplit("/", 1)[-1]
+            if name not in {"two-frames.gif", "two-frames.png", "two-frames.webp", "static.png"}:
+                self.reply(404, {"success": False})
+                return
+            data = (Path(__file__).resolve().parents[2] / "shared/fixtures/animated-images" / name).read_bytes()
+            mime = {"gif": "image/gif", "png": "image/png", "webp": "image/webp"}[name.rsplit(".", 1)[-1]]
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         width, height = (320, 180) if reference.endswith("/backdrop.png") else (128, 192)
         salt = sum(reference.encode())
         rows = bytearray()
@@ -257,7 +274,8 @@ class NativeHandler(BaseHTTPRequestHandler):
                     "ready", "new", "otp", "expired", "unavailable", "slow",
                     "discovery-only", "resource-search-only", "search-failed", "storage-failed",
                     "partial-discovery-failed", "subscribe-failed", "mediaserver",
-                    "logs-empty", "logs-failed",
+                    "logs-empty", "logs-failed", "pet-cookie-refresh-once", "animated-images",
+                    "watch-state", "watch-state-refreshed", "vue-no-close",
                 }:
                     raise ValueError()
             except (KeyError, ValueError, TypeError):
@@ -268,6 +286,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 profile["mode"] = mode
                 if config.get("reset"):
                     profile["counts"].clear()
+                    profile["pet_fixture_version"] = f"1.2.0-dismissal-{time.time_ns()}"
                     profile["subscriptions"].clear()
                     profile["sub_items"] = [
                         {
@@ -437,6 +456,9 @@ class NativeHandler(BaseHTTPRequestHandler):
                 return
             if endpoint == "api/v1/plugin/remotes":
                 self.plugin_remotes_endpoint(name)
+                return
+            if endpoint == "api/v1/plugin/agent_pets":
+                self.plugin_agent_pets_endpoint(name)
                 return
             if endpoint == "api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js":
                 self.plugin_remote_entry_js_endpoint(name)
@@ -647,9 +669,11 @@ class NativeHandler(BaseHTTPRequestHandler):
             "api/v1/danmaku/config",
             "api/v1/media/search",
             "api/v1/media/source",
+            "api/v1/media/category",
             "api/v1/rule/groups",
             "api/v1/download/clients",
             "api/v1/download/paths",
+            "api/v1/site/rss",
             "api/v1/search/last",
             "api/v1/search/title",
             "api/v1/history/transfer",
@@ -820,13 +844,17 @@ class NativeHandler(BaseHTTPRequestHandler):
                 value = []
         elif endpoint == "api/v1/media/source":
             value = [{"name": "TMDB", "media_source": "themoviedb", "media_types": ["电影", "电视剧"]}]
+        elif endpoint == "api/v1/media/category":
+            value = {"电影": ["动画电影", "外语电影"], "电视剧": ["国产剧", "欧美剧", "日韩动漫"]}
+        elif re.fullmatch(r"api/v1/media/groups/[A-Za-z0-9_-]+", endpoint):
+            value = [{"id": "eg-1", "name": "剧场版与正篇顺序", "group_count": 2, "episode_count": 24}]
         elif endpoint == "api/v1/rule/groups":
             value = {"rule_groups": [{"name": "4K 优先", "rule_string": "", "media_type": "电影"}]}
         elif endpoint == "api/v1/download/clients":
             value = [{"name": "Qbittorrent", "type": "qbittorrent"}]
         elif endpoint == "api/v1/download/paths":
             value = [{"name": "电影库", "save_path": "local:/downloads/movies", "download_path": "/downloads/movies"}]
-        elif endpoint == "api/v1/site":
+        elif endpoint in {"api/v1/site", "api/v1/site/rss"}:
             value = [{"id": 3, "name": "合成站", "domain": "syn.example.test", "is_active": True, "pri": 1}]
         elif re.fullmatch(r"api/v1/site/test/[0-9]+", endpoint):
             value = None
@@ -970,7 +998,17 @@ class NativeHandler(BaseHTTPRequestHandler):
         elif endpoint == "api/v1/dashboard/transfer":
             value = [1, 2, 0, 3, 1, 4, 2]
         elif endpoint == "api/v1/github/community":
-            value = {"login": "synthetic", "medals": []}
+            if os.environ.get("MOVIEPILOT_FIXTURE_MEDALS") == "1":
+                value = {
+                    "login": "jxxghp",
+                    "medals": [
+                        {"key": "maintainer", "at": "2024-06-01"},
+                        {"key": "code", "tier": 4, "at": "2025-11-28"},
+                        {"key": "pioneer", "at": "2024-05-01"},
+                    ],
+                }
+            else:
+                value = {"login": "synthetic", "medals": []}
         elif endpoint == "api/v1/dashboard/statistic":
             value = {
                 "movie_count": 12, "tv_count": 8, "episode_count": None,
@@ -1783,6 +1821,44 @@ class NativeHandler(BaseHTTPRequestHandler):
             ]
         self.reply(200, {"success": True, "message": "", "data": None})
 
+    def plugin_agent_pets_endpoint(self, name):
+        """返回已启用插件声明的 Agent 助手形象清单。"""
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"]["GET api/v1/plugin/agent_pets"] += 1
+            mode = profile["mode"]
+            version = profile.setdefault("pet_fixture_version", f"1.2.0-dismissal-{time.time_ns()}")
+        if mode == "expired":
+            self.reply(401, {"success": False})
+            return
+        self.reply(
+            200,
+            [
+                {
+                    "plugin_id": "VueCompatDemo",
+                    "plugin_name": "测试助手形象",
+                    "key": "dismissal-renderer",
+                    "name": "测试渲染助手",
+                    "description": "弹窗关闭回归用例",
+                    "mode": "renderer",
+                    "api_version": 1,
+                    "remote_url": "/api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js",
+                    "plugin_version": version,
+                },
+                {
+                    "plugin_id": "VueCompatDemo",
+                    "plugin_name": "测试助手形象",
+                    "key": "dismissal-stage",
+                    "name": "测试舞台助手",
+                    "description": "全屏舞台弹窗关闭回归用例",
+                    "mode": "stage",
+                    "api_version": 1,
+                    "remote_url": "/api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js",
+                    "plugin_version": version,
+                },
+            ],
+        )
+
     def plugin_remotes_endpoint(self, name):
         """返回合成 Vue 联邦插件远程入口清单（完全无前端 HTML / 3000 端口依赖）。"""
         query = parse_qs(urlsplit(self.path).query)
@@ -1815,8 +1891,17 @@ class NativeHandler(BaseHTTPRequestHandler):
             profile = self.server.profiles[name]
             profile["counts"]["GET api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js"] += 1
             mode = profile["mode"]
-        if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
+        if (mode == "expired"
+                or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}"
+                or self.headers.get("Cookie") != f"MoviePilot={self.resource_token(name)}"):
             self.reply(401, {"success": False})
+            return
+        with self.server.lock:
+            simulate_expiry = mode == "pet-cookie-refresh-once" and not profile["counts"]["pet-resource-first-401"]
+            if simulate_expiry:
+                profile["counts"]["pet-resource-first-401"] += 1
+        if simulate_expiry:
+            self.reply(401, {"detail": "Synthetic resource cookie expired"})
             return
         js_body = r"""
 let sharedScope = null;
@@ -2037,6 +2122,7 @@ function createDemoComponent(Vue, mode) {
                             variant: 'tonal',
                             color: 'secondary',
                             'aria-label': '关闭插件',
+                            style: { display: __NATIVE_SHOW_CLOSE__ ? '' : 'none' },
                             onClick: () => emit('close'),
                           },
                           () => '关闭插件'
@@ -2100,8 +2186,55 @@ function createDemoComponent(Vue, mode) {
   });
 }
 
+/** 创建实际挂载到独立窗口的插件形象，验证桥接状态与弹窗往返。 */
+function createPetComponent(Vue) {
+  const { defineComponent, h, ref, onMounted, onBeforeUnmount } = Vue;
+  return defineComponent({
+    name: 'DismissalRegressionPet',
+    props: { agent: Object, pet: Object },
+    setup(props) {
+      const visible = ref(false);
+      const position = ref({ x: 0, y: 0 });
+      const stage = props.pet.mode === 'stage';
+      let unsubscribe;
+      onMounted(() => {
+        unsubscribe = props.agent.subscribe(state => {
+          visible.value = state.pageVisible && !state.panelOpen;
+          const viewport = state.viewport;
+          position.value = {
+            x: Math.max(0, viewport.width - 104),
+            y: Math.max(0, viewport.height - 240),
+          };
+          if (stage) {
+            props.pet.setBubbleAnchor(visible.value
+              ? { ...position.value, width: 86, height: 96 } : null);
+          }
+        });
+      });
+      onBeforeUnmount(() => { if (unsubscribe) unsubscribe(); });
+      return () => h('button', {
+        type: 'button',
+        'aria-label': stage ? '测试舞台助手' : '测试渲染助手',
+        style: {
+          position: stage ? 'fixed' : 'relative',
+          left: stage ? position.value.x + 'px' : '0',
+          top: stage ? position.value.y + 'px' : '0',
+          width: '86px', height: '96px', borderRadius: '16px',
+          border: 'none', color: 'white', background: '#3478f6',
+          visibility: visible.value ? 'visible' : 'hidden',
+        },
+        onClick: () => props.agent.open(),
+      }, stage ? '测试舞台助手' : '测试渲染助手');
+    },
+  });
+}
+
+/** 按请求的联邦暴露名称返回测试组件。 */
 export async function get(moduleName) {
   const Vue = await resolveSharedVue(sharedScope);
+  if (moduleName === './AgentPet' || moduleName === 'AgentPet') {
+    return () => ({ __esModule: true, default: createPetComponent(Vue) });
+  }
   if (moduleName === './Config' || moduleName === 'Config') {
     const comp = createDemoComponent(Vue, 'Config');
     return () => ({ __esModule: true, default: comp });
@@ -2110,7 +2243,7 @@ export async function get(moduleName) {
   return () => ({ __esModule: true, default: comp });
 }
 """
-        data = js_body.encode("utf-8")
+        data = js_body.replace("__NATIVE_SHOW_CLOSE__", "false" if mode == "vue-no-close" else "true").encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/javascript; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -2152,10 +2285,33 @@ export async function get(moduleName) {
             self.reply(403, {"success": False})
             return
         plugin_id = endpoint.rsplit("/", 1)[-1]
+        if mode == "animated-images" and plugin_id == "DemoPlugin":
+            page = [
+                {"component": "VImg", "props": {"src": f"https://images.example.test/animated/{filename}", "alt": label}}
+                for filename, label in [("two-frames.gif", "GIF"), ("two-frames.png", "APNG"),
+                                        ("two-frames.webp", "WebP"), ("static.png", "PNG")]
+            ]
+            self.reply(200, {"success": True, "message": "", "data": {"page": page}})
+            return
         if plugin_id == "VueCompatDemo":
             self.reply(200, {"success": True, "message": "", "data": {"render_mode": "vue", "page": []}})
             return
         page = [
+            {
+                "component": "VAlert",
+                "props": {"type": "info", "text": "嵌套进度条", "title": "进度适配回归"},
+                "content": [
+                    {"component": "VProgressLinear", "props": {"model-value": 1, "height": "8px", "rounded": False}},
+                    {
+                        "component": "div",
+                        "props": {"style": "position: relative; height: 10px; border-radius: 5px; overflow: hidden"},
+                        "content": [
+                            {"component": "VProgressLinear", "props": {"model-value": 120, "height": 10, "color": "error"}},
+                            {"component": "VProgressLinear", "props": {"modelValue": "42", "height": 10, "color": "success", "bg-opacity": 0}},
+                        ],
+                    },
+                ],
+            },
             {
                 "component": "VRow",
                 "content": [
@@ -2415,6 +2571,11 @@ export async function get(moduleName) {
             with self.server.lock:
                 profile["counts"]["image-auth-rejected"] += 1
             self.reply(401, {"success": False})
+        elif re.fullmatch(r"https://images\.example\.test/animated/(?:two-frames\.(?:gif|png|webp)|static\.png)", reference):
+            with self.server.lock:
+                profile["counts"]["image-served"] += 1
+                profile["counts"][f"image:{reference.rsplit('/', 1)[-1]}"] += 1
+            self.reply_image(reference)
         elif not re.fullmatch(
             r"https://images\.example\.test/(?:1[0-9]{2}|3[0-9]{2}|5[0-9]{2})/(?:poster|backdrop)\.png",
             reference,
@@ -2502,7 +2663,7 @@ export async function get(moduleName) {
     @staticmethod
     def mediaserver_fixture(endpoint, query, mode):
         """在 mediaserver 验收模式下返回多维 Emby 风格媒体库浏览、三层详情与播前选轨夹具。"""
-        if mode != "mediaserver":
+        if mode not in {"mediaserver", "watch-state", "watch-state-refreshed"}:
             if endpoint == "api/v1/mediaserver/browse":
                 return {"items": [], "total_count": 0, "start_index": 0, "limit": 30, "has_more": False}
             if endpoint == "api/v1/mediaserver/filters":
@@ -2537,6 +2698,19 @@ export async function get(moduleName) {
                 }
             ]
         if endpoint == "api/v1/mediaserver/latest":
+            if mode in {"watch-state", "watch-state-refreshed"}:
+                count = 8 if mode == "watch-state" else 7
+                return [
+                    {"id": "series-100", "item_id": "series-100", "server": server,
+                     "type": "电视剧", "item_type": "Series", "title": "待看剧集",
+                     "played": False, "unplayed_count": count,
+                     "image": "https://images.example.test/301/poster.png"},
+                    {"id": "done", "item_id": "done", "server": server,
+                     "type": "电视剧", "item_type": "Season", "title": "已看完的季",
+                     "played": True, "unplayed_count": 0},
+                    {"id": "unknown", "item_id": "unknown", "server": server,
+                     "type": "电视剧", "item_type": "Series", "title": "未知观看状态"},
+                ]
             return [
                 {
                     "id": "series-100", "item_id": "series-100", "server": "Emby", "type": "Series",
@@ -2557,6 +2731,18 @@ export async function get(moduleName) {
                 "sort_options": ["date_created", "title", "premiere_date", "rating", "date_played"],
             }
         if endpoint == "api/v1/mediaserver/browse":
+            if mode in {"watch-state", "watch-state-refreshed"}:
+                count = 8 if mode == "watch-state" else 7
+                items = [
+                    {"item_id": "series-100", "server": server, "item_type": "Series", "title": "待看剧集",
+                     "played": True, "unplayed_count": count, "child_count": 99},
+                    {"item_id": "season-pending", "server": server, "item_type": "Season", "title": "待看的季",
+                     "played": False, "unplayed_count": 3},
+                    {"item_id": "done", "server": server, "item_type": "Season", "title": "已看完的季",
+                     "played": True, "unplayed_count": 0},
+                    {"item_id": "unknown", "server": server, "item_type": "Series", "title": "未知观看状态"},
+                ]
+                return {"items": items, "total_count": len(items), "has_more": False}
             items = [
                 {
                     "item_id": "series-100", "server": server, "server_type": "emby",
@@ -2816,6 +3002,11 @@ export async function get(moduleName) {
                     "duration_ms": 40000,
                     "resume_position_ms": 0,
                     "subtitles": [],
+                    "chapters": ([
+                        {"start_ms": 0, "title": "片头", "image_url": None},
+                        {"start_ms": 10000, "title": "正片", "image_url": None},
+                        {"start_ms": 25000, "title": "片尾", "image_url": None},
+                    ] if item_id == "ep-101" else []),
                 },
             },
             headers={

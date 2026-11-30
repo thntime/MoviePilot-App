@@ -107,7 +107,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.moviepilot.designsystem.NativeAsyncImage as AsyncImage
 import com.moviepilot.designsystem.AdaptiveDeviceLayout
 import com.moviepilot.designsystem.CinematicGlassSurface
 import com.moviepilot.designsystem.CinematicPanel
@@ -437,7 +437,7 @@ fun DiscoverScreen(
     }
 
     LaunchedEffect(repository) {
-        repository.playbackProgressReporter.playbackStoppedEvents.collect {
+        kotlinx.coroutines.flow.merge(repository.playbackProgressReporter.playbackStoppedEvents, repository.watchStateChanges).collect {
             val refreshed = repository.fetchContinueWatching()
             continueItems = refreshed
             syncDiscoverCache()
@@ -800,6 +800,7 @@ fun DiscoverScreen(
                                                                             playSessionId = manifest.playSessionId,
                                                                             progressSyncMode = manifest.progressSyncMode,
                                                                             resumePositionMs = manifest.resumePositionMs,
+                                                                            chapters = manifest.chapters,
                                                                             subtitles = manifest.subtitles.map {
                                                                                 SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                                                                             },
@@ -1159,7 +1160,8 @@ fun DiscoverScreen(
                                                     year = item.year,
                                                     posterUrl = item.posterPath,
                                                     voteAverage = 0.0,
-                                                    inLibrary = true,
+                                                    unplayedCount = item.unplayedEpisodeCount,
+                                                    watched = item.showsWatchedBadge,
                                                     onClick = { onOpenMedia(item) },
                                                     modifier = Modifier.width(posterWidth),
                                                 )
@@ -1194,6 +1196,7 @@ fun DiscoverScreen(
                                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
                                             items(mediaLibraries, key = { "${it.server}_${it.id}" }) { lib ->
+                                                var coverLoaded by remember(lib.imageUrl) { mutableStateOf(false) }
                                                 // 纯净封面呈现（不叠标题遮罩避免挡住封面自带文字），左上角展示服务器品牌图标，右上角展示入库数量
                                                 Box(
                                                     modifier = Modifier
@@ -1205,14 +1208,8 @@ fun DiscoverScreen(
                                                         .clickable { onOpenMediaLibrary(lib) },
                                                     contentAlignment = Alignment.Center,
                                                 ) {
-                                                    if (!lib.imageUrl.isNullOrBlank()) {
-                                                        AsyncImage(
-                                                            model = lib.imageUrl,
-                                                            contentDescription = lib.name,
-                                                            contentScale = ContentScale.Crop,
-                                                            modifier = Modifier.fillMaxSize(),
-                                                        )
-                                                    } else {
+                                                    // 加载中或失败时沿用无封面的品牌图标与库名，成功后再隐藏占位。
+                                                    if (!coverLoaded) {
                                                         Column(
                                                             horizontalAlignment = Alignment.CenterHorizontally,
                                                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1232,6 +1229,17 @@ fun DiscoverScreen(
                                                                 overflow = TextOverflow.Ellipsis,
                                                             )
                                                         }
+                                                    }
+                                                    if (!lib.imageUrl.isNullOrBlank()) {
+                                                        AsyncImage(
+                                                            model = lib.imageUrl,
+                                                            contentDescription = lib.name,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize(),
+                                                            onLoading = { coverLoaded = false },
+                                                            onSuccess = { coverLoaded = true },
+                                                            onError = { coverLoaded = false },
+                                                        )
                                                     }
                                                     if (lib.server.isNotBlank()) {
                                                         Box(
@@ -2839,6 +2847,7 @@ fun GlobalSearchScreen(
                                                     playSessionId = manifest.playSessionId,
                                                     progressSyncMode = manifest.progressSyncMode,
                                                     resumePositionMs = manifest.resumePositionMs,
+                                                    chapters = manifest.chapters,
                                                     subtitles = manifest.subtitles.map {
                                                         SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                                                     },

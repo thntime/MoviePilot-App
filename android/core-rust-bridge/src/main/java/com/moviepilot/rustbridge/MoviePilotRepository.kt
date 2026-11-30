@@ -6,6 +6,8 @@ import android.content.Intent
 import com.moviepilot.rustcore.PermissionsFfi
 import com.moviepilot.rustcore.SseEventFfi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +27,8 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.math.roundToInt
 
 /** 已启用插件可绑定的桌面小组件目录描述项（兼容 `/api/v1/plugin/widgets/meta` 与仪表盘兜底）。 */
@@ -80,6 +84,9 @@ class MoviePilotRepository(context: Context) {
     val transport = NativeHttpTransport(allowSelfSignedTls = { secretStore.allowSelfSignedTls })
     val cloudflareOAuth = CloudflareAccessOAuthManager(secretStore, transport)
     val playbackProgressReporter = PlaybackProgressReporter(appContext)
+    private val _watchStateChanges = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
+    /** 手动标记获服务器确认后通知媒体页面重新读取状态。 */
+    val watchStateChanges = _watchStateChanges.asSharedFlow()
     val playbackRouteResolver = PlaybackRouteResolver(appContext)
     val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
 
@@ -360,7 +367,7 @@ class MoviePilotRepository(context: Context) {
             return LoginOutcome.Failure("服务端未返回有效访问令牌")
         }
 
-        val superUser = root.bool("super_user") ?: true
+        val superUser = root.bool("super_user") ?: false
         val userName = root.str("user_name") ?: username.trim()
         val userLevel = root.int("level") ?: root["data"].asObj()?.int("level") ?: 1
         val avatar = root.str("avatar")
@@ -433,7 +440,7 @@ class MoviePilotRepository(context: Context) {
         return RustCoreBridge.parsePasskeyProviderEnabled(resp.body)
     }
 
-    /** 使用系统浏览器完成 `moviepilot.passkey` v1 通行密钥认证并激活实例会话。 */
+    /** 使用应用内系统认证窗口完成 `moviepilot.passkey` v1 通行密钥认证并激活实例会话。 */
     suspend fun loginWithPasskey(
         serverUrl: String,
         username: String = "",
@@ -506,10 +513,13 @@ class MoviePilotRepository(context: Context) {
             if (err is PasskeyCanceledException || err.message == "canceled") {
                 return LoginOutcome.Failure("", canceled = true)
             }
-            val msg = if (err.message == "expired") {
-                "通行密钥验证已过期，请重新尝试。"
-            } else {
-                "未能完成通行密钥验证，请重新尝试。"
+            val msg = when (err) {
+                is PasskeyBrowserUnavailableException -> "当前设备没有可用的应用内认证浏览器，请安装或启用支持的浏览器后重试。"
+                else -> if (err.message == "expired") {
+                    "通行密钥验证已过期，请重新尝试。"
+                } else {
+                    "未能完成通行密钥验证，请重新尝试。"
+                }
             }
             return LoginOutcome.Failure(msg)
         }
@@ -555,7 +565,7 @@ class MoviePilotRepository(context: Context) {
             return LoginOutcome.Failure("未能完成通行密钥验证，请重新尝试。")
         }
 
-        val superUser = payloadObj.bool("super_user") ?: root.bool("super_user") ?: true
+        val superUser = payloadObj.bool("super_user") ?: root.bool("super_user") ?: false
         val userName = payloadObj.str("user_name") ?: root.str("user_name") ?: trimmedUser
         val userLevel = payloadObj.int("level") ?: root.int("level") ?: 1
         val avatar = payloadObj.str("avatar") ?: root.str("avatar")
@@ -590,6 +600,8 @@ class MoviePilotRepository(context: Context) {
             }
         }
 
+        // 离开或切换实例后，迟到的完成响应不能再写入凭据或激活旧会话。
+        currentCoroutineContext().ensureActive()
         if (secretStore.keepLogin) {
             secretStore.saveToken(cleanUrl, token)
         }
@@ -616,6 +628,9 @@ class MoviePilotRepository(context: Context) {
         transport.clearCookies()
         resourceCookiePrimed = false
         clearSessionCaches()
+        runCatching {
+            appContext.getSharedPreferences("mp_agent_state_v3", Context.MODE_PRIVATE).edit().clear().apply()
+        }
         val current = _session.value
         val url = when (current) {
             is SessionState.Authenticated -> current.serverUrl
@@ -781,6 +796,31 @@ class MoviePilotRepository(context: Context) {
         }
 
         return candidate
+    }
+
+    /**
+     * 解析插件图标地址（对齐 Web `PluginCard.vue` / `PluginAppCard.vue` 与 iOS `NativePluginIconView`）：
+     * - `data:image/`、`http://`、`https://` 与 `/api/...` 沿用通用图片代理与缓存策略；
+     * - 合法裸文件名及可选 `plugin_icon/` 相对路径解析为同源 `{serverUrl}/plugin_icon/{encoded}`，
+     *   若直连后端端口或前端静态目录缺失，则由 `NativeHttpTransport.buildImageClient` 自动回退官方插件仓库图标；
+     * - 空值、无扩展名、路径分隔符及 `..` 一律返回 `null` 回退默认插件图标。
+     */
+    fun resolvePluginIconUrl(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        if (trimmed.equals("null", ignoreCase = true) || trimmed.equals("none", ignoreCase = true)) return null
+        if (
+            trimmed.startsWith("data:image/") ||
+            trimmed.startsWith("http://") ||
+            trimmed.startsWith("https://") ||
+            trimmed.startsWith("/api/")
+        ) {
+            return resolveImageUrl(trimmed)
+        }
+        val fileName = extractSafePluginIconFileName(trimmed) ?: return null
+        val auth = _session.value as? SessionState.Authenticated ?: return null
+        val encoded = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+        return "${auth.serverUrl.trimEnd('/')}/plugin_icon/$encoded"
     }
 
     /** 为公开外链构造服务端代理回退地址（保持当前全局缓存开关，外部图源启用 `proxy=1`）。 */
@@ -1753,6 +1793,9 @@ class MoviePilotRepository(context: Context) {
                     serverType = serverType,
                     source = serverName,
                     inLibrary = true,
+                    serverItemType = obj.str("item_type") ?: obj.str("type"),
+                    played = obj.bool("played"),
+                    unplayedCount = obj.int("unplayed_count")?.takeIf { it >= 0 },
                     rawJson = obj.toString(),
                 )
             }
@@ -1876,7 +1919,13 @@ class MoviePilotRepository(context: Context) {
             quality = obj.str("quality") ?: "",
             resolution = obj.str("resolution") ?: "",
             effect = obj.str("effect") ?: "",
+            audioQuality = obj.str("audio_quality") ?: "",
+            audioFormat = obj.str("audio_format") ?: "",
+            minBitrate = obj.int("min_bitrate") ?: 0,
+            minBitDepth = obj.int("min_bit_depth") ?: 0,
+            minSampleRate = obj.int("min_sample_rate") ?: 0,
             bestVersion = (obj.int("best_version") ?: 0) == 1 || obj.bool("best_version") == true,
+            bestVersionFull = (obj.int("best_version_full") ?: 0) == 1 || obj.bool("best_version_full") == true,
             sites = obj["sites"].asArr()?.mapNotNull { it.asPrim()?.intOrNull } ?: emptyList(),
             filterGroups = obj["filter_groups"].asArr()?.mapNotNull { it.asPrim()?.content?.takeIf { s -> s != "null" } } ?: emptyList(),
             searchImdbId = (obj.int("search_imdbid") ?: 0) == 1 || obj.bool("search_imdbid") == true,
@@ -2402,7 +2451,11 @@ class MoviePilotRepository(context: Context) {
         baseMap["year"] = JsonPrimitive(item.year.trim())
         baseMap["type"] = JsonPrimitive(canonicalType)
         if (isTv) {
-            baseMap["season"] = JsonPrimitive(item.season ?: 1)
+            if (item.season != null) {
+                baseMap["season"] = JsonPrimitive(item.season)
+            } else {
+                baseMap["season"] = kotlinx.serialization.json.JsonNull
+            }
         } else {
             baseMap.remove("season")
         }
@@ -2414,18 +2467,26 @@ class MoviePilotRepository(context: Context) {
             baseMap.remove("media_id")
         }
         baseMap["total_episode"] = JsonPrimitive(item.totalEpisode)
-        if (item.startEpisode != null) baseMap["start_episode"] = JsonPrimitive(item.startEpisode) else baseMap.remove("start_episode")
+        baseMap["start_episode"] = JsonPrimitive(item.startEpisode ?: 0)
         baseMap["quality"] = JsonPrimitive(normalizeSubscribeFilterOption("quality", item.quality))
         baseMap["resolution"] = JsonPrimitive(normalizeSubscribeFilterOption("resolution", item.resolution))
         baseMap["effect"] = JsonPrimitive(normalizeSubscribeFilterOption("effect", item.effect))
+        if (canonicalType == "音乐") {
+            baseMap["audio_quality"] = if (item.audioQuality.isBlank()) kotlinx.serialization.json.JsonNull else JsonPrimitive(item.audioQuality)
+            baseMap["audio_format"] = if (item.audioFormat.isBlank()) kotlinx.serialization.json.JsonNull else JsonPrimitive(item.audioFormat)
+            baseMap["min_bitrate"] = if (item.minBitrate > 0) JsonPrimitive(item.minBitrate) else kotlinx.serialization.json.JsonNull
+            baseMap["min_bit_depth"] = if (item.minBitDepth > 0) JsonPrimitive(item.minBitDepth) else kotlinx.serialization.json.JsonNull
+            baseMap["min_sample_rate"] = if (item.minSampleRate > 0) JsonPrimitive(item.minSampleRate) else kotlinx.serialization.json.JsonNull
+        }
         baseMap["best_version"] = JsonPrimitive(if (item.bestVersion) 1 else 0)
+        baseMap["best_version_full"] = JsonPrimitive(if (item.bestVersion && item.bestVersionFull) 1 else 0)
         baseMap["sites"] = JsonArray(item.sites.map { JsonPrimitive(it) })
         baseMap["filter_groups"] = JsonArray(item.filterGroups.map { JsonPrimitive(it) })
         baseMap["search_imdbid"] = JsonPrimitive(if (item.searchImdbId) 1 else 0)
         if (item.searchInterval != null && item.searchInterval > 0) {
             baseMap["search_interval"] = JsonPrimitive(item.searchInterval)
         } else {
-            baseMap.remove("search_interval")
+            baseMap["search_interval"] = kotlinx.serialization.json.JsonNull
         }
         baseMap["keyword"] = JsonPrimitive(item.keyword)
         baseMap["save_path"] = JsonPrimitive(item.savePath)
@@ -3962,7 +4023,11 @@ class MoviePilotRepository(context: Context) {
         return ok to (obj?.str("message") ?: if (ok) "已复用工作流「${share.shareTitle.ifBlank { share.name }}」" else "复用失败（HTTP ${resp.status}）")
     }
 
-    suspend fun fetchPlugins(installedOnly: Boolean, forceRefresh: Boolean = false): List<PluginItemDto> {
+    suspend fun fetchPlugins(installedOnly: Boolean, forceRefresh: Boolean = false): List<PluginItemDto> =
+        fetchPluginsOrNull(installedOnly = installedOnly, forceRefresh = forceRefresh).orEmpty()
+
+    /** 查询已安装或市场插件列表；网络失败或非 2xx 时返回 `null`，避免把失败误当作空列表覆盖更新标记。 */
+    suspend fun fetchPluginsOrNull(installedOnly: Boolean, forceRefresh: Boolean = false): List<PluginItemDto>? {
         if (!forceRefresh) {
             val cached = if (installedOnly) cachedInstalledPlugins else cachedMarketPlugins
             if (!cached.isNullOrEmpty()) return cached
@@ -4008,6 +4073,9 @@ class MoviePilotRepository(context: Context) {
             }
             Triple(listDeferred.await(), remotesDeferred.await(), statsDeferred.await() to ratingsDeferred.await())
         }
+        if (resp == null || resp.status !in 200..299) {
+            return null
+        }
         val statsResp = statsAndRatings.first
         val ratingsResp = statsAndRatings.second
         val remoteVueIds = if (remotesResp != null) {
@@ -4037,10 +4105,11 @@ class MoviePilotRepository(context: Context) {
         } else {
             emptyMap()
         }
-        return extractArray(resp?.body).mapNotNull { el ->
+        return extractArray(resp.body).mapNotNull { el ->
             val obj = el.asObj() ?: return@mapNotNull null
             val id = obj.str("id") ?: return@mapNotNull null
-            val sourceId = obj.str("source_plugin_id")?.lowercase()
+            val rawSourceId = obj.str("source_plugin_id").orEmpty()
+            val sourceId = rawSourceId.takeIf { it.isNotBlank() }?.lowercase()
             val rawRenderMode = obj.str("render_mode")
             val resolvedRenderMode = if (
                 rawRenderMode.equals("vue", ignoreCase = true) ||
@@ -4065,7 +4134,7 @@ class MoviePilotRepository(context: Context) {
                 desc = obj.str("plugin_desc") ?: "",
                 version = obj.str("plugin_version") ?: "1.0.0",
                 author = obj.str("plugin_author") ?: "",
-                icon = resolveImageUrl(obj.str("plugin_icon")),
+                icon = resolvePluginIconUrl(obj.str("plugin_icon")),
                 labels = labels,
                 installed = obj.bool("installed") ?: installedOnly,
                 state = obj.bool("state") ?: false,
@@ -4073,6 +4142,7 @@ class MoviePilotRepository(context: Context) {
                 hasUpdate = obj.bool("has_update") ?: false,
                 renderMode = resolvedRenderMode,
                 repoUrl = obj.str("repo_url").orEmpty(),
+                sourcePluginId = rawSourceId,
                 installCount = mergedDownloads,
                 addTime = obj.int("add_time") ?: 0,
                 averageRating = obj.dbl("average_rating")
@@ -4081,12 +4151,10 @@ class MoviePilotRepository(context: Context) {
                     ?: 0.0,
             )
         }.distinctBy { it.id }.also { parsed ->
-            if (parsed.isNotEmpty() || resp?.status in 200..299) {
-                if (installedOnly) {
-                    cachedInstalledPlugins = parsed
-                } else {
-                    cachedMarketPlugins = parsed
-                }
+            if (installedOnly) {
+                cachedInstalledPlugins = parsed
+            } else {
+                cachedMarketPlugins = parsed
             }
         }
     }
@@ -4102,8 +4170,12 @@ class MoviePilotRepository(context: Context) {
         val obj = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
         val ok = obj?.bool("success") ?: (resp.status in 200..299)
         if (ok) {
-            cachedInstalledPlugins = null
-            cachedMarketPlugins = null
+            cachedInstalledPlugins = cachedInstalledPlugins?.let {
+                PluginUpdateReconciler.markPluginUpdated(it, pluginId)
+            }
+            cachedMarketPlugins = cachedMarketPlugins?.let {
+                PluginUpdateReconciler.markPluginUpdated(it, pluginId)
+            }
         }
         return ok to (obj?.str("message") ?: if (ok) (if (force) "插件更新成功" else "插件安装成功") else "安装失败（HTTP ${resp.status}）")
     }
@@ -4456,6 +4528,7 @@ class MoviePilotRepository(context: Context) {
         return MediaServerBrowsePageDto(items = items, totalCount = total, hasMore = hasMore)
     }
 
+    /** 浏览、季和分集列表共用解析；观看数据仅取当前返回条目，不用库存推算。 */
     private fun parseMediaServerBrowseItem(el: JsonElement, defaultServer: String = ""): MediaServerBrowseItemDto? {
         val obj = el.asObj() ?: return null
         val itemId = obj.str("item_id") ?: obj.str("id") ?: return null
@@ -4487,14 +4560,38 @@ class MoviePilotRepository(context: Context) {
             seasonNumber = obj.int("season_number"),
             episodeNumber = obj.int("episode_number"),
             childCount = obj.int("child_count"),
-            played = obj.bool("is_played") ?: obj.bool("played") ?: false,
+            played = obj.strictBoolean("is_played") ?: obj.strictBoolean("played") ?: false,
+            playedKnown = obj.strictBoolean("is_played") != null || obj.strictBoolean("played") != null,
             playedPercentage = obj.dbl("played_percentage") ?: obj.dbl("percent") ?: 0.0,
             resumePositionMs = obj.lng("resume_position_ms") ?: 0L,
             userRating = obj.dbl("rating") ?: obj.dbl("vote_average") ?: obj.dbl("community_rating") ?: 0.0,
-            unplayedCount = obj.int("unplayed_count"),
+            unplayedCount = obj["unplayed_count"].asPrim()?.takeUnless { it.isString }?.intOrNull?.takeIf { it >= 0 },
             tmdbId = obj.int("tmdbid") ?: obj.int("tmdb_id") ?: obj.str("tmdb_id")?.toIntOrNull(),
             mediaId = obj.str("media_id"),
         )
+    }
+
+    /** 观看状态只接受 JSON 布尔值，字符串不能伪装为明确状态或成功回执。 */
+    private fun JsonObject.strictBoolean(key: String): Boolean? = this[key].asPrim()?.takeUnless { it.isString }?.booleanOrNull
+
+    /** 使用当前绑定账号标记或取消已播放，严格核验回执，失败时不广播刷新。 */
+    suspend fun setMediaServerPlayed(server: String, itemId: String, played: Boolean): Result<Unit> {
+        val auth = _session.value as? SessionState.Authenticated
+            ?: return Result.failure(IllegalStateException("未登录"))
+        val payload = buildJsonObject {
+            put("server", server)
+            put("item_id", itemId)
+            put("played", played)
+        }
+        val response = authedRequest(listOf("mediaserver", "played"), method = "POST",
+            body = payload.toString(), expectedSession = auth).getOrElse { return Result.failure(it) }
+        if (_session.value != auth) return Result.failure(IllegalStateException("请求所属会话已切换"))
+        val receipt = runCatching { json.parseToJsonElement(response.body).asObj() }.getOrNull()
+        if (response.status !in 200..299 || receipt?.strictBoolean("success") != true || receipt.strictBoolean("data") != played) {
+            return Result.failure(IllegalStateException(parseApiErrorDetail(response.body) ?: "服务器未确认修改已播放状态"))
+        }
+        _watchStateChanges.tryEmit(server to itemId)
+        return Result.success(Unit)
     }
 
     /**
@@ -4638,7 +4735,8 @@ class MoviePilotRepository(context: Context) {
             seasonCount = obj.int("season_count"),
             episodeCount = obj.int("episode_count"),
             childCount = obj.int("child_count"),
-            played = obj.bool("played") ?: false,
+            played = obj.strictBoolean("played") ?: false,
+            playedKnown = obj.strictBoolean("played") != null,
             playedPercentage = obj.dbl("played_percentage") ?: 0.0,
             resumePositionMs = obj.lng("resume_position_ms") ?: 0L,
             mediaSources = mediaSources,
@@ -4993,6 +5091,11 @@ class MoviePilotRepository(context: Context) {
             proxyFallbackUrl = resolvedRoutes.proxyFallbackUrl,
             originUrl = auth.serverUrl,
             subtitles = subs,
+            chapters = obj["chapters"].asArr().orEmpty().mapNotNull { entry ->
+                val chapter = entry.asObj() ?: return@mapNotNull null
+                val start = chapter.lng("start_ms")?.takeIf { it >= 0L } ?: return@mapNotNull null
+                PlaybackChapterDto(startMs = start, title = chapter.str("title").orEmpty())
+            }.distinctBy { it.startMs }.sortedBy { it.startMs },
             lyricsUrl = lyricsUrl,
             durationMs = obj.lng("duration_ms") ?: ((obj.dbl("duration") ?: 0.0) * 1000.0).toLong(),
             resumePositionMs = obj.lng("position_ms") ?: obj.lng("resume_position_ms") ?: 0L,
@@ -5692,6 +5795,83 @@ class MoviePilotRepository(context: Context) {
         return streamAgentChatPayload(body)
     }
 
+    // ==================== Agent 助手形象（`plugin/agent_pets` + `user/config/AgentPet`） ====================
+
+        /** 获取服务端公布且当前账号可用的插件助手列表。 */
+    suspend fun fetchAgentPets(): List<AgentPetDeclarationDto> {
+        val resp = authedRequest(listOf("plugin", "agent_pets")).getOrNull() ?: return emptyList()
+        if (resp.status !in 200..299) return emptyList()
+        return extractArray(resp.body).mapNotNull { el ->
+            val o = el.asObj() ?: return@mapNotNull null
+            val pid = o.str("plugin_id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val key = o.str("key")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val mode = o.str("mode")?.takeIf { it == "stage" || it == "renderer" } ?: return@mapNotNull null
+            val apiVer = o.int("api_version") ?: 1
+            if (apiVer != 1) return@mapNotNull null
+            val randomActions = o["random_actions"].asArr()?.mapNotNull { it.asPrim()?.content?.takeIf { s -> s.isNotBlank() } }
+            AgentPetDeclarationDto(
+                pluginId = pid,
+                sourcePluginId = o.str("source_plugin_id")?.takeIf { it.isNotBlank() } ?: pid,
+                pluginName = o.str("plugin_name")?.takeIf { it.isNotBlank() } ?: pid,
+                key = key,
+                name = o.str("name")?.takeIf { it.isNotBlank() } ?: key,
+                description = o.str("description").orEmpty(),
+                mode = mode,
+                component = o.str("component")?.trim()?.removePrefix("./")?.ifBlank { "AgentPet" } ?: "AgentPet",
+                apiVersion = apiVer,
+                previewUrl = resolveImageUrl(o.str("preview_url")) ?: o.str("preview_url"),
+                avatarUrl = resolveImageUrl(o.str("avatar_url")) ?: o.str("avatar_url"),
+                remoteUrl = o.str("remote_url"),
+                pluginVersion = o.str("plugin_version"),
+                bubbles = o.str("bubbles"),
+                randomActions = randomActions,
+            )
+        }
+    }
+
+        /** 读取当前用户持久化的助手形象选择。 */
+    suspend fun fetchAgentPetSelection(): AgentPetSelection {
+        val resp = authedRequest(listOf("user", "config", "AgentPet")).getOrNull() ?: return AgentPetSelection.FollowDefault
+        if (resp.status !in 200..299) return AgentPetSelection.FollowDefault
+        val obj = extractObject(resp.body) ?: return AgentPetSelection.FollowDefault
+        val valueEl = obj["value"] ?: return AgentPetSelection.FollowDefault
+        if (valueEl is JsonPrimitive && valueEl.isString && valueEl.content == "builtin") {
+            return AgentPetSelection.Builtin
+        }
+        val mapObj = valueEl.asObj()
+        if (mapObj != null) {
+            val pid = mapObj.str("plugin_id")?.takeIf { it.isNotBlank() }
+            val key = mapObj.str("key")?.takeIf { it.isNotBlank() }
+            if (pid != null && key != null) {
+                return AgentPetSelection.Plugin(pid, key)
+            }
+        }
+        return AgentPetSelection.FollowDefault
+    }
+
+        /** 保存用户的助手形象选择，返回服务端是否接受。 */
+    suspend fun saveAgentPetSelection(selection: AgentPetSelection): Boolean {
+        val body = when (selection) {
+            AgentPetSelection.FollowDefault -> "null"
+            AgentPetSelection.Builtin -> "\"builtin\""
+            is AgentPetSelection.Plugin -> """{"plugin_id":"${esc(selection.pluginId)}","key":"${esc(selection.key)}"}"""
+        }
+        val resp = authedRequest(
+            segments = listOf("user", "config", "AgentPet"),
+            method = "POST",
+            body = body,
+        ).getOrNull() ?: return false
+        return resp.status in 200..299
+    }
+
+        /** 读取管理员配置的默认助手形象标识。 */
+    suspend fun fetchGlobalAgentPetDefault(): String {
+        val resp = authedRequest(listOf("system", "global", "user")).getOrNull() ?: return ""
+        if (resp.status !in 200..299) return ""
+        val obj = extractObject(resp.body) ?: return ""
+        return obj.str("AI_AGENT_PET")?.trim().orEmpty()
+    }
+
     // ==================== 100% JsonNull-Safe 解析工具 ====================
 
     private fun extractArray(body: String?): List<JsonElement> {
@@ -6182,6 +6362,29 @@ class MoviePilotRepository(context: Context) {
                 else -> return raw
             }
             return aliases[trimmed.lowercase()] ?: raw
+        }
+
+        internal val PLUGIN_ICON_FILENAME_REGEX = Regex(
+            "^[A-Za-z0-9_][A-Za-z0-9._+\\-]*\\.(?:png|jpe?g|webp|svg|gif|ico)$",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /** 提取并校验插件相对图标的合法裸文件名（兼容 `./plugin_icon/`、`/plugin_icon/`、`plugin_icon/` 前缀），拒绝路径穿越或非法扩展名。 */
+        internal fun extractSafePluginIconFileName(raw: String?): String? {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.equals("null", ignoreCase = true) || trimmed.equals("none", ignoreCase = true)) return null
+            if (trimmed.contains("..") || trimmed.contains('\\')) return null
+            val candidate = when {
+                trimmed.startsWith("./plugin_icon/") -> trimmed.removePrefix("./plugin_icon/")
+                trimmed.startsWith("/plugin_icon/") -> trimmed.removePrefix("/plugin_icon/")
+                trimmed.startsWith("plugin_icon/") -> trimmed.removePrefix("plugin_icon/")
+                else -> trimmed
+            }
+            if (candidate.isEmpty() || candidate.contains('/') || candidate.contains('\\') || candidate.contains("..")) {
+                return null
+            }
+            return candidate.takeIf { PLUGIN_ICON_FILENAME_REGEX.matches(it) }
         }
     }
 }

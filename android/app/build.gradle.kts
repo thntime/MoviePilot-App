@@ -30,8 +30,8 @@ val hasReleaseKeystore = releaseKeystoreFile != null && releaseKeystoreFile.isFi
 
 android {
     namespace = "com.moviepilot.app"
-    compileSdk = 35
-    buildToolsVersion = "35.0.0"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.moviepilot.app"
@@ -110,5 +110,6 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.coil.gif)
     testImplementation(libs.junit)
 }

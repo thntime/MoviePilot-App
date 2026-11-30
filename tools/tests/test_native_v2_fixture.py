@@ -44,6 +44,29 @@ class NativeFixtureTests(unittest.TestCase):
         with response:
             return response.status, json.load(response)
 
+    def test_latest_watch_state_distinguishes_counts_and_unknown(self):
+        """观看状态夹具允许真实 HTTP 刷新，不把未知值补成零或勾选。"""
+        for mode, expected in [("watch-state", 8), ("watch-state-refreshed", 7)]:
+            with self.server.lock:
+                self.server.profiles["a"]["mode"] = mode
+            status, response = self.request("/a/api/v1/mediaserver/latest?server=Emby", token="synthetic-native-a")
+            self.assertEqual(status, 200)
+            rows = response["data"]
+            self.assertEqual(rows[0]["unplayed_count"], expected)
+            self.assertTrue(rows[1]["played"])
+            self.assertNotIn("unplayed_count", rows[2])
+            self.assertNotIn("played", rows[2])
+            status, browse = self.request("/a/api/v1/mediaserver/browse?server=Emby&library_id=lib-tv", token="synthetic-native-a")
+            self.assertEqual(status, 200)
+            cards = browse["data"]["items"]
+            self.assertEqual(cards[0]["unplayed_count"], expected)
+            self.assertTrue(cards[0]["played"])
+            self.assertEqual(cards[1]["unplayed_count"], 3)
+            self.assertTrue(cards[2]["played"])
+            self.assertNotIn("unplayed_count", cards[3])
+            self.assertNotIn("played", cards[3])
+        self.assertEqual(self.request("/a/api/v1/mediaserver/latest?server=Emby", token="synthetic-native-b")[0], 401)
+
     def test_agent_and_dashboard_use_current_routes(self):
         """当前 Agent 命名空间和首页遥测均有显式夹具，旧接口不能悄悄继续成功。"""
         for endpoint in ("message/agent/commands", "message/agent/sessions", "dashboard/cpu",
@@ -162,6 +185,25 @@ class NativeFixtureTests(unittest.TestCase):
         _, dashboard = self.request("/a/api/v1/dashboard/statistic", token="synthetic-native-a")
         self.assertIsNone(dashboard["data"]["episode_count"])
         self.assertEqual(dashboard["data"]["episode_count_month"], 4)
+
+    def test_animated_images_preserve_bytes_and_resource_authentication(self):
+        """三端共用动画经真实 HTTP 返回原始字节，仍拒绝用主令牌替代资源 Cookie。"""
+        self.request("/__native/config", b'{"profile":"a","mode":"animated-images"}')
+        status, page = self.request("/a/api/v1/plugin/page/DemoPlugin", token="synthetic-native-a")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(page["data"]["page"]), 4)
+        cookie = "MoviePilot=" + MODULE.NativeHandler.resource_token("a")
+        for name, mime in [("two-frames.gif", "image/gif"), ("two-frames.png", "image/png"),
+                           ("two-frames.webp", "image/webp"), ("static.png", "image/png")]:
+            path = self.base + "/a/api/v1/system/img/0?imgurl=https://images.example.test/animated/" + name
+            with urlopen(Request(path, headers={"Cookie": cookie}), timeout=2) as response:
+                expected = (Path(__file__).resolve().parents[2] / "shared/fixtures/animated-images" / name).read_bytes()
+                self.assertEqual(response.headers.get_content_type(), mime)
+                self.assertEqual(response.read(), expected)
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(Request(path, headers={"Authorization": "Bearer synthetic-native-a"}), timeout=2)
+            self.assertEqual(rejected.exception.code, 401)
+            rejected.exception.close()
 
     def test_log_snapshot_is_finite_newest_first_and_resource_authenticated(self):
         """有限日志文本必须使用资源 Cookie，并保持后端倒序与管理员边界。"""
@@ -305,6 +347,10 @@ class NativeFixtureTests(unittest.TestCase):
             self.base + "/a/api/v1/plugin/file/vuecompatdemo/dist/assets/remoteEntry.js",
             headers={"Authorization": "Bearer synthetic-native-a"},
         )
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(js_req, timeout=5)
+        self.assertEqual(denied.exception.code, 401)
+        js_req.add_header("Cookie", f"MoviePilot={MODULE.NativeHandler.resource_token('a')}")
         with urlopen(js_req, timeout=5) as js_resp:
             self.assertEqual(js_resp.status, 200)
             self.assertIn("javascript", js_resp.headers.get("Content-Type", ""))

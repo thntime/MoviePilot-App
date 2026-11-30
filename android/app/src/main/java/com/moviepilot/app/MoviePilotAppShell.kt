@@ -135,6 +135,9 @@ import com.moviepilot.media.FloatingMiniMusicBar
 import com.moviepilot.media.LocalPlaybackHistoryStore
 import com.moviepilot.media.EmbeddedAudioMetadataFetcher
 import com.moviepilot.media.MediaPlaybackRequest
+import com.moviepilot.media.ExternalPlaybackService
+import com.moviepilot.media.ExternalPlayerLauncher
+import com.moviepilot.media.ExternalPlayerPicker
 import com.moviepilot.media.NativeMediaPlayerOverlay
 import com.moviepilot.media.PlaybackServiceBridge
 import com.moviepilot.media.QueueTrackSpec
@@ -142,6 +145,10 @@ import com.moviepilot.media.SubtitleTrackItem
 import com.moviepilot.media.buildConfiguredExoPlayer
 import com.moviepilot.pluginhost.clearIsolatedPluginWebViewSession
 import com.moviepilot.pluginhost.VuePluginSurface
+import com.moviepilot.pluginhost.VuePluginSessionPayload
+import com.moviepilot.pluginhost.runtime.AndroidAgentPetManager
+import com.moviepilot.pluginhost.runtime.AndroidAgentPetOverlayHost
+import com.moviepilot.pluginhost.runtime.AndroidAgentPetPickerSheet
 import com.moviepilot.pluginhost.runtime.AndroidPluginCapsuleManager
 import com.moviepilot.pluginhost.runtime.AndroidPluginWebViewPool
 import com.moviepilot.pluginhost.runtime.PluginFloatingCapsuleOverlay
@@ -344,8 +351,10 @@ fun MoviePilotRootShell(
     var audioShuffleEnabled by rememberSaveable { mutableStateOf(false) }
     var audioRepeatMode by rememberSaveable { mutableIntStateOf(Player.REPEAT_MODE_OFF) }
     var pendingCellularRequest by remember { mutableStateOf<MediaPlaybackRequest?>(null) }
+    var pendingExternalRequest by remember { mutableStateOf<MediaPlaybackRequest?>(null) }
     var cellularConfirmedInSession by rememberSaveable { mutableStateOf(false) }
     var activeMedalShowcase by remember { mutableStateOf<Pair<CommunityProfile, String>?>(null) }
+    var showAgentPetPicker by remember { mutableStateOf(false) }
 
     var isInPipMode by remember(activity) {
         mutableStateOf(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) activity?.isInPictureInPictureMode == true else false)
@@ -540,7 +549,10 @@ fun MoviePilotRootShell(
         deleteTempFileIfUnused(prevReq?.tempFilePath, keepPaths = setOf(activePlayerRequest?.tempFilePath))
     }
 
+    /** 登出、凭据失效或切换实例时，同时撤销内播与外部播放器仍在使用的会话资源。 */
     fun stopSessionBoundPlayback() {
+        if (pendingExternalRequest?.isSessionBound == true) pendingExternalRequest = null
+        ExternalPlaybackService.stop(context, onlySessionBound = true)
         if (bgAudioRequest?.isSessionBound == true) {
             releaseBackgroundAudio(reportStopped = false)
         }
@@ -551,6 +563,7 @@ fun MoviePilotRootShell(
         }
     }
 
+    /** 统一补齐延迟清单、同源鉴权与直连降级路由，供内播和外播共用。 */
     suspend fun resolvePlayableRequest(rawReq: MediaPlaybackRequest): MediaPlaybackRequest? {
         val instanceUrl = currentActiveInstanceUrl()
         if (rawReq.url.isNotBlank()) {
@@ -667,6 +680,7 @@ fun MoviePilotRootShell(
                     subtitles = manifest.subtitles.map {
                         SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                     },
+                    chapters = manifest.chapters,
                     danmakuEnabled = manifest.danmakuEnabled,
                     seriesName = manifest.seriesName,
                     seasonNumber = manifest.seasonNumber,
@@ -786,14 +800,33 @@ fun MoviePilotRootShell(
         }
     }
 
-    fun executeStartPlayback(rawReq: MediaPlaybackRequest, expandOverlay: Boolean = true) {
+    /** 所有播放入口统一应用外播偏好；明确回退内播时跳过外播，避免循环唤起。 */
+    fun executeStartPlayback(
+        rawReq: MediaPlaybackRequest,
+        expandOverlay: Boolean = true,
+        allowExternalPlayer: Boolean = true,
+    ) {
         scope.launch {
+            val startingAuth = repository.session.value as? SessionState.Authenticated
             val req = runCatching { resolvePlayableRequest(rawReq) }.getOrNull()
             if (req == null) {
                 snackbarHostState.showSnackbar("暂无法解析「${rawReq.title}」的可播放流")
                 return@launch
             }
+            // 异步解析期间可能已登出或切换账号，不得再把旧凭据交给新的外播会话。
+            val currentAuth = repository.session.value as? SessionState.Authenticated
+            if (req.isSessionBound && (currentAuth == null ||
+                    currentAuth.serverUrl != startingAuth?.serverUrl || currentAuth.token != startingAuth.token)
+            ) return@launch
+            if (allowExternalPlayer && ExternalPlayerLauncher.shouldLaunchExternally(
+                    req, PlaybackPreferencesStore(context).defaultExternalPlayer,
+                )
+            ) {
+                pendingExternalRequest = req
+                return@launch
+            }
             try {
+            ExternalPlaybackService.stop(context)
             if (req.isAudio) {
                 val prevReq = bgAudioRequest
                 val prevPlayer = bgAudioPlayer
@@ -915,6 +948,7 @@ fun MoviePilotRootShell(
 
     startPlaybackInternalRef = { nextReq, expand -> executeStartPlayback(nextReq, expandOverlay = expand) }
 
+    /** 先统一确认移动网络流量，再进入全局内外部播放分流。 */
     fun startPlayback(req: MediaPlaybackRequest) {
         val isRemoteStream = req.url.startsWith("http://", ignoreCase = true) ||
             req.url.startsWith("https://", ignoreCase = true) ||
@@ -1046,28 +1080,47 @@ fun MoviePilotRootShell(
         }
     }
 
+    var lastUsageLookupEpochMs by remember { mutableStateOf(0L) }
+    suspend fun reportUsageIfAdmin(forceLookup: Boolean = false) {
+        val latestAuth = repository.session.value as? SessionState.Authenticated ?: return
+        if (!latestAuth.permissions.admin) return
+        val nowMs = System.currentTimeMillis()
+        if (!forceLookup && nowMs - lastUsageLookupEpochMs < 60_000L) return
+        val appVersion = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() }.orEmpty()
+        if (appVersion.isEmpty()) return
+        lastUsageLookupEpochMs = nowMs
+        runCatching {
+            val cfg = repository.fetchUsageReportingConfig()
+            if (cfg != null && cfg.first) {
+                AppUsageReporter.forContext(context).report(
+                    enabled = true,
+                    host = cfg.second,
+                    version = appVersion,
+                )
+            }
+        }
+    }
+
     LaunchedEffect(authKey) {
         if (authKey != null) {
             repository.hydrateAuthenticatedSession()
-            val latestAuth = repository.session.value as? SessionState.Authenticated
-            if (latestAuth?.permissions?.admin == true) {
-                val appVersion = runCatching {
-                    context.packageManager.getPackageInfo(context.packageName, 0).versionName
-                }.getOrNull()?.takeIf { it.isNotBlank() }.orEmpty()
-                if (appVersion.isNotEmpty()) {
-                    runCatching {
-                        val cfg = repository.fetchUsageReportingConfig()
-                        if (cfg != null && cfg.first) {
-                            AppUsageReporter.forContext(context).report(
-                                enabled = true,
-                                host = cfg.second,
-                                version = appVersion,
-                            )
-                        }
-                    }
-                }
+            reportUsageIfAdmin(forceLookup = true)
+        }
+    }
+
+    // 回到前台时自动补报：若上次因网络或服务端未就绪失败，无需强杀重启即可重试（成功态仍由 24h 节流保护）
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, authKey) {
+        if (authKey == null) return@DisposableEffect onDispose {}
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                scope.launch { reportUsageIfAdmin(forceLookup = false) }
             }
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // 处理未登录也可直放的本地/外部音视频打开请求（仅消费外部媒体，不误清待登录重放的 DeepLink）
@@ -1152,6 +1205,7 @@ fun MoviePilotRootShell(
                                             SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                                         },
                                         isSessionBound = true,
+                                        chapters = manifest.chapters,
                                         danmakuEnabled = manifest.danmakuEnabled,
                                         seriesName = manifest.seriesName,
                                         seasonNumber = manifest.seasonNumber,
@@ -1579,6 +1633,9 @@ fun MoviePilotRootShell(
                                                     onSendTestNotification = {
                                                         AndroidNotificationSyncManager.sendTestNotification(context, s.serverUrl)
                                                     },
+                                                    onAutomaticAppUpdateChecksChanged = { enabled ->
+                                                        AndroidAppUpdateSyncManager.syncBackgroundWork(context, enabled)
+                                                    },
                                                     permissions = s.permissions,
                                                     onSwitchServer = { isSwitchingServer = true },
                                                     onLogout = {
@@ -1762,7 +1819,13 @@ fun MoviePilotRootShell(
                                                     onBack = ::popRoute,
                                                     onOpenMedia = { pushRoute(AppRoute.MediaDetail(it)) },
                                                 )
-                                                is AppRoute.Agent -> AgentChatScreen(repository, route.prompt, onBack = ::popRoute)
+                                                is AppRoute.Agent -> AgentChatScreen(
+                                                    repository = repository,
+                                                    initialPrompt = route.prompt,
+                                                    onBack = ::popRoute,
+                                                    activePetName = AndroidAgentPetManager.effectivePet?.name,
+                                                    onOpenPetPicker = { showAgentPetPicker = true },
+                                                )
                                                 AppRoute.Appearance -> AppearanceSettingsScreen(onBack = ::popRoute)
                                                         }
                                                     }
@@ -1775,20 +1838,49 @@ fun MoviePilotRootShell(
                         }
                     }
 
-                    // 3. 一级主 Tab 右下角 AI 助手入口
-                    if (authSession != null && !isSwitchingServer && isTopLevelTab && appearanceStore.showAgentMascot && activeMedalShowcase == null && activePlayerRequest == null && !isInPipMode) {
-                        val mascotBottom = when {
-                            isWideCanvas && showMiniMusicBar -> 92.dp
-                            isWideCanvas -> 24.dp
-                            showMiniMusicBar -> 158.dp
-                            else -> 92.dp
-                        }
-                        FloatingAgentMascot(
-                            onClick = { pushRoute(AppRoute.Agent()) },
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .navigationBarsPadding()
-                                .padding(end = 16.dp, bottom = mascotBottom),
+                    // 3. 全界面 AI 助手形象宿主（覆盖主 Tab 与全部二级子页面；支持原生内置机器人与 Web AgentPets 插件舞台/悬浮形象直跑）
+                    if (authSession != null && !isSwitchingServer && appearanceStore.showAgentMascot && activeMedalShowcase == null && activePlayerRequest == null && !isInPipMode) {
+                        val petSessionPayload = VuePluginSessionPayload(
+                            serverUrl = authSession.serverUrl,
+                            authToken = authSession.token,
+                            userId = authSession.identity.id,
+                            userName = authSession.identity.name,
+                            avatar = authSession.identity.avatar.orEmpty(),
+                            isSuperuser = authSession.identity.isSuperuser,
+                            originCookies = repository.exportOriginCookieEntries(),
+                        )
+                        val petScopeKey = "${authSession.serverUrl}|${authSession.identity.id}|${authSession.identity.name}"
+                        val petHiddenByFullScreenRoute =
+                            showAgentPetPicker ||
+                                currentRoute is AppRoute.Messages ||
+                                currentRoute is AppRoute.WorkflowCanvas ||
+                                currentRoute is AppRoute.PluginDetail
+                        AndroidAgentPetOverlayHost(
+                            repository = repository,
+                            session = petSessionPayload,
+                            accountScopeKey = petScopeKey,
+                            isVisible = !petHiddenByFullScreenRoute,
+                            panelOpen = currentRoute is AppRoute.Agent,
+                            dockVisible = !isWideCanvas,
+                            isWideCanvas = isWideCanvas,
+                            showMiniMusicBar = showMiniMusicBar,
+                            onOpenAgent = { draft ->
+                                if (currentRoute !is AppRoute.Agent) {
+                                    pushRoute(AppRoute.Agent(prompt = draft.orEmpty()))
+                                }
+                            },
+                            onCloseAgent = {
+                                if (currentRoute is AppRoute.Agent) {
+                                    popRoute()
+                                }
+                            },
+                        )
+                    }
+
+                    if (showAgentPetPicker && authSession != null) {
+                        AndroidAgentPetPickerSheet(
+                            repository = repository,
+                            onDismiss = { showAgentPetPicker = false },
                         )
                     }
 
@@ -1984,6 +2076,25 @@ fun MoviePilotRootShell(
                     onMetadataEnriched = { enriched -> syncEnrichedAudioMetadata(enriched) },
                     repository = repository,
                 )
+            }
+
+            pendingExternalRequest?.let { pendingReq ->
+                key(pendingReq) {
+                    ExternalPlayerPicker(
+                        request = pendingReq,
+                        onDismiss = { pendingExternalRequest = null },
+                        onLaunched = {
+                            pendingExternalRequest = null
+                            bgAudioPlayer?.pause()
+                            activePlayerRequest = null
+                        },
+                        onFallback = { message ->
+                            pendingExternalRequest = null
+                            executeStartPlayback(pendingReq, allowExternalPlayer = false)
+                            scope.launch { snackbarHostState.showSnackbar(message) }
+                        },
+                    )
+                }
             }
 
             // 8. 蜂窝移动数据网络播放确认对话框

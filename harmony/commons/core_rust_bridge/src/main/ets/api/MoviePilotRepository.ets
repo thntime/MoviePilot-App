@@ -25,6 +25,7 @@ export interface MpUsageReportingConfig {
   serverHost: string;
 }
 
+/** 媒体卡片保留服务端身份和可空的真实观看数据，库存不代表已看完。 */
 export interface MpMediaItem {
   id: string;
   mediaId: string;
@@ -41,6 +42,9 @@ export interface MpMediaItem {
   logoUrl: string;
   source: string;
   inLibrary: boolean;
+  serverItemType?: string;
+  played?: boolean;
+  unplayedCount?: number;
   subtitle: string;
   percent: number;
   serverName: string;
@@ -48,6 +52,19 @@ export interface MpMediaItem {
   serverItemId?: string;
   imdbId?: string;
   tvdbId?: string;
+}
+
+/** 只在整剧或单季展示其自身的非负未看集数，不从库存或进度推算。 */
+export function mediaServerUnplayedEpisodeCount(item: MpMediaItem): number | undefined {
+  const kind = (item.serverItemType ?? '').toLowerCase();
+  const count = item.unplayedCount;
+  if (kind !== 'series' && kind !== 'season') { return undefined; }
+  return count !== undefined && Number.isInteger(count) && count >= 0 ? count : undefined;
+}
+
+/** 最新入库与媒体库共用观看语义：正数计数优先，明确看完后才显示勾选。 */
+export function mediaServerShowsWatchedBadge(item: MpMediaItem): boolean {
+  return item.played === true && (mediaServerUnplayedEpisodeCount(item) ?? 0) === 0;
 }
 
 export interface MpCastMember {
@@ -190,7 +207,15 @@ export interface MpSubscribeItem {
   quality: string;
   resolution: string;
   effect?: string;
+  audioQuality?: string;
+  audioFormat?: string;
+  minBitrate?: number;
+  minBitDepth?: number;
+  minSampleRate?: number;
   bestVersion?: boolean;
+  bestVersionFull?: boolean;
+  keyword?: string;
+  mediaCategory?: string;
   startEpisode?: number;
   episodeGroup?: string;
   downloader?: string;
@@ -326,6 +351,7 @@ export interface MpPluginItem {
   iconUrl: string;
   renderMode: string;
   repoUrl?: string;
+  sourcePluginId?: string;
   hasUpdate?: boolean;
   installCount?: number;
   addTime?: number;
@@ -512,6 +538,12 @@ export interface MpExternalSubtitle {
   url: string;
 }
 
+/** 当前播放版本的章节起点，单位为毫秒。 */
+export interface MpPlaybackChapter {
+  startMs: number;
+  title: string;
+}
+
 /** 媒体播放流与鉴权头清单（严禁在 `contentUrl` 拼接 `?token=`，统一经 `headers` 同源携带 `Cookie` + `Authorization`）。 */
 export interface MpVideoStreamInfo {
   itemId: string;
@@ -535,6 +567,7 @@ export interface MpVideoStreamInfo {
   resumePositionMs: number;
   durationMs: number;
   subtitles: MpExternalSubtitle[];
+  chapters?: MpPlaybackChapter[];
   lyricsUrl: string;
   danmakuEnabled?: boolean;
   seriesName?: string;
@@ -702,6 +735,12 @@ export interface MpMediaServerAccountBinding {
   updatedAt: number;
 }
 
+/** 手动已播放状态写入的确认结果。 */
+export interface MpMediaServerPlayedResult {
+  success: boolean;
+  message: string;
+}
+
 /** 媒体服务器账号绑定或解绑请求结果。 */
 export interface MpMediaServerAccountBindResult {
   success: boolean;
@@ -796,6 +835,33 @@ export interface MpAgentChatMessage {
   attachments: MpAgentAttachment[];
   choices: MpAgentChoiceCard[];
   timestamp: string;
+}
+
+/** 描述后端提供的插件助手形象与其远程资源信息。 */
+export interface MpAgentPetDeclaration {
+  id: string;
+  pluginId: string;
+  sourcePluginId: string;
+  pluginName: string;
+  key: string;
+  name: string;
+  description: string;
+  mode: string;
+  component: string;
+  apiVersion: number;
+  previewUrl: string;
+  avatarUrl: string;
+  remoteUrl: string;
+  pluginVersion: string;
+  bubbles: string;
+  randomActions: string[];
+}
+
+/** 描述当前用户在默认、内置与插件助手间的持久化选择。 */
+export interface MpAgentPetSelection {
+  kind: string; // 'default' | 'builtin' | 'plugin'
+  pluginId: string;
+  key: string;
 }
 
 export interface MpNetworkCheckItem {
@@ -996,6 +1062,7 @@ export interface MpMediaServerEpisode {
   episodeNumber: number;
   childCount: number;
   played: boolean;
+  playedKnown?: boolean;
   playedPercentage: number;
   resumePositionMs: number;
 }
@@ -1047,6 +1114,7 @@ export interface MpMediaServerDetail {
   seasonCount: number;
   episodeCount: number;
   played: boolean;
+  playedKnown?: boolean;
   playedPercentage: number;
   resumePositionMs: number;
   mediaSources: MpMediaServerSource[];
@@ -1806,11 +1874,13 @@ export class MoviePilotRepository {
     }
   }
 
-  /** 使用系统浏览器完成 `moviepilot.passkey` v1 通行密钥登录并激活会话。 */
+  /** 使用应用内认证页完成通行密钥登录；外部兼容模式须由用户明确选择。 */
   async loginWithPasskey(
     serverUrl: string,
     username: string,
-    launchBrowser: (authorizeUrl: string) => void
+    launchBrowser: (authorizeUrl: string) => void,
+    externalBrowser: boolean = false,
+    isCurrentAttempt: () => boolean = () => true
   ): Promise<MpLoginResult> {
     let cleanUrl = '';
     try {
@@ -1893,7 +1963,8 @@ export class MoviePilotRepository {
       const callbackUrl = await PasskeyAuthManager.shared().waitForCallback(
         prepared.authorizationUrl,
         prepared.timeoutSecs,
-        launchBrowser
+        launchBrowser,
+        externalBrowser
       );
       const verified = RustCoreBridge.verifyPasskeyCallback(
         callbackUrl,
@@ -1965,6 +2036,13 @@ export class MoviePilotRepository {
         message: '未能完成通行密钥验证，请重新尝试。'
       };
     }
+    // 页面离开或实例切换后，迟到的完成响应不能重新配置共享仓库。
+    if (!isCurrentAttempt()) {
+      return {
+        success: false, requiresOtp: false, canceled: true,
+        token: '', userName: username, isSuperuser: false, avatar: '', message: ''
+      };
+    }
     this.configure(cleanUrl, token, name, su, avatar);
     this.userLevel = level;
     await this.hydrateSession();
@@ -2014,6 +2092,7 @@ export class MoviePilotRepository {
     }
   }
 
+  /** 统一解析卡片展示字段；缺失的用户状态保持 undefined，不从播放百分比推算。 */
   private parseMediaItem(raw: Object, fallbackSource: string = 'themoviedb'): MpMediaItem | null {
     const r = asRec(raw);
     if (!r) { return null; }
@@ -2119,6 +2198,11 @@ export class MoviePilotRepository {
       logoUrl: this.resolveImageUrl(rawLogo, useCookies),
       source: resolvedSource,
       inLibrary: boolVal(r, 'in_library', false) || isMediaServerSrc,
+      serverItemType: strVal(r, 'item_type') || strVal(r, 'type'),
+      played: typeof r['played'] === 'boolean' ? r['played'] as boolean : undefined,
+      unplayedCount: typeof r['unplayed_count'] === 'number' &&
+        Number.isInteger(r['unplayed_count'] as number) && (r['unplayed_count'] as number) >= 0 ?
+        r['unplayed_count'] as number : undefined,
       subtitle: subText,
       percent: Math.round(rawPercent),
       serverName: strVal(r, 'server'),
@@ -3300,7 +3384,15 @@ export class MoviePilotRepository {
       quality: strVal(r, 'quality'),
       resolution: strVal(r, 'resolution'),
       effect: strVal(r, 'effect'),
+      audioQuality: strVal(r, 'audio_quality'),
+      audioFormat: strVal(r, 'audio_format'),
+      minBitrate: numVal(r, 'min_bitrate', 0),
+      minBitDepth: numVal(r, 'min_bit_depth', 0),
+      minSampleRate: numVal(r, 'min_sample_rate', 0),
       bestVersion: boolVal(r, 'best_version', false),
+      bestVersionFull: boolVal(r, 'best_version_full', false),
+      keyword: strVal(r, 'keyword'),
+      mediaCategory: strVal(r, 'media_category'),
       startEpisode: numVal(r, 'start_episode', 0),
       episodeGroup: strVal(r, 'episode_group'),
       downloader: strVal(r, 'downloader'),
@@ -3310,7 +3402,7 @@ export class MoviePilotRepository {
       exclude: strVal(r, 'exclude'),
       customWords: strVal(r, 'custom_words'),
       searchImdbid: boolVal(r, 'search_imdbid', false),
-      interval: numVal(r, 'interval', numVal(r, 'search_interval', 0)),
+      interval: numVal(r, 'search_interval', numVal(r, 'interval', 0)),
       date: strVal(r, 'date'),
       rawJson: JSON.stringify(r)
     };
@@ -3827,6 +3919,12 @@ export class MoviePilotRepository {
   }
 
   async fetchPlugins(state: string = 'installed'): Promise<MpPluginItem[]> {
+    const res = await this.fetchPluginsOrNull(state);
+    return res ?? [];
+  }
+
+  /** 查询插件列表；网络错误或非 200 时返回 `null`，避免调用方把拉取失败当作空市场覆盖更新状态。 */
+  async fetchPluginsOrNull(state: string = 'installed'): Promise<MpPluginItem[] | null> {
     const q: Record<string, string> = {};
     q['state'] = state;
     const remotesPromise: Promise<Set<string>> = state === 'installed'
@@ -3894,7 +3992,7 @@ export class MoviePilotRepository {
     const remoteVueIds = await remotesPromise;
     const statsMap = await statsPromise;
     const ratingsMap = await ratingsPromise;
-    if (resp.status !== 200) { return []; }
+    if (resp.status !== 200) { return null; }
     const arr = unwrapArray(parseJsonSafe(resp.body));
     const out: MpPluginItem[] = [];
     for (let i = 0; i < arr.length; i++) {
@@ -3903,7 +4001,8 @@ export class MoviePilotRepository {
       const pid = strVal(r, 'id');
       if (!pid) { continue; }
       const lowerId = pid.toLowerCase();
-      const srcId = strVal(r, 'source_plugin_id').toLowerCase();
+      const rawSrcId = strVal(r, 'source_plugin_id');
+      const srcId = rawSrcId.toLowerCase();
       const rawMode = strVal(r, 'render_mode', 'vuetify');
       const resolvedMode = (rawMode.toLowerCase() === 'vue'
         || remoteVueIds.has(lowerId)
@@ -3926,6 +4025,7 @@ export class MoviePilotRepository {
         iconUrl: this.resolvePluginIconUrl(strVal(r, 'plugin_icon')),
         renderMode: resolvedMode,
         repoUrl: strVal(r, 'repo_url'),
+        sourcePluginId: rawSrcId,
         hasUpdate: boolVal(r, 'has_update', false),
         installCount: Math.max(rawInstalls, statInstalls),
         addTime: Math.round(numVal(r, 'add_time', 0)),
@@ -4928,6 +5028,16 @@ export class MoviePilotRepository {
       });
     }
 
+    const chapters: MpPlaybackChapter[] = [];
+    const rawChapters = asArr(r['chapters']);
+    for (let i = 0; i < rawChapters.length; i++) {
+      const chapter = asRec(rawChapters[i]);
+      if (!chapter) { continue; }
+      const start = numVal(chapter, 'start_ms', -1);
+      if (!Number.isFinite(start) || start < 0 || chapters.some((value: MpPlaybackChapter) => value.startMs === start)) { continue; }
+      chapters.push({ startMs: Math.floor(start), title: strVal(chapter, 'title') });
+    }
+    chapters.sort((a: MpPlaybackChapter, b: MpPlaybackChapter) => a.startMs - b.startMs);
     const rawLyrics = strVal(r, 'lyrics_url');
     const lyricsUrl = rawLyrics.length > 0 ? this.resolveTrustedSameOriginUrl(rawLyrics) : '';
     const artworkRaw = strVal(r, 'poster') || strVal(r, 'thumb') || strVal(r, 'artwork_url') || strVal(r, 'image');
@@ -4958,6 +5068,7 @@ export class MoviePilotRepository {
       resumePositionMs: Math.max(0, Math.round(numVal(r, 'resume_position_ms', numVal(r, 'position_ms', 0)))),
       durationMs: Math.max(0, Math.round(numVal(r, 'duration_ms', 0))),
       subtitles: subtitles,
+      chapters: chapters,
       lyricsUrl: lyricsUrl,
       danmakuEnabled: boolVal(r, 'danmaku_enabled', false),
       seriesName: strVal(r, 'series_name').trim() || undefined,
@@ -5535,9 +5646,30 @@ export class MoviePilotRepository {
       episodeNumber: Math.round(numVal(r, 'episode_number', 0)),
       childCount: Math.round(numVal(r, 'child_count', 0)),
       played: boolVal(r, 'played', false),
+      playedKnown: typeof r['played'] === 'boolean',
       playedPercentage: numVal(r, 'played_percentage', 0),
       resumePositionMs: Math.round(numVal(r, 'resume_position_ms', 0))
     };
+  }
+
+  /** 仅在服务端明确确认目标状态后返回成功，取消时 data=false 也是有效回执。 */
+  async setMediaServerPlayed(server: string, itemId: string, played: boolean): Promise<MpMediaServerPlayedResult> {
+    const origin = this.baseUrl;
+    const token = this.token;
+    try {
+      const payload: Record<string, Object> = { 'server': server, 'item_id': itemId, 'played': played };
+      const resp = await this.postJson(['mediaserver', 'played'], JSON.stringify(payload));
+      if (origin !== this.baseUrl || token !== this.token) {
+        return { success: false, message: '请求所属会话已切换' };
+      }
+      const receipt = asRec(parseJsonSafe(resp.body));
+      if (resp.status < 200 || resp.status >= 300 || !receipt || receipt['success'] !== true || receipt['data'] !== played) {
+        return { success: false, message: this.extractErrorDetail(resp.body, '服务器未确认修改已播放状态') };
+      }
+      return { success: true, message: played ? '已标记为已播放' : '已取消已播放' };
+    } catch {
+      return { success: false, message: '修改失败，请检查网络与媒体账号权限' };
+    }
   }
 
   /**
@@ -5730,6 +5862,7 @@ export class MoviePilotRepository {
       seasonCount: Math.round(numVal(r, 'season_count', 0)),
       episodeCount: Math.round(numVal(r, 'episode_count', 0)),
       played: boolVal(r, 'played', false),
+      playedKnown: typeof r['played'] === 'boolean',
       playedPercentage: numVal(r, 'played_percentage', 0),
       resumePositionMs: Math.round(numVal(r, 'resume_position_ms', 0)),
       mediaSources: mediaSources,
@@ -6021,10 +6154,22 @@ export class MoviePilotRepository {
     payloadObj['resolution'] = MoviePilotRepository.normalizeSubscribeFilterOption('resolution', sub.resolution);
     payloadObj['effect'] = MoviePilotRepository.normalizeSubscribeFilterOption('effect', sub.effect ?? '');
     payloadObj['best_version'] = sub.bestVersion ? 1 : 0;
+    payloadObj['best_version_full'] = (sub.bestVersion && sub.bestVersionFull) ? 1 : 0;
     payloadObj['save_path'] = sub.savePath;
-    if (sub.season > 0) { payloadObj['season'] = sub.season; }
-    if (sub.totalEpisode > 0) { payloadObj['total_episode'] = sub.totalEpisode; }
-    if ((sub.startEpisode ?? 0) > 0) { payloadObj['start_episode'] = sub.startEpisode ?? 0; }
+    if (sub.keyword !== undefined) { payloadObj['keyword'] = sub.keyword; }
+    if (sub.mediaCategory !== undefined) { payloadObj['media_category'] = sub.mediaCategory; }
+    if (sub.type === '电视剧') {
+      payloadObj['season'] = sub.season >= 0 ? sub.season : 1;
+      payloadObj['total_episode'] = Math.max(0, sub.totalEpisode);
+      payloadObj['start_episode'] = Math.max(0, sub.startEpisode ?? 0);
+    }
+    if (sub.type === '音乐') {
+      payloadObj['audio_quality'] = sub.audioQuality || '';
+      payloadObj['audio_format'] = sub.audioFormat || '';
+      payloadObj['min_bitrate'] = (sub.minBitrate ?? 0) > 0 ? (sub.minBitrate ?? 0) : '';
+      payloadObj['min_bit_depth'] = (sub.minBitDepth ?? 0) > 0 ? (sub.minBitDepth ?? 0) : '';
+      payloadObj['min_sample_rate'] = (sub.minSampleRate ?? 0) > 0 ? (sub.minSampleRate ?? 0) : '';
+    }
     if (sub.episodeGroup !== undefined) { payloadObj['episode_group'] = sub.episodeGroup; }
     if (sub.downloader !== undefined) { payloadObj['downloader'] = sub.downloader; }
     if (sub.sites !== undefined) { payloadObj['sites'] = sub.sites; }
@@ -6033,7 +6178,7 @@ export class MoviePilotRepository {
     if (sub.exclude !== undefined) { payloadObj['exclude'] = sub.exclude; }
     if (sub.customWords !== undefined) { payloadObj['custom_words'] = sub.customWords; }
     if (sub.searchImdbid !== undefined) { payloadObj['search_imdbid'] = sub.searchImdbid ? 1 : 0; }
-    if ((sub.interval ?? 0) > 0) { payloadObj['interval'] = sub.interval ?? 0; }
+    payloadObj['search_interval'] = (sub.interval ?? 0) > 0 ? (sub.interval ?? 0) : '';
     const resp = await this.putJson(['subscribe'], JSON.stringify(payloadObj), true);
     return resp.status >= 200 && resp.status < 300;
   }
@@ -6757,6 +6902,102 @@ export class MoviePilotRepository {
       { 'X-MoviePilot-Agent-Interaction': '1' },
       onEvent
     );
+  }
+
+  /** 拉取全部已启用插件声明的 Agent 助手形象（`GET /api/v1/plugin/agent_pets`）。 */
+  async fetchAgentPets(): Promise<MpAgentPetDeclaration[]> {
+    const resp = await this.get(['plugin', 'agent_pets']);
+    if (resp.status < 200 || resp.status >= 300) {
+      return [];
+    }
+    const items = unwrapArray(parseJsonSafe(resp.body));
+    const out: MpAgentPetDeclaration[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const rec = items[i] as Record<string, Object>;
+      if (!rec) { continue; }
+      const pid = strVal(rec, 'plugin_id');
+      const key = strVal(rec, 'key');
+      const mode = strVal(rec, 'mode');
+      const apiVer = numVal(rec, 'api_version', 1);
+      if (!pid || !key || (mode !== 'stage' && mode !== 'renderer') || apiVer !== 1) {
+        continue;
+      }
+      const rawComp = strVal(rec, 'component', 'AgentPet').trim();
+      const comp = rawComp.startsWith('./') ? rawComp.substring(2) : (rawComp.length > 0 ? rawComp : 'AgentPet');
+      const rawPreview = strVal(rec, 'preview_url');
+      const rawAvatar = strVal(rec, 'avatar_url');
+      const rawRandom = rec['random_actions'];
+      const randomActions: string[] = [];
+      if (Array.isArray(rawRandom)) {
+        for (let j = 0; j < rawRandom.length; j++) {
+          const s = String(rawRandom[j] ?? '').trim();
+          if (s.length > 0) { randomActions.push(s); }
+        }
+      }
+      out.push({
+        id: `${pid}:${key}`,
+        pluginId: pid,
+        sourcePluginId: strVal(rec, 'source_plugin_id') || pid,
+        pluginName: strVal(rec, 'plugin_name') || pid,
+        key: key,
+        name: strVal(rec, 'name') || key,
+        description: strVal(rec, 'description'),
+        mode: mode,
+        component: comp,
+        apiVersion: apiVer,
+        previewUrl: rawPreview.length > 0 ? this.resolveImageUrl(rawPreview) : '',
+        avatarUrl: rawAvatar.length > 0 ? this.resolveImageUrl(rawAvatar) : '',
+        remoteUrl: strVal(rec, 'remote_url'),
+        pluginVersion: strVal(rec, 'plugin_version'),
+        bubbles: strVal(rec, 'bubbles', 'host'),
+        randomActions: randomActions
+      });
+    }
+    return out;
+  }
+
+  /** 读取当前用户在 `user/config/AgentPet` 中保存的助手形象选择。 */
+  async fetchAgentPetSelection(): Promise<MpAgentPetSelection> {
+    const resp = await this.get(['user', 'config', 'AgentPet']);
+    if (resp.status < 200 || resp.status >= 300) {
+      return { kind: 'default', pluginId: '', key: '' };
+    }
+    const root = unwrapObject(parseJsonSafe(resp.body));
+    const val = root ? root['value'] : undefined;
+    if (typeof val === 'string' && val === 'builtin') {
+      return { kind: 'builtin', pluginId: '', key: '' };
+    }
+    if (val && typeof val === 'object') {
+      const rec = val as Record<string, Object>;
+      const pid = strVal(rec, 'plugin_id');
+      const key = strVal(rec, 'key');
+      if (pid.length > 0 && key.length > 0) {
+        return { kind: 'plugin', pluginId: pid, key: key };
+      }
+    }
+    return { kind: 'default', pluginId: '', key: '' };
+  }
+
+  /** 保存用户助手形象选择至 `user/config/AgentPet`（与 Web/iOS/Android 互通）。 */
+  async saveAgentPetSelection(sel: MpAgentPetSelection): Promise<boolean> {
+    let body = 'null';
+    if (sel.kind === 'builtin') {
+      body = '"builtin"';
+    } else if (sel.kind === 'plugin' && sel.pluginId.length > 0 && sel.key.length > 0) {
+      body = JSON.stringify({ 'plugin_id': sel.pluginId, 'key': sel.key });
+    }
+    const resp = await this.postJson(['user', 'config', 'AgentPet'], body);
+    return resp.status >= 200 && resp.status < 300;
+  }
+
+  /** 读取全局默认助手形象配置 `AI_AGENT_PET`。 */
+  async fetchGlobalAgentPetDefault(): Promise<string> {
+    const resp = await this.get(['system', 'global', 'user']);
+    if (resp.status < 200 || resp.status >= 300) {
+      return '';
+    }
+    const root = unwrapObject(parseJsonSafe(resp.body));
+    return root ? strVal(root, 'AI_AGENT_PET').trim() : '';
   }
 
   /** 读取单值系统设置（如 `RECOGNIZE_SOURCE` / `SCRAP_SOURCE` / `SEARCH_SOURCE` / `SUBSCRIBE_MODE`）。 */

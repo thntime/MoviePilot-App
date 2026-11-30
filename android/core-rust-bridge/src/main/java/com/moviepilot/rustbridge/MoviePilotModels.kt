@@ -49,6 +49,9 @@ data class MediaCardItem(
     val contentRating: String? = null,
     val releaseDate: String? = null,
     val inLibrary: Boolean = false,
+    val serverItemType: String? = null,
+    val played: Boolean? = null,
+    val unplayedCount: Int? = null,
     val progressPercent: Int? = null,
     val subtitle: String? = null,
     val popularityCount: Int = 0,
@@ -60,6 +63,16 @@ data class MediaCardItem(
     val resolvedId: String
         get() = serverItemId?.takeIf { it.isNotBlank() }?.let { "${serverName.orEmpty()}:$it" }
             ?: mediaId ?: tmdbId?.toString() ?: doubanId ?: bangumiId?.toString() ?: title
+
+    /** 仅剧集或季使用已有未看集数；缺失、非法值和电影均不显示数字。 */
+    val unplayedEpisodeCount: Int?
+        get() = unplayedCount?.takeIf {
+            it >= 0 && serverItemType?.lowercase() in setOf("series", "season")
+        }
+
+    /** 数字优先于勾选，不从 inLibrary 或播放百分比推断看完。 */
+    val showsWatchedBadge: Boolean
+        get() = played == true && (unplayedEpisodeCount ?: 0) == 0
 }
 
 /** 媒体服务器继续观看条目。 */
@@ -95,7 +108,13 @@ data class SubscribeItemDto(
     val quality: String = "",
     val resolution: String = "",
     val effect: String = "",
+    val audioQuality: String = "",
+    val audioFormat: String = "",
+    val minBitrate: Int = 0,
+    val minBitDepth: Int = 0,
+    val minSampleRate: Int = 0,
     val bestVersion: Boolean = false,
+    val bestVersionFull: Boolean = false,
     val sites: List<Int> = emptyList(),
     val filterGroups: List<String> = emptyList(),
     val searchImdbId: Boolean = false,
@@ -344,6 +363,7 @@ data class PluginItemDto(
     @SerialName("has_update") val hasUpdate: Boolean = false,
     @SerialName("render_mode") val renderMode: String = "vuetify",
     @SerialName("repo_url") val repoUrl: String = "",
+    @SerialName("source_plugin_id") val sourcePluginId: String = "",
     @SerialName("install_count") val installCount: Int = 0,
     @SerialName("add_time") val addTime: Int = 0,
     @SerialName("average_rating") val averageRating: Double = 0.0,
@@ -457,6 +477,39 @@ data class AgentChatMessageDto(
     val isProtected: Boolean = false,
     val isStreaming: Boolean = false,
 )
+
+/** 后端 `GET /api/v1/plugin/agent_pets` 返回的单个助手形象声明（v1）。 */
+@Serializable
+/** 描述服务端公布的插件助手形象及其远程入口。 */
+data class AgentPetDeclarationDto(
+    val pluginId: String,
+    val sourcePluginId: String = pluginId,
+    val pluginName: String = pluginId,
+    val key: String,
+    val name: String,
+    val description: String = "",
+    val mode: String = "renderer", // "stage" | "renderer"
+    val component: String = "AgentPet",
+    val apiVersion: Int = 1,
+    val previewUrl: String? = null,
+    val avatarUrl: String? = null,
+    val remoteUrl: String? = null,
+    val pluginVersion: String? = null,
+    val bubbles: String? = null,
+    val randomActions: List<String>? = null,
+) {
+    val id: String get() = "$pluginId:$key"
+    val isStageMode: Boolean get() = mode == "stage"
+    val normalizedComponent: String get() = component.trim().removePrefix("./").ifBlank { "AgentPet" }
+}
+
+/** 用户保存在 `user/config/AgentPet` 中的形象选择。 */
+sealed interface AgentPetSelection {
+    data object FollowDefault : AgentPetSelection
+    data object Builtin : AgentPetSelection
+        /** 标识由插件 ID 与形象键唯一确定的插件助手。 */
+    data class Plugin(val pluginId: String, val key: String) : AgentPetSelection
+}
 
 /** 手动整理预览条目与目标路径/历史匹配提示。 */
 @Serializable
@@ -741,13 +794,23 @@ data class MediaServerBrowseItemDto(
     val episodeNumber: Int? = null,
     val childCount: Int? = null,
     val played: Boolean = false,
+    /** 服务端明确给出布尔观看状态，缺失时不推断未播放。 */
+    val playedKnown: Boolean = false,
     val playedPercentage: Double = 0.0,
     val resumePositionMs: Long = 0L,
     val userRating: Double = 0.0,
     val unplayedCount: Int? = null,
     val tmdbId: Int? = null,
     val mediaId: String? = null,
-)
+) {
+    /** 仅整剧和单季使用自身的非负未看集数，不从 childCount 或进度推算。 */
+    val unplayedEpisodeCount: Int?
+        get() = unplayedCount?.takeIf { it >= 0 && type.lowercase() in setOf("series", "season") }
+
+    /** 与最新入库一致：正数未看计数优先，明确看完时才显示勾选。 */
+    val showsWatchedBadge: Boolean
+        get() = played && (unplayedEpisodeCount ?: 0) == 0
+}
 
 /** 媒体服务器筛选候选项（对应 `GET /api/v1/mediaserver/filters`）。 */
 @Serializable
@@ -808,6 +871,13 @@ data class PlaybackRoutePlanDto(
     @SerialName("route_label_zh") val routeLabelZh: String = "",
 )
 
+/** 以毫秒为单位的章节起点，标题缺省时由界面补充序号。 */
+@Serializable
+data class PlaybackChapterDto(
+    @SerialName("start_ms") val startMs: Long = 0L,
+    val title: String = "",
+)
+
 /** 媒体服务器/音乐播放流清单（对应 `GET /api/v1/mediaserver/stream-info` 与 `/stream-info/music`）。 */
 @Serializable
 data class MediaPlaybackManifestDto(
@@ -824,6 +894,7 @@ data class MediaPlaybackManifestDto(
     val proxyFallbackUrl: String? = null,
     val originUrl: String = "",
     val subtitles: List<MediaStreamSubtitleDto> = emptyList(),
+    val chapters: List<PlaybackChapterDto> = emptyList(),
     val lyricsUrl: String? = null,
     val durationMs: Long = 0L,
     val resumePositionMs: Long = 0L,
@@ -1338,6 +1409,8 @@ data class MediaServerItemDetailDto(
     val episodeCount: Int? = null,
     val childCount: Int? = null,
     val played: Boolean = false,
+    /** 服务端明确给出布尔观看状态，缺失时不推断未播放。 */
+    val playedKnown: Boolean = false,
     val playedPercentage: Double = 0.0,
     val resumePositionMs: Long = 0L,
     val mediaSources: List<MediaServerSourceDto> = emptyList(),

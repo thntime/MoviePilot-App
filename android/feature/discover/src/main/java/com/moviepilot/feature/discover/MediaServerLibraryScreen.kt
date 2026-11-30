@@ -51,12 +51,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.moviepilot.designsystem.NativeAsyncImage as AsyncImage
 import com.moviepilot.designsystem.AdaptiveDeviceLayout
 import com.moviepilot.designsystem.CinematicGlassSurface
 import com.moviepilot.designsystem.CinematicPanel
@@ -67,6 +69,7 @@ import com.moviepilot.designsystem.LocalMoviePilotColors
 import com.moviepilot.designsystem.NativeAdaptiveBadge
 import com.moviepilot.designsystem.NativeAdaptivePill
 import com.moviepilot.designsystem.NativeEntityLogo
+import com.moviepilot.designsystem.NativeUnplayedCountBadge
 import com.moviepilot.designsystem.NativeInlineChipRowSkeleton
 import com.moviepilot.designsystem.NativeSkeletonBlock
 import com.moviepilot.designsystem.ProvideSkeletonShimmer
@@ -140,6 +143,7 @@ fun MediaServerLibraryScreen(
         activeLibraryType.equals("music", ignoreCase = true)
     val columns = if (isMusicLib) AdaptiveDeviceLayout.squareGridColumns() else AdaptiveDeviceLayout.posterGridColumns()
 
+    /** 刷新时替换整页条目，重新读取当前服务器用户的观看状态。 */
     suspend fun reload(showSpinner: Boolean = true) {
         if (showSpinner) isLoading = true
         val itemType = if (activeLibraryType.lowercase() in listOf("合集", "boxsets", "boxset", "collections")) "BoxSet" else null
@@ -161,6 +165,12 @@ fun MediaServerLibraryScreen(
         hasMore = page.hasMore
         isLoading = false
         isRefreshing = false
+    }
+
+    LaunchedEffect(repository) {
+        kotlinx.coroutines.flow.merge(repository.playbackProgressReporter.playbackStoppedEvents, repository.watchStateChanges).collect {
+            reload(showSpinner = false)
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -532,6 +542,7 @@ fun MediaServerLibraryScreen(
                                                         playSessionId = manifest.playSessionId,
                                                         progressSyncMode = manifest.progressSyncMode,
                                                         resumePositionMs = manifest.resumePositionMs,
+                                                        chapters = manifest.chapters,
                                                         subtitles = manifest.subtitles.map {
                                                             SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                                                         },
@@ -586,7 +597,12 @@ fun MediaServerLibraryScreen(
                                         modifier = Modifier.fillMaxSize(),
                                     )
                                 }
-                                if (entry.played) {
+                                if ((entry.unplayedEpisodeCount ?: 0) > 0) {
+                                    NativeUnplayedCountBadge(
+                                        unplayedCount = entry.unplayedEpisodeCount ?: 0,
+                                        modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                                    )
+                                } else if (entry.showsWatchedBadge) {
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
@@ -597,17 +613,6 @@ fun MediaServerLibraryScreen(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(Icons.Rounded.Check, contentDescription = "已观看", tint = Color.White, modifier = Modifier.size(12.dp))
-                                    }
-                                } else if ((entry.unplayedCount ?: 0) > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(6.dp)
-                                            .clip(CircleShape)
-                                            .background(colors.accent)
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    ) {
-                                        Text("${entry.unplayedCount}", color = colors.primaryButtonFg, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
                                 Box(

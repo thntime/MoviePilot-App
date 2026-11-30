@@ -55,6 +55,7 @@ class MpvPlaybackEngine(
     initialStartPositionMs: Long,
     private val activeStreamRouteRef: AtomicReference<Pair<String, Map<String, String>>>,
     private val onStateSnapshot: (isPlaying: Boolean, positionMs: Long, durationMs: Long) -> Unit,
+    private val onPlaybackReady: () -> Unit = {},
     private val onVideoSizeChanged: (width: Int, height: Int) -> Unit,
     private val onTracksUpdated: (audio: List<EngineTrackItem>, subtitles: List<EngineTrackItem>) -> Unit,
     private val onEnded: () -> Unit,
@@ -91,7 +92,7 @@ class MpvPlaybackEngine(
     private var initialSubtitleApplied: Boolean = false
     private val pendingLocalSubs = mutableListOf<PendingLocalSub>()
     private val externalPathToTrackId = ConcurrentHashMap<String, String>()
-    private var pendingSeekMs: Long = initialStartPositionMs.coerceAtLeast(0L)
+    private var loadStartPositionMs: Long = initialStartPositionMs.coerceAtLeast(0L)
     private var loopbackProxy: LoopbackAuthProxy? = null
 
     private inner class MpvSessionPlayer(
@@ -169,11 +170,7 @@ class MpvPlaybackEngine(
                         hasLoadedFile = true
                         eofObserved = false
                         enginePlaybackState = Player.STATE_READY
-                        if (pendingSeekMs > 0L) {
-                            val target = pendingSeekMs
-                            pendingSeekMs = 0L
-                            seekTo(target)
-                        }
+                        onPlaybackReady()
                         if (!externalSubtitlesQueued) {
                             externalSubtitlesQueued = true
                             attachManifestExternalSubtitles()
@@ -388,6 +385,7 @@ class MpvPlaybackEngine(
         }
     }
 
+    /** 为首次起播及换路由设置解码起点，不在 FILE_LOADED 播出片头后补跳转。 */
     private fun loadCurrentTarget(targetUrl: String) {
         val lower = targetUrl.trim().lowercase()
         val playableUri = when {
@@ -411,6 +409,7 @@ class MpvPlaybackEngine(
         currentPaused = false
         currentPlaying = true
         runWithActiveMpv {
+            MPVLib.setPropertyString("options/start", (loadStartPositionMs / 1000.0).toString())
             MPVLib.setPropertyBoolean("pause", false)
             MPVLib.command(arrayOf("loadfile", playableUri, "replace"))
         }
@@ -609,6 +608,7 @@ class MpvPlaybackEngine(
     fun reloadWithRoute(url: String, headers: Map<String, String>) {
         if (released.get()) return
         activeStreamRouteRef.set(url to headers)
+        loadStartPositionMs = maxOf(loadStartPositionMs, currentPositionMs)
         hasLoadedFile = false
         eofObserved = false
         externalSubtitlesQueued = false

@@ -96,7 +96,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.moviepilot.designsystem.NativeAsyncImage as AsyncImage
 import com.moviepilot.designsystem.AdaptiveDeviceLayout
 import com.moviepilot.designsystem.CinematicCircleButton
 import com.moviepilot.designsystem.CinematicGlassCapsule
@@ -245,6 +245,7 @@ fun MediaServerDetailScreen(
     var showTopMoreMenu by remember { mutableStateOf(false) }
     var feedback by remember(screenKey) { mutableStateOf<String?>(null) }
     var feedbackIsError by remember(screenKey) { mutableStateOf(false) }
+    var updatingPlayedItemId by remember(screenKey) { mutableStateOf<String?>(null) }
 
     // 权威乐观订阅状态（跨异步加载保活，支持退订与查看订阅文件详情）
     var libraryStatus by remember(screenKey) { mutableStateOf(MediaLibraryStatusDto(inLibrary = true, server = server, itemId = itemId)) }
@@ -454,11 +455,23 @@ fun MediaServerDetailScreen(
     }
 
     LaunchedEffect(repository, screenKey) {
-        repository.playbackProgressReporter.playbackStoppedEvents.collect { (stoppedServer, _) ->
+        kotlinx.coroutines.flow.merge(repository.playbackProgressReporter.playbackStoppedEvents, repository.watchStateChanges).collect { (stoppedServer, _) ->
             val currentSrv = detail?.server?.ifBlank { server } ?: server
             if (stoppedServer.isBlank() || currentSrv.isBlank() || stoppedServer == currentSrv) {
                 loadAll(clearOverrides = false)
             }
+        }
+    }
+
+    /** 显式修改单集状态，刷新由已确认的仓库事件驱动。 */
+    fun updatePlayed(targetId: String, played: Boolean) {
+        if (updatingPlayedItemId != null) return
+        updatingPlayedItemId = targetId
+        scope.launch {
+            val result = repository.setMediaServerPlayed(detail?.server?.ifBlank { server } ?: server, targetId, played)
+            feedbackIsError = result.isFailure
+            feedback = result.exceptionOrNull()?.message ?: if (played) "已标记为已播放" else "已取消已播放"
+            updatingPlayedItemId = null
         }
     }
 
@@ -596,6 +609,7 @@ fun MediaServerDetailScreen(
     val subscribedEmeraldBg = Color(0xFF1F9D55)
     val subscribedEmeraldBorder = if (colors.isDark) Color(0xFF34C759) else Color(0xFF1F9D55)
 
+    /** 拉取当前版本的授权清单，将章节、轨道和播放队列一起交给播放器。 */
     fun startStreamPlayback(
         targetItemId: String,
         titleFallback: String,
@@ -611,22 +625,6 @@ fun MediaServerDetailScreen(
             val manifest = repository.fetchVideoStreamInfo(targetItemId, activeServerName.ifBlank { null }, sourceId)
             if (manifest != null) {
                 val forceAudio = isMusicAlbum || manifest.mediaType == "audio"
-                val preferExternal = launchInExternalPlayer ||
-                    (!forceAudio && com.moviepilot.designsystem.PlaybackPreferencesStore(context).defaultExternalPlayer)
-                if (preferExternal) {
-                    val ok = ExternalPlayerLauncher.launchExternalPlayerChooser(
-                        context = context,
-                        streamUrl = manifest.contentUrl,
-                        title = manifest.title.ifBlank { titleFallback },
-                        isAudio = forceAudio,
-                        headers = manifest.headers,
-                    )
-                    if (!ok) {
-                        feedbackIsError = true
-                        feedback = "未找到可用的外部播放器应用"
-                    }
-                    return@launch
-                }
                 val lrc = manifest.lyricsUrl?.let { repository.downloadSameOriginText(it) }
                 val preAudio = audioStreams.getOrNull(selectedPrePlayAudioOrdinal)
                 val disableSubs = subtitleStreams.isNotEmpty() && selectedPrePlaySubtitleIdx < 0
@@ -655,12 +653,14 @@ fun MediaServerDetailScreen(
                         playSessionId = manifest.playSessionId,
                         progressSyncMode = manifest.progressSyncMode,
                         resumePositionMs = manifest.resumePositionMs,
+                        chapters = manifest.chapters,
                         subtitles = manifest.subtitles.map {
                             SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                         },
                         queue = queue,
                         queueIndex = queueIndex,
                         externalPlayUrl = d?.playUrl,
+                        externalPlaybackRequested = launchInExternalPlayer,
                         preferredAudioIndex = selectedPrePlayAudioOrdinal.takeIf { audioStreams.isNotEmpty() },
                         preferredAudioLang = preAudio?.language ?: preAudio?.displayTitle,
                         preferredSubtitleId = preSub?.subtitleId?.takeIf { it.isNotBlank() },
@@ -1279,43 +1279,47 @@ fun MediaServerDetailScreen(
                             }
                         }
 
-                        // 3. 剧情简介卡
+                        // 3. 剧情简介（与影视详情页保持裸排样式）
                         if (d.overview.isNotBlank() || d.studios.isNotEmpty()) {
                             item(key = "ms_overview") {
-                                CinematicPanel(
-                                    padding = 16.dp,
-                                    showsShadow = false,
+                                Column(
                                     modifier = Modifier
-                                        .padding(horizontal = margin)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = margin + 2.dp, vertical = 2.dp)
                                         .clickable { expandOverview = !expandOverview },
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
                                         Text("剧情简介", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                        if (d.overview.isNotBlank()) {
+                                        if (d.overview.length > 90) {
                                             Text(
-                                                text = d.overview,
-                                                color = colors.textSecondary,
-                                                fontSize = 14.sp,
-                                                lineHeight = 22.sp,
-                                                maxLines = if (expandOverview) Int.MAX_VALUE else 4,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            if (d.overview.length > 90) {
-                                                Text(
-                                                    text = if (expandOverview) "收起" else "展开全部",
-                                                    color = colors.textMuted,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                )
-                                            }
-                                        }
-                                        if (d.studios.isNotEmpty()) {
-                                            Text(
-                                                text = "出品：${d.studios.take(3).joinToString(" / ")}",
-                                                color = colors.textMuted,
+                                                text = if (expandOverview) "收起" else "展开全部",
+                                                color = colors.accent,
                                                 fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
                                             )
                                         }
+                                    }
+                                    if (d.overview.isNotBlank()) {
+                                        Text(
+                                            text = d.overview,
+                                            color = colors.textSecondary,
+                                            fontSize = 14.sp,
+                                            lineHeight = 22.sp,
+                                            maxLines = if (expandOverview) Int.MAX_VALUE else 4,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (d.studios.isNotEmpty()) {
+                                        Text(
+                                            text = "出品：${d.studios.take(3).joinToString(" / ")}",
+                                            color = colors.textMuted,
+                                            fontSize = 12.sp,
+                                        )
                                     }
                                 }
                             }
@@ -1534,21 +1538,27 @@ fun MediaServerDetailScreen(
                                                         if (ep.played) {
                                                             Box(
                                                                 modifier = Modifier
-                                                                    .align(Alignment.TopEnd)
+                                                                    .align(Alignment.BottomEnd)
                                                                     .padding(8.dp)
-                                                                    .size(22.dp)
+                                                                    .size(30.dp)
                                                                     .clip(CircleShape)
                                                                     .background(Color(0xFF1F9D55)),
                                                                 contentAlignment = Alignment.Center,
                                                             ) {
-                                                                Icon(Icons.Rounded.Check, contentDescription = "已观看", tint = Color.White, modifier = Modifier.size(13.dp))
+                                                                Icon(Icons.Rounded.Check, contentDescription = "已播放", tint = Color.White, modifier = Modifier.size(17.dp))
+                                                            }
+                                                        }
+                                                        if (!ep.played) {
+                                                            Box(Modifier.align(Alignment.BottomEnd).padding(8.dp).size(30.dp)
+                                                                .clip(CircleShape).background(Color.Black.copy(alpha = 0.5f)), contentAlignment = Alignment.Center) {
+                                                                Icon(Icons.Rounded.PlayArrow, contentDescription = "播放", tint = Color.White, modifier = Modifier.size(18.dp))
                                                             }
                                                         }
                                                         // 时长胶囊
                                                         formatDurationMinutes(ep.durationMs)?.let { epDur ->
                                                             Box(
                                                                 modifier = Modifier
-                                                                    .align(Alignment.BottomEnd)
+                                                                    .align(Alignment.BottomStart)
                                                                     .padding(start = 8.dp, end = 8.dp, bottom = if (ep.playedPercentage > 0.0) 11.dp else 8.dp)
                                                                     .clip(RoundedCornerShape(6.dp))
                                                                     .background(Color.Black.copy(alpha = 0.66f))
@@ -1584,6 +1594,11 @@ fun MediaServerDetailScreen(
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
+                                                    TextButton(onClick = { updatePlayed(ep.itemId, !ep.played) }, enabled = updatingPlayedItemId == null,
+                                                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)) {
+                                                        Text(if (updatingPlayedItemId == ep.itemId) "正在保存…" else if (ep.played) "已播放 · 取消" else if (ep.playedKnown) "未播放 · 标记已播放" else "状态未知 · 标记已播放",
+                                                            color = if (ep.played) Color(0xFF1F9D55) else colors.textMuted, fontSize = 11.sp)
+                                                    }
                                                     if (ep.overview.isNotBlank()) {
                                                         Text(
                                                             text = ep.overview,
@@ -1897,6 +1912,12 @@ fun MediaServerDetailScreen(
             }
             DropdownMenu(expanded = showTopMoreMenu, onDismissRequest = { showTopMoreMenu = false }) {
                 if (d != null) {
+                    if (d.itemType.equals("Episode", ignoreCase = true)) {
+                        DropdownMenuItem(text = { Text(if (d.played) "取消已播放" else "标记为已播放") }, enabled = updatingPlayedItemId == null, onClick = {
+                            showTopMoreMenu = false
+                            updatePlayed(d.itemId, !d.played)
+                        })
+                    }
                     DropdownMenuItem(
                         text = { Text("外部播放器播放") },
                         onClick = {
