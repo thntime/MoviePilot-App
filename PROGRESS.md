@@ -28,3 +28,9 @@
 
 - run 46417365999：ssot-and-rust / android / harmony 均 success；ios 从 19:56 起持续 queued，未分配 macos-26 运行器，详见 BLOCKED.md。
 - 本机 python tools/sync-all.py --check 通过。
+
+### 收尾（2026-11-30 22:33）
+
+- 用户决定先不管 iOS 的 CI 验证。
+- 最终状态：Android 与鸿蒙的模型、列表展示、预览弹窗、搜索错误提示全部完成且 CI success；iOS 同套代码已提交但未获 CI 验证；sync-all --check 通过。
+- run 46418716574：android / harmony / ssot-and-rust success，ios cancelled。

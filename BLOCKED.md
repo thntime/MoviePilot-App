@@ -7,3 +7,7 @@
 已尝试：连续等待多个 run、刻意减少推送频率避免 concurrency 取消它。
 
 需要：确认 GitHub Actions 的 macOS 分钟配额是否耗尽（免费额度每月 2000 分钟，`release.yml` 的 build-ios 今天已跑过一次）；恢复后重跑 `gh workflow run ci.yml -R thntime/MoviePilot-App --ref v2`。
+
+## 2026-11-30 22:33 更新
+
+用户决定「先不管 iOS」。iOS 侧代码保留在 v2 分支（a93e058 起），不做额外验证；Android 与鸿蒙已通过 CI。等 macOS 运行器恢复后随时可重跑 gh workflow run ci.yml -R thntime/MoviePilot-App --ref v2 补验。
