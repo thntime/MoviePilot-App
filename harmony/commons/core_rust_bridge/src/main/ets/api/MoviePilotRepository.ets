@@ -377,6 +377,7 @@ export interface MpMessageItem {
   image: string;
 }
 
+/** 媒体库入口保留服务器、内容类型与可选计数，用于限定浏览范围。 */
 export interface MpMediaServerLibrary {
   id: string;
   name: string;
@@ -385,6 +386,60 @@ export interface MpMediaServerLibrary {
   serverType?: string;
   imageUrl: string;
   itemCount?: number;
+}
+
+/** 媒体库分页结果；原始偏移不受无效条目过滤和海报去重影响。 */
+export interface MpMediaServerBrowsePage {
+  items: MpMediaItem[];
+  totalCount: number;
+  nextStartIndex: number;
+  hasMore: boolean;
+}
+
+/** 普通分库排除合集，合集入口只返回 BoxSet，未知类型按混合媒体库查询。 */
+export function mediaServerLibraryItemType(libraryType: string): string {
+  switch (libraryType.trim().toLowerCase()) {
+    case 'movie': case 'movies': case '电影': return 'Movie';
+    case 'tv': case 'tvshows': case 'series': case 'show': case '电视剧': return 'Series';
+    case 'music': case 'audio': case 'musicalbum': case '音乐': return 'MusicAlbum';
+    case 'boxset': case 'boxsets': case 'collection': case 'collections': case '合集': case '系列': return 'BoxSet';
+    default: return 'Movie,Series,MusicAlbum';
+  }
+}
+
+/** 订阅、洗版与搜索各自的规则组草稿，以及服务端可选规则名称。 */
+export interface MpSubscribeRuleSettings {
+  options: string[];
+  subscribeGroups: string[];
+  bestVersionGroups: string[];
+  searchGroups: string[];
+}
+
+/** 用户在提交前明确选择的订阅模式及常用过滤规则。 */
+export interface MpSubscribeCreateOptions {
+  bestVersion: boolean;
+  bestVersionFull: boolean;
+  quality: string;
+  resolution: string;
+  effect: string;
+  keyword: string;
+}
+
+/** 当前缺失清单是完整性的权威来源；未知或失败不能被当作完整。 */
+export function mediaSubscriptionIsComplete(parsed: Object | null, season?: number): boolean | undefined {
+  const root = asRec(parsed);
+  if (root && root['success'] === false) { return undefined; }
+  const rows = root && root['data'] !== undefined ? root['data'] : parsed;
+  if (!Array.isArray(rows)) { return undefined; }
+  for (let i = 0; i < rows.length; i++) {
+    const row = asRec(rows[i]);
+    if (!row) { return undefined; }
+    if (season !== undefined && row['season'] !== undefined && row['season'] !== null && !Number.isFinite(Number(row['season']))) { return undefined; }
+    if (season === undefined || row['season'] === undefined || row['season'] === null || Number(row['season']) === season) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export interface MpSubscribeShareItem {
@@ -2297,6 +2352,7 @@ export class MoviePilotRepository {
     return out;
   }
 
+  /** 拉取继续观看条目，通过统一映射保留媒体服务器图片鉴权需求。 */
   async fetchContinueWatching(): Promise<MpMediaItem[]> {
     const servers = await this.fetchMediaServerClients();
     const out: MpMediaItem[] = [];
@@ -3087,8 +3143,11 @@ export class MoviePilotRepository {
   /**
    * 新增订阅并返回结构化状态消息（严格遵循 V3 `media_source` + `media_id` + `season` 契约并校验 `parsed.success === true`）。
    */
-  async addSubscribeWithMessage(item: MpMediaItem, season?: number): Promise<MpSubscribeMutationResult> {
+  async addSubscribeWithMessage(item: MpMediaItem, season?: number, options?: MpSubscribeCreateOptions): Promise<MpSubscribeMutationResult> {
     const resolved = this.resolveCanonicalMediaIdentity(item);
+    if (options && (!resolved.mediaSource || !resolved.rawMediaId)) {
+      return { ok: false, message: '缺少可用媒体标识，暂不能添加订阅', id: 0 };
+    }
     const mtype = normalizeMediaTypeForV3(item.type, season !== undefined && season > 0);
     const payload: Record<string, Object> = {};
     payload['name'] = item.title.trim();
@@ -3100,6 +3159,14 @@ export class MoviePilotRepository {
     }
     if (mtype === '电视剧') {
       payload['season'] = (season !== undefined && season >= 0) ? Math.round(season) : 1;
+    }
+    if (options) {
+      payload['best_version'] = options.bestVersion ? 1 : 0;
+      payload['best_version_full'] = options.bestVersion && options.bestVersionFull && mtype === '电视剧' ? 1 : 0;
+      if (options.quality.trim().length > 0) { payload['quality'] = MoviePilotRepository.normalizeSubscribeFilterOption('quality', options.quality); }
+      if (options.resolution.trim().length > 0) { payload['resolution'] = MoviePilotRepository.normalizeSubscribeFilterOption('resolution', options.resolution); }
+      if (options.effect.trim().length > 0) { payload['effect'] = MoviePilotRepository.normalizeSubscribeFilterOption('effect', options.effect); }
+      if (options.keyword.trim().length > 0) { payload['keyword'] = options.keyword.trim(); }
     }
     const resp = await this.postJson(['subscribe'], JSON.stringify(payload), true);
     const parsed = asRec(parseJsonSafe(resp.body));
@@ -3115,6 +3182,21 @@ export class MoviePilotRepository {
       message: msg.length > 0 ? msg : (ok ? '已添加至 MoviePilot 订阅队列' : '订阅添加失败，请检查媒体标识或服务端状态'),
       id: subId
     };
+  }
+
+  /** 从当前媒体库缺失清单判断指定作品或季是否完整，查询失败返回未知。 */
+  async fetchMediaLibraryComplete(item: MpMediaItem, season?: number): Promise<boolean | undefined> {
+    const resolved = this.resolveCanonicalMediaIdentity(item);
+    if (!resolved.mediaSource || !resolved.rawMediaId) { return undefined; }
+    const payload: Record<string, Object> = {
+      'title': item.title, 'year': item.year,
+      'type': season !== undefined ? '电视剧' : '电影',
+      'media_source': resolved.mediaSource, 'media_id': resolved.rawMediaId
+    };
+    if (season !== undefined) { payload['season'] = season; }
+    const resp = await this.postJson(['mediaserver', 'notexists'], JSON.stringify(payload));
+    if (resp.status < 200 || resp.status >= 300) { return undefined; }
+    return mediaSubscriptionIsComplete(parseJsonSafe(resp.body), season);
   }
 
   /** 新增订阅（布尔简写封装）。 */
@@ -4261,6 +4343,7 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
+  /** 聚合媒体库封面，兼容 image_list 并保留各媒体库的 Cookie 代理标记。 */
   async fetchMediaServerLibraries(): Promise<MpMediaServerLibrary[]> {
     const res = await Promise.all([
       this.fetchMediaServerClients(),
@@ -4304,31 +4387,19 @@ export class MoviePilotRepository {
 
   /** 浏览媒体服务器条目（严格采用 V3 `start_index` 与 `limit` 分页参数，保留 `serverItemId` 与 `serverName`）。 */
   async browseMediaServerLibrary(serverName: string, libraryId: string, startIndex: number = 0, limit: number = 36): Promise<MpMediaItem[]> {
-    const q: Record<string, string> = {};
-    if (serverName.length > 0) { q['server'] = serverName; }
-    if (libraryId.length > 0) { q['library_id'] = libraryId; }
-    q['start_index'] = String(Math.max(0, startIndex));
-    q['limit'] = String(Math.max(1, limit));
-    const resp = await this.get(['mediaserver', 'browse'], q);
-    if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
-    const out: MpMediaItem[] = [];
-    for (let i = 0; i < arr.length; i++) {
-      const it = this.parseMediaItem(arr[i], 'mediaserver');
-      if (it) {
-        it.inLibrary = true;
-        if (!it.serverName) { it.serverName = serverName; }
-        if (!it.serverItemId && it.id.length > 0) { it.serverItemId = it.id; }
-        out.push(it);
-      }
+    try {
+      return (await this.fetchMediaServerLibraryPage(serverName, libraryId, '', '', 'date_created', '', startIndex, limit)).items;
+    } catch {
+      return [];
     }
-    return out;
   }
 
+  /** 兼容旧调用方的媒体库首屏入口，不复用其他分库的内容。 */
   async fetchMediaServerBrowse(serverName: string, libraryId: string): Promise<MpMediaItem[]> {
     return this.browseMediaServerLibrary(serverName, libraryId, 0, 36);
   }
 
+  /** 兼容以一基页码调用的媒体库列表，底层统一换算为服务端原始偏移。 */
   async fetchMediaServerItems(serverName: string, libraryId: string, page: number = 1): Promise<MpMediaItem[]> {
     return this.fetchMediaServerBrowseFiltered(serverName, libraryId, '', 'DateCreated', '', page);
   }
@@ -4818,17 +4889,50 @@ export class MoviePilotRepository {
     page: number = 1
   ): Promise<MpMediaItem[]> {
     const limit = 48;
+    try {
+      return (await this.fetchMediaServerLibraryPage(
+        serverName, libraryId, '', keyword, sortBy, genre, Math.max(0, (page - 1) * limit), limit
+      )).items;
+    } catch {
+      return [];
+    }
+  }
+
+  /** 完整分页浏览媒体库，首屏与续页均显式传递库类型、排序、搜索和风格。 */
+  async fetchMediaServerLibraryPage(
+    serverName: string,
+    libraryId: string,
+    libraryType: string = '',
+    keyword: string = '',
+    sortBy: string = 'date_created',
+    genre: string = '',
+    startIndex: number = 0,
+    limit: number = 48
+  ): Promise<MpMediaServerBrowsePage> {
+    const start = Math.max(0, Math.floor(startIndex));
+    const pageSize = Math.max(1, Math.min(100, Math.floor(limit)));
     const q: Record<string, string> = {};
     if (serverName.length > 0) { q['server'] = serverName; }
     if (libraryId.length > 0) { q['library_id'] = libraryId; }
     if (keyword.trim().length > 0) { q['keyword'] = keyword.trim(); }
-    if (sortBy.length > 0) { q['sort_by'] = sortBy; }
+    const sortAliases: Record<string, string> = {
+      'datecreated': 'date_created', 'premieredate': 'premiere_date',
+      'communityrating': 'rating', 'sortname': 'name'
+    };
+    const normalizedSort = sortBy.trim().toLowerCase();
+    q['sort_by'] = sortAliases[normalizedSort] || normalizedSort || 'date_created';
+    q['sort_order'] = q['sort_by'] === 'name' ? 'asc' : 'desc';
+    q['item_type'] = mediaServerLibraryItemType(libraryType);
     if (genre.length > 0) { q['genre'] = genre; }
-    q['start_index'] = String(Math.max(0, (page - 1) * limit));
-    q['limit'] = String(limit);
+    q['start_index'] = String(start);
+    q['limit'] = String(pageSize);
     const resp = await this.get(['mediaserver', 'browse'], q);
-    if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
+    if (resp.status !== 200) { throw new Error(`媒体库加载失败（HTTP ${resp.status}）`); }
+    const parsed = parseJsonSafe(resp.body);
+    const root = asRec(parsed);
+    if (root && root['success'] === false) { throw new Error('媒体库请求未成功'); }
+    const data = (root ? asRec(root['data']) : null) ?? root;
+    const arr = unwrapArray(parsed);
     const out: MpMediaItem[] = [];
     for (let i = 0; i < arr.length; i++) {
       const it = this.parseMediaItem(arr[i], 'mediaserver');
@@ -4839,7 +4943,15 @@ export class MoviePilotRepository {
         out.push(it);
       }
     }
-    return out;
+    const nextStartIndex = start + arr.length;
+    const total = data ? numVal(data, 'total_count', numVal(data, 'total', nextStartIndex)) : nextStartIndex;
+    const explicitMore = data ? data['has_more'] : undefined;
+    return {
+      items: out,
+      totalCount: Math.max(0, total),
+      nextStartIndex,
+      hasMore: typeof explicitMore === 'boolean' ? explicitMore : nextStartIndex < total
+    };
   }
 
   /** 将相对路径或反代协议失配的 `/api/v1/...` 绝对地址安全对齐至当前实例根地址，并执行严格同源守卫。 */
@@ -6292,6 +6404,52 @@ export class MoviePilotRepository {
     };
   }
 
+  /** 读取可选规则及三个独立选择；失败返回未知，防止空草稿覆盖服务端。 */
+  async fetchSubscribeRuleSettings(): Promise<MpSubscribeRuleSettings | null> {
+    const query: Record<string, string> = {};
+    query['include_usage'] = 'false';
+    const responses = await Promise.all([
+      this.get(['rule', 'groups'], query),
+      this.get(['system', 'setting', 'SubscribeFilterRuleGroups']),
+      this.get(['system', 'setting', 'BestVersionFilterRuleGroups']),
+      this.get(['system', 'setting', 'SearchFilterRuleGroups'])
+    ]);
+    if (responses.some((response: NativeHttpResponse) => response.status < 200 || response.status >= 300)) { return null; }
+    const roots = responses.map((response: NativeHttpResponse) => unwrapObject(parseJsonSafe(response.body)));
+    const groups = roots[0];
+    if (!groups || !Array.isArray(groups['rule_groups'])) { return null; }
+    const options: string[] = [];
+    for (const value of asArr(groups['rule_groups'])) {
+      const name = strVal(asRec(value), 'name');
+      if (name.length > 0 && !options.includes(name)) { options.push(name); }
+    }
+    const selections: string[][] = [];
+    for (let i = 1; i < roots.length; i++) {
+      const record = roots[i];
+      if (!record || record['success'] === false || record['value'] === undefined) { return null; }
+      const value = record['value'];
+      if (value === null) { selections.push([]); continue; }
+      if (!Array.isArray(value)) { return null; }
+      const selected: string[] = [];
+      for (const item of asArr(value)) {
+        if (typeof item !== 'string') { return null; }
+        if (!selected.includes(item)) { selected.push(item); }
+      }
+      selections.push(selected);
+    }
+    return { options: options, subscribeGroups: selections[0], bestVersionGroups: selections[1], searchGroups: selections[2] };
+  }
+
+  /** 三种用途分别保存为名称数组，不覆盖用户自定义规则内容。 */
+  async saveSubscribeRuleSettings(settings: MpSubscribeRuleSettings): Promise<boolean> {
+    const results = await Promise.all([
+      this.saveSystemSettingScalar('SubscribeFilterRuleGroups', JSON.stringify(settings.subscribeGroups)),
+      this.saveSystemSettingScalar('BestVersionFilterRuleGroups', JSON.stringify(settings.bestVersionGroups)),
+      this.saveSystemSettingScalar('SearchFilterRuleGroups', JSON.stringify(settings.searchGroups))
+    ]);
+    return results.every((ok: boolean) => ok);
+  }
+
   /** 获取用户优先级规则组列表。 */
   async fetchFilterRuleGroups(): Promise<MpFilterRuleGroup[]> {
     const resp = await this.get(['system', 'setting', 'UserFilterRuleGroups']);
@@ -7022,7 +7180,8 @@ export class MoviePilotRepository {
   /** 保存单值系统设置（自动序列化字符串或布尔值）。 */
   async saveSystemSettingScalar(key: string, rawJsonLiteral: string): Promise<boolean> {
     const resp = await this.postJson(['system', 'setting', key], rawJsonLiteral);
-    const ok = resp.status >= 200 && resp.status < 300;
+    const parsed = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (!parsed || parsed['success'] !== false);
     if (
       ok && (
         key === 'GLOBAL_IMAGE_CACHE' ||
