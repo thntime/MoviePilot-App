@@ -1008,7 +1008,7 @@ class NativeApiRegressionTest {
     }
 
     /** 网盘候选保留平台、分享码与分享链接，PT 候选不写网盘字段。 */
-    @Test fun searchResourcesKeepsNetdiskFields() {
+    @Test fun searchResourcesKeepsNetdiskFields() = runBlocking {
         ApiFixture().use { api ->
             api.route = { exchange ->
                 if (exchange.requestURI.path.endsWith("/search/title")) {
@@ -1022,7 +1022,7 @@ class NativeApiRegressionTest {
                 } else exchange.reply(404, "{}")
             }
             val repo = repository(); api.login(repo, "a")
-            val items = runBlocking { repo.searchResources("测试") }
+            val items = repo.searchResources("测试")
             assertEquals(2, items.size)
             assertEquals("netdisk", items[0].downloadType)
             assertEquals("quark", items[0].netdiskPlatform)
