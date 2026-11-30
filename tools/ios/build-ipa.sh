@@ -3,9 +3,15 @@
 set -euo pipefail
 
 release_version="${1:?Usage: bash tools/ios/build-ipa.sh VERSION [OUTPUT_DIRECTORY]}"
-if [[ ! "$release_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-  echo 'Version must use MAJOR.MINOR.PATCH.' >&2
+if [[ ! "$release_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ ]]; then
+  echo 'Version must use MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH.N.' >&2
   exit 1
+fi
+# iOS 的 CFBundleShortVersionString 只接受三段，发布版本号带第四段时按前三段写入。
+if [[ "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  display_version="${release_version%.*}"
+else
+  display_version="$release_version"
 fi
 source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 build_number="1"
@@ -48,7 +54,7 @@ xcodebuild archive \
   -derivedDataPath "$build_dir/DerivedData" \
   -clonedSourcePackagesDirPath "$source_packages_dir" \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-  MARKETING_VERSION="$release_version" CURRENT_PROJECT_VERSION="$build_number" \
+  MARKETING_VERSION="$display_version" CURRENT_PROJECT_VERSION="$build_number" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY='' DEVELOPMENT_TEAM='' \
   MOVIEPILOT_APNS_ENVIRONMENT=production \
@@ -73,5 +79,5 @@ codesign --verify --deep --strict "$staged_app"
 ipa_path="$output_dir/MoviePilot-$release_version-ios-unsigned.ipa"
 ditto -c -k --norsrc --noextattr --keepParent "$build_dir/staging/Payload" "$ipa_path"
 rm -f "$output_dir/build-ios.log"
-python3 "$source_root/tools/ios/verify-ipa.py" "$ipa_path" --version "$release_version" --build-number "$build_number"
+python3 "$source_root/tools/ios/verify-ipa.py" "$ipa_path" --version "$display_version" --build-number "$build_number"
 echo "iOS IPA 构建与校验通过：$ipa_path"

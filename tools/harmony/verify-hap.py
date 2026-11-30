@@ -35,8 +35,10 @@ def verify_hap(hap_path: Path, expected_version: str | None = None) -> dict:
         if bundle_name != "com.moviepilot.app":
             raise ValueError(f"HAP bundleName 异常：{bundle_name}")
         version_name = meta.get("app", {}).get("versionName")
-        if expected_version and version_name != expected_version:
-            raise ValueError(f"HAP 版本号不匹配：{version_name} != {expected_version}")
+        # 平台 versionName 只接受三段，发布版本号允许带第四段，这里按前三段比对。
+        expected_display = ".".join(expected_version.split(".")[:3]) if expected_version else None
+        if expected_display and version_name != expected_display:
+            raise ValueError(f"HAP 版本号不匹配：{version_name} != {expected_display}")
 
         medals = [n for n in names if "community_medals/" in n]
         if len(medals) < 73:
