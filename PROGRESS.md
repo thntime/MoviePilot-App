@@ -15,7 +15,9 @@
 - [x] 任务 2 iOS：NativeTorrentPayload 补四字段，卡片显示平台徽章与分享码（share_url 回退 enclosure）。
 - [x] 任务 2 鸿蒙：MpResourceItem 补四字段，DownloadPages 显示平台徽章与分享码。
 - CI run 46410171209：ssot-and-rust / android / harmony 均 success，iOS 仍在排队。
-- [ ] 任务 1 三端错误提示与空结果区分
+- [x] 任务 1 Android：Repository 记录 lastSearchError（非 2xx 与 success=false 都带原因），搜索页按错误/无资源分别渲染，补单测。
+- [ ] 任务 1 iOS / 鸿蒙：错误提示与空结果区分
+- CI run 46414232496：ssot-and-rust / android / harmony success，iOS 排队中。
 - [x] 任务 3 Android：新增 previewNetdiskShare（POST /netdisk/share/preview，403 转权限提示）、NetdiskPreviewSheet 弹窗、搜索页预览入口；补两条单测（响应解析、403 提示）。
 - [ ] 任务 3 iOS / 鸿蒙：预览入口与弹窗
 - CI run 46412328493：ssot-and-rust / android / harmony 均 success，iOS 仍在排队（macOS runner 紧张，未验证 iOS 改动）。
