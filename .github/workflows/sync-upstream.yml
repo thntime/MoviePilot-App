@@ -58,7 +58,17 @@ jobs:
 
       - name: Push merge
         if: steps.fetch.outputs.behind != '0'
-        run: git push origin "HEAD:${TARGET_BRANCH}"
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 上游会改 .github/workflows/*，默认 GITHUB_TOKEN 没有 workflows 权限会被拒推；
+          # 配置 SYNC_TOKEN（PAT，含 repo 与 workflow 权限）后优先用它推送。
+          if [ -n "${SYNC_TOKEN}" ]; then
+            git push "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${TARGET_BRANCH}"
+          else
+            git push origin "HEAD:${TARGET_BRANCH}"
+          fi
 
       - name: Report sync failure
         if: failure()
