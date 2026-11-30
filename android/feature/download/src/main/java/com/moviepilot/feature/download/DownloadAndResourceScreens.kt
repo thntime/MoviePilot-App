@@ -169,6 +169,7 @@ fun ResourceSearchScreen(
     var openFacetMenuKey by remember { mutableStateOf<String?>(null) }
 
     var selectedGroupForDownload by remember { mutableStateOf<ResourceGroupDto?>(null) }
+    var previewTarget by remember { mutableStateOf<ResourceItemDto?>(null) }
     var downloadToast by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     val sortLabels = remember {
@@ -831,6 +832,13 @@ fun ResourceSearchScreen(
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                             )
+                                            Text(
+                                                "预览",
+                                                color = colors.accent,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.clickable { previewTarget = item },
+                                            )
                                         } else {
                                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                                 Icon(Icons.Rounded.Storage, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(13.dp))
@@ -1093,6 +1101,15 @@ fun ResourceSearchScreen(
                 Spacer(Modifier.height(24.dp))
             }
         }
+    }
+
+    // 网盘分享预览（真实调用 `POST /api/v1/netdisk/share/preview`）
+    previewTarget?.let { item ->
+        NetdiskPreviewSheet(
+            repository = repository,
+            item = item,
+            onDismiss = { previewTarget = null },
+        )
     }
 
     // 多选站点面板（真实加载 `/api/v1/site/icon/{id}` 站点图标 + `logo_site` 兜底）

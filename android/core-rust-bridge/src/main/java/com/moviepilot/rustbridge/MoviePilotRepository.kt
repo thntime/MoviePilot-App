@@ -2670,6 +2670,54 @@ class MoviePilotRepository(context: Context) {
     suspend fun searchResources(keyword: String, siteId: Int?): List<ResourceItemDto> =
         searchResources(keyword, siteId?.let { listOf(it) } ?: emptyList())
 
+    /**
+     * 预览网盘分享文件树。
+     *
+     * 调用 `POST /api/v1/netdisk/share/preview`，`account_id` 留空时由后端使用平台主账号；
+     * 非超级管理员会收到 403，这里转成可读失败原因，界面据此提示无权限而不是空列表。
+     *
+     * @param shareUrl 分享原始地址
+     * @param platform 网盘平台标识，空串时由后端按链接识别
+     * @param password 分享提取码，无提取码传空串
+     * @param accountId 指定取链账号，缺省用平台主账号
+     * @return 文件清单、后端建议选中的文件与建议集数；失败时携带原因
+     */
+    suspend fun previewNetdiskShare(
+        shareUrl: String,
+        platform: String = "",
+        password: String = "",
+        accountId: Int? = null,
+    ): Result<NetdiskPreviewDto> {
+        if (shareUrl.isBlank()) {
+            return Result.failure(IllegalArgumentException("缺少分享地址"))
+        }
+        val payload = buildJsonObject {
+            put("url", shareUrl)
+            put("password", password)
+            if (platform.isNotBlank()) put("platform", platform)
+            if (accountId != null) put("account_id", accountId)
+        }.toString()
+        val resp = authedRequest(
+            listOf("netdisk", "share", "preview"),
+            method = "POST",
+            body = payload,
+        ).getOrNull() ?: return Result.failure(IllegalStateException("预览请求未发出"))
+        if (resp.status == 403) {
+            return Result.failure(IllegalStateException("需要管理员权限才能预览分享"))
+        }
+        val root = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
+            ?: return Result.failure(IllegalStateException("预览响应无法解析"))
+        if (root.bool("success") != true) {
+            val message = root.str("message")?.takeIf { it.isNotBlank() } ?: "预览失败"
+            return Result.failure(IllegalStateException(message))
+        }
+        val data = root["data"].asObj()
+            ?: return Result.failure(IllegalStateException("预览响应缺少数据"))
+        val dto = runCatching { json.decodeFromJsonElement(NetdiskPreviewDto.serializer(), data) }.getOrNull()
+            ?: return Result.failure(IllegalStateException("预览数据无法解析"))
+        return Result.success(dto)
+    }
+
     fun filterResourcesWithRust(items: List<ResourceItemDto>, criteriaJson: String = ""): ResourceFilterResultDto {
         val rawJson = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(ResourceItemDto.serializer()), items)
         val outJson = RustCoreBridge.filterResources(rawJson, criteriaJson)

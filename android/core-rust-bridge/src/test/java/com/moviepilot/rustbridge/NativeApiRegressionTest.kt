@@ -1034,6 +1034,39 @@ class NativeApiRegressionTest {
         }
     }
 
+    /** 预览响应解析出文件清单与建议集数。 */
+    @Test fun previewNetdiskShareParsesFiles() = runBlocking {
+        ApiFixture().use { api ->
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/netdisk/share/preview")) {
+                    exchange.reply(
+                        200,
+                        """{"success":true,"data":{"files":[{"file_id":"f1","name":"第 01 集.mp4","size":1024,"is_dir":false,"path":"/S01/第 01 集.mp4"}],"selected_file_ids":["f1"],"suggested_episode_selection":"E01"}}""",
+                    )
+                } else exchange.reply(404, "{}")
+            }
+            val repo = repository(); api.login(repo, "a")
+            val result = repo.previewNetdiskShare("https://pan.quark.cn/s/abc123", "quark")
+            assertTrue(result.isSuccess)
+            val data = result.getOrThrow()
+            assertEquals(1, data.files.size)
+            assertEquals("第 01 集.mp4", data.files[0].name)
+            assertEquals(listOf("f1"), data.selectedFileIds)
+            assertEquals("E01", data.suggestedEpisodeSelection)
+        }
+    }
+
+    /** 非超级管理员收到 403 时给出权限提示而不是空结果。 */
+    @Test fun previewNetdiskShareReportsPermission() = runBlocking {
+        ApiFixture().use { api ->
+            api.route = { it.reply(403, """{"detail":"需要管理员权限"}""") }
+            val repo = repository(); api.login(repo, "a")
+            val result = repo.previewNetdiskShare("https://pan.quark.cn/s/abc123", "quark")
+            assertTrue(result.isFailure)
+            assertTrue(result.exceptionOrNull()?.message?.contains("权限") == true)
+        }
+    }
+
     /** 独立内存存储，关闭凭据持久化以避免调用宿主机不存在的 Android Keystore。 */
     private fun repository(): MoviePilotRepository = MoviePilotRepository(MemoryContext.create()).also {
         it.secretStore.keepLogin = false

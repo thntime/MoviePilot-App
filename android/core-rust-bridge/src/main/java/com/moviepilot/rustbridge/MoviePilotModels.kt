@@ -580,6 +580,24 @@ data class ResourceItemDto(
     @SerialName("share_url") val shareUrl: String = "",
 )
 
+/** 网盘分享预览中的单个文件或目录条目。 */
+@Serializable
+data class NetdiskPreviewFileDto(
+    @SerialName("file_id") val fileId: String = "",
+    val name: String = "",
+    val size: Long = 0L,
+    @SerialName("is_dir") val isDir: Boolean = false,
+    val path: String = "",
+)
+
+/** 网盘分享预览结果：文件清单、后端建议选中的文件与建议集数。 */
+@Serializable
+data class NetdiskPreviewDto(
+    val files: List<NetdiskPreviewFileDto> = emptyList(),
+    @SerialName("selected_file_ids") val selectedFileIds: List<String> = emptyList(),
+    @SerialName("suggested_episode_selection") val suggestedEpisodeSelection: String = "",
+)
+
 @Serializable
 data class ResourceFilterOptionsDto(
     val sites: List<String> = emptyList(),
