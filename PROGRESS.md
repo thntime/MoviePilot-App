@@ -40,3 +40,9 @@
 - sync-version.py 支持四段；iOS MARKETING_VERSION、鸿蒙 versionName、Rust Cargo version 取前三段；Android versionName 保留四段。
 - release.yml tag 正则放开四段；verify-hap.py 与 build-ipa.sh 按前三段比对平台字段。
 - release run 46447882294：prepare / build-android / build-harmony success，build-ios 持续 queued（macOS 运行器配额），publish-release 依赖三端，release 尚未发布。
+### v2.0.16.1 双端发布（2026-12-01 15:39）
+
+- release.yml 新增 skip_ios 输入，build-ios 按其跳过；publish-release 的 needs 去掉 build-ios，iOS 包改为可选产物。
+- run 46599038338：prepare / build-android / build-harmony / publish-release 全 success，build-ios skipped。
+- Release v2.0.16.1 已发：android-arm64-v8a.apk 93.9MB、android-universal.apk 145.9MB、harmony-unsigned.hap 71.8MB、SHA256SUMS。
+- iOS 包待 macOS 配额恢复后以 skip_ios=false 重跑补发。
