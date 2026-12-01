@@ -15,6 +15,11 @@ on:
         required: true
         type: boolean
         default: false
+      skip_ios:
+        description: '跳过 iOS 打包（macOS 运行器不可用时只发 Android 与鸿蒙）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -102,6 +107,7 @@ jobs:
 
   build-ios:
     needs: prepare
+    if: ${{ !inputs.skip_ios }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -228,7 +234,7 @@ jobs:
           retention-days: 7
 
   publish-release:
-    needs: [prepare, build-ios, build-android, build-harmony]
+    needs: [prepare, build-android, build-harmony]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -254,10 +260,14 @@ jobs:
         shell: bash
         run: |
           ls -lh
-          test -f "MoviePilot-${RELEASE_VERSION}-ios-unsigned.ipa"
           test -f "MoviePilot-${ANDROID_VERSION}-android-arm64-v8a.apk"
           test -f "MoviePilot-${ANDROID_VERSION}-android-universal.apk"
           test -f "MoviePilot-${HARMONY_VERSION}-harmony-unsigned.hap"
+          if [[ -f "MoviePilot-${RELEASE_VERSION}-ios-unsigned.ipa" ]]; then
+            echo "本次包含 iOS 包"
+          else
+            echo "本次不含 iOS 包（macOS 运行器不可用），只发布 Android 与鸿蒙"
+          fi
           sha256sum MoviePilot-* > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Create or update GitHub Release
