@@ -92,6 +92,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -142,12 +143,30 @@ import com.moviepilot.rustbridge.SubscribeEpisodeFileGroupDto
 import com.moviepilot.rustbridge.SubscribeFilesInfoDto
 import com.moviepilot.rustbridge.SubscribeItemDto
 import com.moviepilot.rustbridge.SubscribeLibraryFileDto
+import com.moviepilot.rustbridge.StorageConfigDto
+import com.moviepilot.rustbridge.StorageIdentity
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.key
+import com.moviepilot.designsystem.rememberForegroundRevision
+import com.moviepilot.designsystem.rememberIsResumed
+import com.moviepilot.rustbridge.InvalidatedContentKind
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+
+/** 服务端通知涉及的订阅内容域，订阅页与追剧日历共用同一失效标记。 */
+private val SUBSCRIPTION_INVALIDATIONS = setOf(InvalidatedContentKind.Subscriptions, InvalidatedContentKind.Library)
+
+/** 订阅列表超过该时长未成功读取，回到前台时静默补拉。 */
+private const val SUBSCRIPTIONS_STALE_MS = 5 * 60_000L
+/** subscriptions 页面在内容失效登记表中的消费方标识。 */
+private const val SUBSCRIPTIONS_CONTENT_CONSUMER = "subscriptions"
+
 
 /**
  * Android Material 3 我的订阅页面：
@@ -183,23 +202,76 @@ fun SubscriptionsScreen(
     }
 
     val initialCached = remember { repository.cachedSubscriptions }
+    val initialCachedAtMs = remember { repository.cachedSubscriptionsAtMs }
+    val foregroundRevision = rememberForegroundRevision()
+    val isResumed = rememberIsResumed()
     val cardCols = AdaptiveDeviceLayout.cardGridColumns()
     var items by remember { mutableStateOf(initialCached.orEmpty()) }
     var isLoading by remember { mutableStateOf(initialCached == null) }
     var isRefreshing by remember { mutableStateOf(false) }
+    var lastLoadedAtMs by remember { mutableLongStateOf(initialCachedAtMs) }
+    var isAutoReloading by remember { mutableStateOf(false) }
     var editingItem by remember { mutableStateOf<SubscribeItemDto?>(null) }
     var viewingFilesItem by remember { mutableStateOf<SubscribeItemDto?>(null) }
     var confirmDeleteItem by remember { mutableStateOf<SubscribeItemDto?>(null) }
     var actionSheetSub by remember { mutableStateOf<SubscribeItemDto?>(null) }
+    var searchingSubId by remember { mutableStateOf<Int?>(null) }
 
     suspend fun loadSubs(forceRefresh: Boolean = true) {
         items = repository.fetchSubscriptions(forceRefresh = forceRefresh)
+        lastLoadedAtMs = System.currentTimeMillis()
         isLoading = false
         isRefreshing = false
     }
 
+    /** 通知标记或回到前台时的一次性补拉：仅前台消费标记，且不与手动下拉、并发信号重复请求。 */
+    suspend fun autoReloadIfNeeded() {
+        if (!isResumed || isAutoReloading) return
+        val invalidated = repository.consumeContentInvalidations(SUBSCRIPTIONS_CONTENT_CONSUMER, SUBSCRIPTION_INVALIDATIONS).isNotEmpty()
+        val stale = System.currentTimeMillis() - lastLoadedAtMs > SUBSCRIPTIONS_STALE_MS
+        if (!invalidated && !stale) return
+        isAutoReloading = true
+        try {
+            loadSubs(forceRefresh = true)
+        } finally {
+            isAutoReloading = false
+        }
+    }
+
     LaunchedEffect(Unit) {
-        loadSubs(forceRefresh = items.isEmpty())
+        if (items.isEmpty()) {
+            loadSubs(forceRefresh = true)
+        } else {
+            autoReloadIfNeeded()
+        }
+    }
+
+    // 通知同步标记订阅/入库变化后立即补拉；页面不可见时保留标记，等回前台再处理。
+    LaunchedEffect(repository, isResumed) {
+        if (!isResumed) return@LaunchedEffect
+        repository.contentInvalidationEvents.collect { autoReloadIfNeeded() }
+    }
+
+    LaunchedEffect(foregroundRevision) {
+        if (foregroundRevision > 0) autoReloadIfNeeded()
+    }
+
+    fun triggerSubSearch(sub: SubscribeItemDto) {
+        if (searchingSubId != null) return
+        searchingSubId = sub.id
+        scope.launch {
+            try {
+                val (ok, message) = repository.searchSubscription(sub.id, sub.name)
+                snackbar?.showSnackbar(message = message, duration = SnackbarDuration.Short)
+                if (ok) {
+                    loadSubs(forceRefresh = true)
+                }
+            } finally {
+                if (searchingSubId == sub.id) {
+                    searchingSubId = null
+                }
+            }
+        }
     }
 
     fun toggleSubWithUndo(sub: SubscribeItemDto) {
@@ -466,6 +538,21 @@ fun SubscriptionsScreen(
                                                 modifier = Modifier
                                                     .size(34.dp)
                                                     .clip(CircleShape)
+                                                    .background(colors.chipFill)
+                                                    .clickable { actionSheetSub = sub },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.MoreVert,
+                                                    contentDescription = "更多订阅操作",
+                                                    tint = colors.textSecondary,
+                                                    modifier = Modifier.size(17.dp),
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
                                                     .background(colors.danger.copy(alpha = if (colors.isDark) 0.16f else 0.11f))
                                                     .clickable { confirmDeleteItem = sub },
                                                 contentAlignment = Alignment.Center,
@@ -509,6 +596,21 @@ fun SubscriptionsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable(enabled = searchingSubId == null) {
+                                    actionSheetSub = null
+                                    triggerSubSearch(target)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
+                            Text("立即搜索", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                        }
+                        HorizontalDivider(color = colors.divider)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
                                 .clickable {
                                     actionSheetSub = null
                                     viewingFilesItem = target
@@ -526,19 +628,7 @@ fun SubscriptionsScreen(
                                 .fillMaxWidth()
                                 .clickable {
                                     actionSheetSub = null
-                                    onOpenMedia(
-                                        MediaCardItem(
-                                            title = target.name,
-                                            year = target.year,
-                                            type = target.type,
-                                            posterPath = target.poster,
-                                            backdropPath = target.backdrop,
-                                            voteAverage = target.vote,
-                                            source = target.mediaSource,
-                                            mediaId = target.mediaId,
-                                            season = target.season,
-                                        ),
-                                    )
+                                    onOpenMedia(target.toDetailMediaCard())
                                 }
                                 .padding(horizontal = 14.dp, vertical = 13.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -656,6 +746,14 @@ fun SubscriptionsScreen(
                     cb(itemId, server, fallbackTitle)
                 }
             },
+            onOpenMediaDetail = if (targetSub.canOpenMediaDetail()) {
+                {
+                    viewingFilesItem = null
+                    onOpenMedia(targetSub.toDetailMediaCard())
+                }
+            } else {
+                null
+            },
         )
     }
 
@@ -759,16 +857,11 @@ fun SubscribeEditorSheet(
 
     NativeGlassSheet(onDismissRequest = { if (!isSaving) onDismiss() }) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
         ) {
-            // 顶部 取消 · 标题 · 保存 栏
+            // 固定顶栏：取消 / 标题 / 保存，不随表单滚动；取消订阅独立收纳至表单底部避免误触。
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -819,6 +912,14 @@ fun SubscribeEditorSheet(
                     },
                 )
             }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
 
             if (onOpenFiles != null) {
                 CinematicPanel(
@@ -964,7 +1065,12 @@ fun SubscribeEditorSheet(
                         Text("订阅站点", color = colors.textPrimary, fontSize = 15.sp)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(if (selectedSiteIds.isEmpty()) "跟随系统设置" else "已选 ${selectedSiteIds.size} 站", color = colors.accent, fontSize = 14.sp)
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(18.dp).rotate(if (showSitesPicker) 90f else 0f),
+                            )
                         }
                     }
                     if (showSitesPicker) {
@@ -1017,7 +1123,12 @@ fun SubscribeEditorSheet(
                         Text("优先级规则组", color = colors.textPrimary, fontSize = 15.sp)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(if (selectedFilterGroups.isEmpty()) "跟随系统设置" else "已选 ${selectedFilterGroups.size} 组", color = colors.accent, fontSize = 14.sp)
-                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(18.dp).rotate(if (showGroupsPicker) 90f else 0f),
+                            )
                         }
                     }
                     if (showGroupsPicker) {
@@ -1098,17 +1209,24 @@ fun SubscribeEditorSheet(
                 }
             }
 
-            if (onDelete != null) Button(
-                onClick = onDelete,
-                colors = ButtonDefaults.buttonColors(containerColor = colors.danger.copy(alpha = 0.18f), contentColor = colors.danger),
-                shape = CircleShape,
-                modifier = Modifier.fillMaxWidth().height(46.dp),
-            ) {
-                Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("删除此订阅", fontWeight = FontWeight.SemiBold)
+            if (onDelete != null) {
+                Button(
+                    onClick = onDelete,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.danger.copy(alpha = 0.16f),
+                        contentColor = colors.danger,
+                    ),
+                    shape = CircleShape,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) {
+                    Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("取消订阅", fontWeight = FontWeight.SemiBold)
+                }
             }
+
             Spacer(Modifier.height(22.dp))
+            }
         }
     }
 }
@@ -1883,6 +2001,8 @@ private fun detectResolutionBadge(raw: String): String? {
 /**
  * 订阅关联文件详情半屏弹窗（对应 `GET /api/v1/subscribe/files/{subscribe_id}`）：
  * 支持竖屏与紧凑横屏自适应滚动，完整呈现汇总统计、下载/媒体库模式页签、分集状态筛选、路径复制与媒体库直放/详情跳转。
+ *
+ * @param onOpenMediaDetail 点击顶部汇总卡进入影片详情页的回调；为 `null` 时汇总卡不可点击（如弹窗本身从影片详情页打开）。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -1893,6 +2013,7 @@ fun SubscribeFilesSheet(
     onDismiss: () -> Unit,
     onPlayMedia: ((MediaPlaybackRequest) -> Unit)? = null,
     onOpenServerItem: ((itemId: String, server: String, fallbackTitle: String) -> Unit)? = null,
+    onOpenMediaDetail: (() -> Unit)? = null,
 ) {
     val colors = LocalMoviePilotColors.current
     val context = LocalContext.current
@@ -1901,15 +2022,31 @@ fun SubscribeFilesSheet(
     val compactHeight = AdaptiveDeviceLayout.isCompactHeight()
 
     var filesInfo by remember(subscribeId) { mutableStateOf<SubscribeFilesInfoDto?>(null) }
+    var fileStorages by remember(subscribeId) { mutableStateOf<List<StorageConfigDto>>(emptyList()) }
     var loading by remember(subscribeId) { mutableStateOf(true) }
     var modeTab by rememberSaveable(subscribeId) { mutableIntStateOf(0) } // 0: 下载文件, 1: 媒体库文件
     var statusFilter by rememberSaveable(subscribeId) { mutableStateOf("all") } // all | library | downloaded | missing
     var inlineFeedback by remember { mutableStateOf<String?>(null) }
 
+    var filesGeneration by remember(subscribeId) { mutableLongStateOf(0L) }
+    /** 文件详情同时读取公开实例名称，代次阻止重复刷新回执逆序覆盖。 */
     suspend fun reloadFiles() {
+        val generation = ++filesGeneration
         loading = true
-        filesInfo = repository.fetchSubscribeFilesInfo(subscribeId)
-        loading = false
+        try {
+            coroutineScope {
+                val files = async { repository.fetchSubscribeFilesInfo(subscribeId) }
+                val catalog = async { repository.fetchStorages() }
+                val result = files.await()
+                val storages = catalog.await()
+                if (generation == filesGeneration) {
+                    filesInfo = result
+                    fileStorages = storages
+                }
+            }
+        } finally {
+            if (generation == filesGeneration) loading = false
+        }
     }
 
     LaunchedEffect(subscribeId) {
@@ -2024,7 +2161,17 @@ fun SubscribeFilesSheet(
                 CinematicPanel(padding = 14.dp, showsShadow = false) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (onOpenMediaDetail != null) {
+                                        Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(onClickLabel = "查看影视详情", onClick = onOpenMediaDetail)
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -2079,6 +2226,14 @@ fun SubscribeFilesSheet(
                                         tint = if (isPaused) colors.warning else Color(0xFF1F9D55),
                                     )
                                 }
+                            }
+                            if (onOpenMediaDetail != null) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = colors.textMuted,
+                                    modifier = Modifier.size(20.dp),
+                                )
                             }
                         }
 
@@ -2298,21 +2453,24 @@ fun SubscribeFilesSheet(
                                 } else {
                                     group.library.forEachIndexed { idx, lib ->
                                         if (idx > 0) HorizontalDivider(color = colors.divider)
-                                        LibraryFileEntryCard(
-                                            lib = lib,
-                                            fallbackTitle = epTitle,
-                                            artworkUrl = group.backdrop ?: sub?.poster,
-                                            repository = repository,
-                                            onCopyPath = ::copyPathToClipboard,
-                                            onOpenBrowser = { url ->
-                                                runCatching {
-                                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                                }
-                                            },
-                                            onPlayMedia = onPlayMedia,
-                                            onOpenServerItem = onOpenServerItem,
-                                            onFeedback = { inlineFeedback = it },
-                                        )
+                                        key(lib.storage, lib.filePath, lib.itemid) {
+                                            LibraryFileEntryCard(
+                                                lib = lib,
+                                                fallbackTitle = epTitle,
+                                                artworkUrl = group.backdrop ?: sub?.poster,
+                                                repository = repository,
+                                                storages = fileStorages,
+                                                onCopyPath = ::copyPathToClipboard,
+                                                onOpenBrowser = { url ->
+                                                    runCatching {
+                                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                                    }
+                                                },
+                                                onPlayMedia = onPlayMedia,
+                                                onOpenServerItem = onOpenServerItem,
+                                                onFeedback = { inlineFeedback = it },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2468,6 +2626,7 @@ private fun DownloadFileEntryCard(
 }
 
 
+/** 订阅文件卡片以实例名称展示，播放请求继续传递完整的不透明引用。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LibraryFileEntryCard(
@@ -2475,6 +2634,7 @@ private fun LibraryFileEntryCard(
     fallbackTitle: String,
     artworkUrl: String?,
     repository: MoviePilotRepository,
+    storages: List<StorageConfigDto>,
     onCopyPath: (String) -> Unit,
     onOpenBrowser: (String) -> Unit,
     onPlayMedia: ((MediaPlaybackRequest) -> Unit)?,
@@ -2484,12 +2644,13 @@ private fun LibraryFileEntryCard(
     val colors = LocalMoviePilotColors.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var isDownloadingStorage by remember(lib.filePath) { mutableStateOf(false) }
+    var isDownloadingStorage by remember(lib.storage, lib.filePath) { mutableStateOf(false) }
     val resBadge = remember(lib.filePath) { detectResolutionBadge(lib.filePath) }
     val isServerBacked = !lib.server.isNullOrBlank()
     val entityKind = if (isServerBacked) "mediaserver" else "storage"
-    val entityVal = if (isServerBacked) (lib.serverType ?: lib.server!!) else lib.storage
-    val entityTitle = lib.server ?: lib.storage.ifBlank { "local" }
+    val storageOption = StorageIdentity.find(storages, lib.storage.ifBlank { "local" })
+    val entityVal = if (isServerBacked) (lib.serverType ?: lib.server!!) else storageOption?.type ?: lib.storage
+    val entityTitle = lib.server ?: storageOption?.name ?: lib.storage.ifBlank { "local" }
     val isHttpUrl = lib.filePath.startsWith("http://", ignoreCase = true) ||
         lib.filePath.startsWith("https://", ignoreCase = true)
     val storagePlayableKind = remember(lib.filePath, isHttpUrl) {
@@ -2641,16 +2802,18 @@ private fun LibraryFileEntryCard(
                                 val fileName = lib.filePath.substringAfterLast('/').ifBlank { fallbackTitle }
                                 val safeName = fileName.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
                                 val cacheDir = java.io.File(context.cacheDir, "mp_storage_playback").apply { mkdirs() }
-                                val destFile = java.io.File(cacheDir, "${lib.filePath.hashCode()}_$safeName")
+                                val destFile = java.io.File(cacheDir, "${java.util.UUID.randomUUID()}_$safeName")
                                 val resolved = repository.resolveStoragePlayback(
                                     storage = targetStorage,
                                     path = lib.filePath,
                                     destFile = destFile,
                                     fallbackKind = storagePlayableKind,
                                 )
+                                currentCoroutineContext().ensureActive()
                                 isDownloadingStorage = false
                                 if (resolved != null) {
                                     val lrc = resolved.lyricsUrl?.let { repository.downloadSameOriginText(it) }
+                                    currentCoroutineContext().ensureActive()
                                     onPlayMedia(
                                         MediaPlaybackRequest(
                                             url = resolved.url,
@@ -3141,6 +3304,23 @@ private fun SubscribeHistoryItemCard(
 
 private fun SubscribeItemDto.historyDisplayTitle(): String =
     if (type == "电视剧" && (season ?: 0) > 0) "$name 第 $season 季" else name
+
+/** 订阅是否具备进入影片详情页所需的媒体身份（音乐订阅与缺少数据源 ID 的旧订阅不支持）。 */
+private fun SubscribeItemDto.canOpenMediaDetail(): Boolean =
+    type != "音乐" && mediaId.isNotBlank()
+
+/** 把订阅条目转成影片详情页入参，卡片菜单「查看影视详情」与文件详情弹窗汇总卡共用。 */
+private fun SubscribeItemDto.toDetailMediaCard(): MediaCardItem = MediaCardItem(
+    title = name,
+    year = year,
+    type = type,
+    posterPath = poster,
+    backdropPath = backdrop,
+    voteAverage = vote,
+    source = mediaSource,
+    mediaId = mediaId,
+    season = season,
+)
 
 private fun SubscribeItemDto.toHistoryMediaCardOrNull(): MediaCardItem? {
     if (type == "音乐") return null

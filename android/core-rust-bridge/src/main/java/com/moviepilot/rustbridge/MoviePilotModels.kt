@@ -5,6 +5,9 @@ import kotlin.math.roundToInt
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** 用户登录身份与权限快照。 */
 @Serializable
@@ -185,7 +188,29 @@ data class StorageFileDto(
     val extension: String? = null,
     val size: Long = 0L,
     val modifyTime: String = "",
-)
+    @SerialName("fileid") val fileId: String? = null,
+    @SerialName("parent_fileid") val parentFileId: String? = null,
+    val basename: String? = null,
+    val rawJson: String = "",
+) {
+    /** 保留提供方完整定位字段与扩展数据，仅将请求所属存储固定为已解析的实例。 */
+    fun requestPayload(storageReference: String = storage): JsonObject {
+        val original = runCatching { Json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+        if (original != null) return JsonObject(original + ("storage" to JsonPrimitive(storageReference)))
+        val fields = linkedMapOf<String, JsonElement>(
+            "storage" to JsonPrimitive(storageReference),
+            "type" to JsonPrimitive(type),
+            "path" to JsonPrimitive(path),
+            "name" to JsonPrimitive(name),
+            "size" to JsonPrimitive(size),
+        )
+        extension?.let { fields["extension"] = JsonPrimitive(it) }
+        fileId?.let { fields["fileid"] = JsonPrimitive(it) }
+        parentFileId?.let { fields["parent_fileid"] = JsonPrimitive(it) }
+        basename?.let { fields["basename"] = JsonPrimitive(it) }
+        return JsonObject(fields)
+    }
+}
 
 /** 仪表盘核心统计。 */
 @Serializable
@@ -272,6 +297,7 @@ data class ServiceConfigDto(
     val rawJson: String = "",
 )
 
+/** 整理目录配置；原始 JSON 用于保存时保留未编辑的扩展字段。 */
 @Serializable
 data class DirectoryConfigDto(
     val name: String = "",
@@ -288,11 +314,77 @@ data class DirectoryConfigDto(
     val rawJson: String = "",
 )
 
+/** 脱敏存储选项；旧响应缺少 id 时继续以提供方类型作为引用。 */
 @Serializable
 data class StorageConfigDto(
     val name: String = "",
     val type: String = "local",
-)
+    val id: String? = null,
+) {
+    /** 实例身份不做大小写折叠，显示名称与提供方品牌不参与定位。 */
+    val reference: String get() = id?.takeIf { it.isNotBlank() } ?: type
+}
+
+/** 原生消费者共享的实例引用规则：精确 ID 优先，旧类型只匹配配置中的首项。 */
+object StorageIdentity {
+    /** 查找展示元数据；未知明确引用不回落到本地或其他账号。 */
+    fun find(storages: List<StorageConfigDto>, reference: String): StorageConfigDto? =
+        storages.firstOrNull { it.reference == reference }
+            ?: storages.firstOrNull { it.type == reference }
+
+    /** 在一次操作入口固定旧类型的首实例，未知引用原样保留。 */
+    fun resolve(storages: List<StorageConfigDto>, reference: String): String =
+        find(storages, reference)?.reference ?: reference
+
+    /** 硬链接、软链接及克隆只允许同一实例，不能仅比较提供方类型。 */
+    fun allowsLinks(storages: List<StorageConfigDto>, source: String, target: String): Boolean =
+        resolve(storages, source) == resolve(storages, target)
+
+    /** 下载预设携带实例前缀；兼容旧限定前缀并保留 Windows 绝对/相对盘符路径。 */
+    fun directoryUri(storages: List<StorageConfigDto>, reference: String, path: String): String {
+        val match = Regex("^([A-Za-z0-9][A-Za-z0-9_.-]*):([\\s\\S]*)$").matchEntire(path)
+        val qualified = match?.takeIf { it.groupValues[1].length > 1 }
+        val identity = resolve(storages, qualified?.groupValues?.get(1) ?: reference)
+        val value = qualified?.groupValues?.get(2) ?: path
+        return if (identity == "local") value else "$identity:$value"
+    }
+}
+
+/** 文件浏览请求快照，账号和路径相同的刷新也使用独立代次。 */
+data class StorageDirectoryRequest(val storage: String, val path: String, val generation: Long)
+
+/** 管理单个文件页的请求代次与远端目录定位项，避免跨账号同路径回执或 fileid 混用。 */
+class StorageDirectorySession {
+    private var generation = 0L
+    private val directories = mutableMapOf<Pair<String, String>, StorageFileDto>()
+
+    /** 开始一次浏览并使之前的请求失效。 */
+    fun begin(storage: String, path: String): StorageDirectoryRequest =
+        StorageDirectoryRequest(storage, path, ++generation)
+
+    /** 页面切换、相同目录刷新或销毁后拒绝旧回执。 */
+    fun accepts(request: StorageDirectoryRequest, storage: String, path: String): Boolean =
+        request.generation == generation && request.storage == storage && request.path == path
+
+    /** 记住当前账号下的目录文件项，返回上级时仍可使用原始远端定位数据。 */
+    fun remember(storage: String, directory: StorageFileDto) {
+        directories[storage to directory.path.trimEnd('/')] = directory.copy(storage = storage)
+    }
+
+    /** 只读取同一账号的目录信息，根目录或旧深链没有文件项时沿用路径请求。 */
+    fun directory(storage: String, path: String): StorageFileDto? =
+        directories[storage to path.trimEnd('/')]
+
+    /** 只有实际切换位置才使在途请求失效；根目录重复选择当前账号保持已有列表和请求。 */
+    fun invalidateForNavigation(storage: String, path: String, targetStorage: String, targetPath: String): Boolean {
+        if (storage == targetStorage && path == targetPath) return false
+        invalidate()
+        return true
+    }
+
+    /** 页面离开后禁止任何在途请求回写。 */
+    fun invalidate() { generation++ }
+}
 
 /** 后端规则组名称与规则表达式。 */
 @Serializable
@@ -332,12 +424,26 @@ data class WorkflowActionDto(
     val x: Float = 0f,
     val y: Float = 0f,
     val paramCount: Int = 0,
+    val dataJson: String = "{}",
+    val timeout: Int? = null,
+    val failPolicy: String? = null,
 )
 
 @Serializable
 data class WorkflowFlowEdgeDto(
+    val id: String = "",
     val source: String = "",
     val target: String = "",
+    val animated: Boolean = true,
+    val condition: String? = null,
+)
+
+@Serializable
+data class WorkflowActionCatalogDto(
+    val type: String = "",
+    val name: String = "",
+    val description: String = "",
+    val dataJson: String = "{}",
 )
 
 @Serializable
@@ -346,7 +452,10 @@ data class WorkflowItemDto(
     val name: String = "",
     val description: String = "",
     val timer: String = "",
+    @SerialName("trigger_type") val triggerType: String = "timer",
+    @SerialName("event_type") val eventType: String = "",
     val state: String = "P",
+    val result: String = "",
     @SerialName("run_count") val runCount: Int = 0,
     val actions: List<WorkflowActionDto> = emptyList(),
     val flows: List<WorkflowFlowEdgeDto> = emptyList(),
@@ -508,6 +617,16 @@ data class AgentPetDeclarationDto(
     val id: String get() = "$pluginId:$key"
     val isStageMode: Boolean get() = mode == "stage"
     val normalizedComponent: String get() = component.trim().removePrefix("./").ifBlank { "AgentPet" }
+}
+
+/** 后端 `/api/v1/system/global/user` 返回的 Agent 启用状态与默认形象策略。 */
+data class AgentGlobalPolicyDto(
+    val enabled: Boolean = false,
+    val hideEntry: Boolean = false,
+    val defaultPetId: String = "",
+) {
+    /** 仅当后端启用了 Agent 且未隐藏全局悬浮入口时，才允许展示悬浮智能助手与形象开关。 */
+    val canShowFloatingAssistant: Boolean get() = enabled && !hideEntry
 }
 
 /** 用户保存在 `user/config/AgentPet` 中的形象选择。 */
@@ -911,6 +1030,7 @@ data class PlaybackRoutePlanDto(
 data class PlaybackChapterDto(
     @SerialName("start_ms") val startMs: Long = 0L,
     val title: String = "",
+    @SerialName("image_url") val imageUrl: String? = null,
 )
 
 /** 媒体服务器/音乐播放流清单（对应 `GET /api/v1/mediaserver/stream-info` 与 `/stream-info/music`）。 */
@@ -1486,6 +1606,8 @@ data class DiscoverSessionSnapshot(
     val heroRatings: Map<String, List<MediaRatingBadgeDto>> = emptyList<Pair<String, List<MediaRatingBadgeDto>>>().toMap(),
     val extraSources: List<RecommendSourceDto> = emptyList(),
     val extraRails: Map<String, List<MediaCardItem>> = emptyMap(),
+    /** 最近一次成功读取媒体服务器内容（最新入库 / 我的媒体库 / 继续观看）的时刻，毫秒。 */
+    val mediaSyncedAtMs: Long = 0L,
 )
 
 /** 探索页筛选维度内存快照。 */
@@ -1543,3 +1665,62 @@ data class EngineResolutionPlanDto(
     val fallback: String? = null,
     val reason: String = "auto_native_default",
 )
+
+/** 单类服务器更新状态（主程序或站点资源），由服务端后台检查维护。 */
+@Serializable
+data class SystemUpdateItemDto(
+    val type: String = "",
+    val state: String = "idle",
+    val currentVersion: String? = null,
+    val version: String? = null,
+    val frontendVersion: String? = null,
+    val currentAuthVersion: String? = null,
+    val authVersion: String? = null,
+    val currentIndexerVersion: String? = null,
+    val indexerVersion: String? = null,
+    val releaseName: String? = null,
+    val releaseNotes: String? = null,
+    val publishedAt: String? = null,
+    val checkedAt: String? = null,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val progress: Int = 0,
+    val error: String? = null,
+    val canUpdate: Boolean = false,
+    val canInstall: Boolean = false,
+)
+
+/** 服务器后台更新聚合状态，App 只读取服务端状态，不自行判断版本。 */
+@Serializable
+data class SystemUpdateStatusDto(
+    val supportsBatchUpdate: Boolean = false,
+    val autoUpdate: Boolean = false,
+    val autoUpdateResource: Boolean = true,
+    val state: String = "idle",
+    val currentVersion: String = "",
+    val version: String? = null,
+    val frontendVersion: String? = null,
+    val releaseName: String? = null,
+    val releaseNotes: String? = null,
+    val publishedAt: String? = null,
+    val checkedAt: String? = null,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val progress: Int = 0,
+    val error: String? = null,
+    val canUpdate: Boolean = false,
+    val canInstall: Boolean = false,
+    val updates: List<SystemUpdateItemDto> = emptyList(),
+) {
+    /** 服务端确认存在可下载或待安装的更新。 */
+    val hasPendingUpdate: Boolean
+        get() = state == "available" || state == "downloading" || state == "ready" || state == "installing"
+
+    /** 主程序更新项，缺失时回退到聚合状态。 */
+    val applicationUpdate: SystemUpdateItemDto?
+        get() = updates.firstOrNull { it.type == "application" }
+
+    /** 站点资源更新项。 */
+    val resourcesUpdate: SystemUpdateItemDto?
+        get() = updates.firstOrNull { it.type == "resources" }
+}

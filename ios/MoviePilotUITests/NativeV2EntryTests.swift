@@ -214,8 +214,13 @@ final class NativeV2EntryTests: XCTestCase {
         tap(tvFilter, app: app)
         try await Task.sleep(nanoseconds: 1_500_000_000)
         capture("native-v2-live-subscriptions-tv-top")
-        // 按完成进度排序，直接展示不同集数刻度（部分进度、缺集漏集、大集数聚合等）
+        // 默认不显示搜索框与筛选按钮，向下拉后展开搜索框及右侧筛选菜单
+        XCTAssertFalse(app.textFields["native-subscriptions-search"].exists)
         let filterMenu = app.buttons["native-subscriptions-filter-menu"]
+        XCTAssertFalse(filterMenu.exists)
+        subScroll.swipeDown()
+        try await Task.sleep(nanoseconds: 800_000_000)
+        // 按完成进度排序，直接展示不同集数刻度（部分进度、缺集漏集、大集数聚合等）
         if filterMenu.waitForExistence(timeout: 6) {
           tap(filterMenu, app: app)
           let progressSort = app.buttons["完成进度"]
@@ -1163,6 +1168,43 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
+  /// 验证订阅页默认隐藏搜索框与筛选按钮，向下拉后同时展开搜索框及右侧筛选菜单。
+  func testNativeSubscriptionsPullDownSearchAndFilterBar() async throws {
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+
+    tap(tabButton("订阅", app: app), app: app)
+    let subScroll = app.scrollViews["native-subscriptions-scroll"]
+    XCTAssertTrue(subScroll.waitForExistence(timeout: 10))
+    let firstCard = app.descendants(matching: .any)["native-subscribe-card-701"].firstMatch
+    XCTAssertTrue(firstCard.waitForExistence(timeout: 10))
+
+    // 默认状态不显示搜索框与右侧筛选按钮
+    let searchField = app.textFields["native-subscriptions-search"]
+    let filterMenu = app.buttons["native-subscriptions-filter-menu"]
+    XCTAssertFalse(searchField.exists)
+    XCTAssertFalse(filterMenu.exists)
+    capture("native-subscriptions-pull-search-default")
+
+    // 向下轻拉后同时出现搜索框及右侧筛选按钮
+    let start = subScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+    let end = subScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
+    start.press(forDuration: 0.05, thenDragTo: end)
+
+    XCTAssertTrue(searchField.waitForExistence(timeout: 6))
+    XCTAssertTrue(filterMenu.waitForExistence(timeout: 6))
+    capture("native-subscriptions-pull-search-revealed")
+
+    // 右侧筛选按钮正常展开状态过滤与排序菜单
+    tap(filterMenu, app: app)
+    let progressSort = app.buttons["完成进度"]
+    XCTAssertTrue(progressSort.waitForExistence(timeout: 6))
+    progressSort.tap()
+    XCTAssertTrue(searchField.waitForExistence(timeout: 6))
+    XCTAssertTrue(filterMenu.waitForExistence(timeout: 6))
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
   /// P3.3b：验证详情页直达资源搜索、免费/画质过滤、确认弹窗取消及显式单次提交下载，零 WebView。
   func testNativeResourceSearchAndDownloadConfirmation() async throws {
     let app = try await signInToNativeBusiness()
@@ -1320,7 +1362,82 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
-  /// P5.2 / P5.4：验证原生多存储文件钻取/返回上级/删除确认，以及工作流手动运行与启用控制，零 WebView。
+  /// 同类型双实例通过真实控件切换，旧深链取首项且保留路径，删除不跨大小写不同的账号 ID。
+  func testNativeStorageInstancesAndLegacyDeepLink() async throws {
+    guard #available(iOS 16.4, *) else {
+      throw XCTSkip("URL 自动化入口需要 iOS 16.4；产品文件管理仍支持 iOS 16.0。")
+    }
+    let app = try await signInToNativeBusiness(mode: "storage-instances")
+    defer { app.terminate() }
+    // 与现有深链验收一致，URL 重连时不再注入清空当前服务的启动参数。
+    app.launchArguments = arguments
+    app.open(URL(string: "moviepilot://files?storage=smb&path=/media/")!)
+    XCTAssertTrue(app.buttons["native-file-open-clipmkv"].waitForExistence(timeout: 15))
+    let storageMenu = app.buttons["native-files-storage-menu"]
+    XCTAssertTrue(storageMenu.label.contains("家庭 SMB"))
+    tap(app.buttons["native-files-up"], app: app)
+    XCTAssertTrue(app.buttons["native-file-open-samplemkv"].waitForExistence(timeout: 10))
+    tap(storageMenu, app: app)
+    tap(app.buttons["工作 SMB"], app: app)
+    let sample = app.buttons["native-file-open-samplemkv"]
+    XCTAssertTrue(sample.waitForExistence(timeout: 10))
+    XCTAssertTrue(storageMenu.label.contains("工作 SMB"))
+    sample.press(forDuration: 1)
+    tap(app.buttons["删除"], app: app)
+    tap(app.alerts["删除项目"].buttons["确认删除"], app: app)
+    XCTAssertTrue(
+      app.descendants(matching: .any)["native-files-feedback"].firstMatch.waitForExistence(
+        timeout: 8))
+    capture("native-storage-work-deleted")
+    tap(storageMenu, app: app)
+    tap(app.buttons["家庭 SMB"], app: app)
+    XCTAssertTrue(sample.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.descendants(matching: .any)["native-files-feedback"].firstMatch.exists)
+    capture("native-storage-home-preserved")
+    XCTAssertEqual(app.webViews.count, 0)
+    let counts = try await stats()
+    XCTAssertGreaterThanOrEqual(counts["a"]?["STORAGE PATH account-SMB-a /media/"] ?? 0, 1)
+    XCTAssertEqual(counts["a"]?["STORAGE api/v1/storage/delete account-SMB-A"], 1)
+    XCTAssertNil(counts["a"]?["STORAGE api/v1/storage/delete account-SMB-a"])
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 原生目录编辑使用精确大小写身份，跨账号时不会继续提交链接方式。
+  func testNativeStorageDirectoryInstances() async throws {
+    let app = try await signInToNativeBusiness(mode: "storage-instances")
+    defer { app.terminate() }
+    openSettingsHub(app: app)
+    let directories = app.buttons["native-settings-hub-directories"]
+    reveal(directories, app: app)
+    tap(directories, app: app)
+    let add = app.buttons["native-sysmod-directory-add"]
+    XCTAssertTrue(add.waitForExistence(timeout: 10))
+    tap(add, app: app)
+    let name = app.textFields["例如：电影主目录"]
+    XCTAssertTrue(name.waitForExistence(timeout: 8))
+    tap(name, app: app)
+    name.typeText("Storage instances directory\n")
+    dismissKeyboard(app)
+    tap(app.buttons["native-directory-source-account-SMB-A"], app: app)
+    let target = app.buttons["native-directory-target-account-SMB-a"]
+    let editor = app.scrollViews["native-directory-editor-scroll"]
+    XCTAssertTrue(editor.waitForExistence(timeout: 8))
+    for _ in 0..<8 {
+      if target.exists && target.isHittable { break }
+      editor.swipeUp()
+    }
+    XCTAssertTrue(target.exists && target.isHittable)
+    tap(target, app: app)
+    capture("native-storage-directory-accounts")
+    tap(app.navigationBars.buttons["保存"], app: app)
+    XCTAssertTrue(app.staticTexts["Storage instances directory"].waitForExistence(timeout: 10))
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["DIRECTORY account-SMB-A|account-SMB-a|copy"], 1)
+    XCTAssertEqual(counts["unexpected"], [:])
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 验证原有文件和工作流操作在不带实例 ID 的旧响应下继续可用。
   func testNativeFileManagerAndWorkflowFlows() async throws {
     let app = try await signInToNativeBusiness()
     defer { app.terminate() }
@@ -1330,6 +1447,7 @@ final class NativeV2EntryTests: XCTestCase {
     let mediaFolder = app.buttons["native-file-open-media"]
     XCTAssertTrue(mediaFolder.waitForExistence(timeout: 10))
     tap(mediaFolder, app: app)
+    XCTAssertTrue(app.buttons["native-file-open-clipmkv"].waitForExistence(timeout: 10))
     let upBtn = app.buttons["native-files-up"]
     XCTAssertTrue(upBtn.waitForExistence(timeout: 10))
     tap(upBtn, app: app)
@@ -1350,19 +1468,31 @@ final class NativeV2EntryTests: XCTestCase {
 
     openOverflowItem("native-workspace-workflows", viaTab: "发现", app: app)
     XCTAssertTrue(app.scrollViews["native-workflows-scroll"].waitForExistence(timeout: 10))
-    let runBtn = app.buttons["native-workflow-run-31"]
+    // 卡片的标识会继承到子按钮，按真实层级同时限定卡片身份与动作文本。
+    let runBtn = app.buttons.matching(
+      NSPredicate(format: "identifier == %@ AND label == %@", "native-workflow-card-31", "运行")
+    ).firstMatch
     XCTAssertTrue(runBtn.waitForExistence(timeout: 10))
     tap(runBtn, app: app)
     XCTAssertTrue(
       app.descendants(matching: .any)["native-workflows-feedback"].firstMatch
         .waitForExistence(timeout: 8))
-    let toggleBtn = app.buttons["native-workflow-toggle-31"]
+    let toggleBtn = app.buttons.matching(
+      NSPredicate(format: "identifier == %@ AND label == %@", "native-workflow-card-31", "停用")
+    ).firstMatch
     XCTAssertTrue(toggleBtn.waitForExistence(timeout: 8))
     tap(toggleBtn, app: app)
+    let enableBtn = app.buttons.matching(
+      NSPredicate(format: "identifier == %@ AND label == %@", "native-workflow-card-31", "启用")
+    ).firstMatch
+    XCTAssertTrue(enableBtn.waitForExistence(timeout: 8))
     XCTAssertEqual(app.webViews.count, 0)
 
     let counts = try await stats()
-    XCTAssertGreaterThanOrEqual(counts["a"]?["POST api/v1/storage/list"] ?? 0, 3)
+    // 根目录与子目录各请求一次；返回根目录复用同账号缓存，不要求重复网络请求。
+    XCTAssertEqual(counts["a"]?["POST api/v1/storage/list"], 2)
+    XCTAssertEqual(counts["a"]?["STORAGE PATH local /"], 1)
+    XCTAssertEqual(counts["a"]?["STORAGE PATH local /media/"], 1)
     XCTAssertEqual(counts["a"]?["POST api/v1/storage/delete"], 1)
     XCTAssertEqual(counts["a"]?["POST api/v1/workflow/31/run"], 1)
     XCTAssertEqual(counts["a"]?["POST api/v1/workflow/31/pause"], 1)
@@ -3823,6 +3953,37 @@ final class NativeV2EntryTests: XCTestCase {
     app.terminate()
   }
 
+  /// 真实登录页按可用入口数量均分次行按钮，不通过网页或伪造系统认证结果验收。
+  func testNativePasskeySecondaryLoginButtonsAdaptWidth() async throws {
+    for (profile, enabled) in [("a", true), ("b", false)] {
+      try await configure(profile, mode: enabled ? "native-passkey" : "ready", reset: true)
+      let app = try cleanPicker()
+      connect(profile, app: app, checkGatewayEntry: enabled)
+      let primary = app.buttons["native-v2-login"]
+      let cloudflare = app.buttons["native-v2-cf-access-auth"]
+      reveal(cloudflare, app: app)
+      XCTAssertTrue(primary.exists && cloudflare.waitForExistence(timeout: 10))
+      capture(enabled ? "native-passkey-login-two-buttons" : "native-passkey-login-one-button")
+      let passkey = app.buttons["native-passkey-login"]
+      if enabled {
+        XCTAssertTrue(passkey.waitForExistence(timeout: 10))
+        XCTAssertEqual(passkey.frame.midY, cloudflare.frame.midY, accuracy: 1)
+        XCTAssertEqual(passkey.frame.width, cloudflare.frame.width, accuracy: 1)
+        XCTAssertGreaterThan(passkey.frame.minY, primary.frame.maxY)
+        XCTAssertLessThan(passkey.frame.maxX, cloudflare.frame.minX)
+      } else {
+        XCTAssertFalse(passkey.exists)
+        XCTAssertEqual(cloudflare.frame.width, primary.frame.width, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(cloudflare.frame.minY + 0.5, primary.frame.maxY)
+      }
+      XCTAssertLessThan(cloudflare.frame.height, primary.frame.height - 4)
+      XCTAssertGreaterThanOrEqual(cloudflare.frame.height, 44)
+      XCTAssertEqual(cloudflare.label, "Cloudflare")
+      XCTAssertEqual(app.webViews.count, 0)
+      app.terminate()
+    }
+  }
+
   /// 两个部署子路径的身份、可选密码和令牌跨切换/重启隔离，过期不能自动重发密码。
   func testSeparateInstancesRestorationAndExplicitPasswordMemory() async throws {
     try await configure("a", mode: "ready", reset: true)
@@ -4183,15 +4344,27 @@ final class NativeV2EntryTests: XCTestCase {
     }
   }
 
-  /// 输入完整部署子路径，回车只发送初始化探测，不直接发送账号密码。
-  private func connect(_ name: String, app: XCUIApplication, wait: Bool = true) {
+  /// 输入完整部署子路径；可选验收连接前的网关入口，提交只探测实例而不发送账号密码。
+  private func connect(
+    _ name: String, app: XCUIApplication, wait: Bool = true, checkGatewayEntry: Bool = false
+  ) {
     let field = app.textFields["native-v2-address"]
     focusTextField(field, app: app)
     if app.buttons["native-v2-clear-address"].exists {
       app.buttons["native-v2-clear-address"].tap()
       focusTextField(field, app: app)
     }
-    field.typeText(base + name + "/\n")
+    if checkGatewayEntry {
+      field.typeText(base + name + "/")
+      dismissKeyboard(app)
+      let gateway = app.buttons["native-v2-cf-access-auth"]
+      reveal(gateway, app: app)
+      XCTAssertTrue(gateway.waitForExistence(timeout: 10))
+      XCTAssertTrue(gateway.isEnabled)
+      tap(app.buttons["native-v2-connect"], app: app)
+    } else {
+      field.typeText(base + name + "/\n")
+    }
     if wait {
       reveal(app.textFields["native-v2-username"], app: app)
       reveal(app.secureTextFields["native-v2-password"], app: app)

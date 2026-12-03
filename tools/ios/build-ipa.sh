@@ -1,17 +1,18 @@
 #!/bin/bash
-# 为个人重签构建默认启用生产 APNs 的真机 IPA；不读取 Apple 签名身份。
+# 构建默认启用生产 APNs 与原生通行密钥的真机 IPA；不读取 Apple 签名身份。
 set -euo pipefail
 
-release_version="${1:?Usage: bash tools/ios/build-ipa.sh VERSION [OUTPUT_DIRECTORY]}"
-if [[ ! "$release_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ ]]; then
-  echo 'Version must use MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH.N.' >&2
+# 正式发行默认启用原生通行密钥；临时兼容测试才显式选择 0。
+native_passkeys="${MOVIEPILOT_IOS_NATIVE_PASSKEYS:-1}"
+if [[ "$native_passkeys" != 0 && "$native_passkeys" != 1 ]]; then
+  echo 'MOVIEPILOT_IOS_NATIVE_PASSKEYS must be 0 or 1.' >&2
   exit 1
 fi
-# iOS 的 CFBundleShortVersionString 只接受三段，发布版本号带第四段时按前三段写入。
-if [[ "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  display_version="${release_version%.*}"
-else
-  display_version="$release_version"
+
+release_version="${1:?Usage: bash tools/ios/build-ipa.sh VERSION [OUTPUT_DIRECTORY]}"
+if [[ ! "$release_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo 'Version must use MAJOR.MINOR.PATCH.' >&2
+  exit 1
 fi
 source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 build_number="1"
@@ -43,7 +44,7 @@ fi
 mkdir -p "$source_packages_dir"
 
 xcodebuild -version
-# 使用真机 SDK；只保留待重签的推送和共享组声明，不注入个人团队。
+# 使用真机 SDK；保留待正式重签的推送、共享组与域名声明，不注入个人团队。
 xcodebuild archive \
   -project "$source_root/ios/MoviePilot.xcodeproj" \
   -scheme MoviePilot \
@@ -54,7 +55,7 @@ xcodebuild archive \
   -derivedDataPath "$build_dir/DerivedData" \
   -clonedSourcePackagesDirPath "$source_packages_dir" \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-  MARKETING_VERSION="$display_version" CURRENT_PROJECT_VERSION="$build_number" \
+  MARKETING_VERSION="$release_version" CURRENT_PROJECT_VERSION="$build_number" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY='' DEVELOPMENT_TEAM='' \
   MOVIEPILOT_APNS_ENVIRONMENT=production \
@@ -65,19 +66,30 @@ test -d "$app_path"
 mkdir -p "$build_dir/staging/Payload"
 ditto --norsrc --noextattr "$app_path" "$build_dir/staging/Payload/MoviePilot.app"
 staged_app="$build_dir/staging/Payload/MoviePilot.app"
-# 构建变量需在元数据签名前展开；主包保留 APNs，扩展仅保留共享组。
+# 构建变量需在元数据签名前展开；主包保留 APNs 与头像通知，扩展仅保留共享组。
 cp "$source_root/ios/MoviePilot/Resources/APNs.entitlements" "$build_dir/app.entitlements"
 /usr/libexec/PlistBuddy -c 'Set :aps-environment production' "$build_dir/app.entitlements"
-if [[ -d "$staged_app/PlugIns/MoviePilotWidgets.appex" ]]; then
-  codesign --force --sign - --timestamp=none --generate-entitlement-der \
-    --entitlements "$source_root/ios/MoviePilotWidgets/Widgets.entitlements" \
-    "$staged_app/PlugIns/MoviePilotWidgets.appex"
+if [[ "$native_passkeys" == 1 ]]; then
+  /usr/libexec/PlistBuddy -c 'Set :MoviePilotNativePasskeysEnabled true' "$staged_app/Info.plist"
+else
+  /usr/libexec/PlistBuddy -c 'Set :MoviePilotNativePasskeysEnabled false' "$staged_app/Info.plist"
+  /usr/libexec/PlistBuddy -c 'Delete :com.apple.developer.associated-domains' "$build_dir/app.entitlements"
 fi
+# 小组件与通知扩展共用同一份只含共享组的声明；通知扩展靠它定位共享目录里的站点图标。
+for extension in MoviePilotWidgets MoviePilotNotificationService; do
+  if [[ -d "$staged_app/PlugIns/$extension.appex" ]]; then
+    codesign --force --sign - --timestamp=none --generate-entitlement-der \
+      --entitlements "$source_root/ios/MoviePilotWidgets/Widgets.entitlements" \
+      "$staged_app/PlugIns/$extension.appex"
+  fi
+done
 codesign --force --sign - --timestamp=none --generate-entitlement-der \
   --entitlements "$build_dir/app.entitlements" "$staged_app"
 codesign --verify --deep --strict "$staged_app"
 ipa_path="$output_dir/MoviePilot-$release_version-ios-unsigned.ipa"
 ditto -c -k --norsrc --noextattr --keepParent "$build_dir/staging/Payload" "$ipa_path"
 rm -f "$output_dir/build-ios.log"
-python3 "$source_root/tools/ios/verify-ipa.py" "$ipa_path" --version "$display_version" --build-number "$build_number"
+verify_args=("$ipa_path" --version "$release_version" --build-number "$build_number")
+if [[ "$native_passkeys" == 0 ]]; then verify_args+=(--no-native-passkeys); fi
+python3 "$source_root/tools/ios/verify-ipa.py" "${verify_args[@]}"
 echo "iOS IPA 构建与校验通过：$ipa_path"

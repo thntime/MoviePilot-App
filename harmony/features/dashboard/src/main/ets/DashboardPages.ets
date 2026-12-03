@@ -372,7 +372,7 @@ export struct HarmonyDashboardPage {
             if (this.community.earnedCount > 0) {
               Row({ space: 4 }) {
                 SymbolGlyph($r('sys.symbol.star_circle'))
-                  .fontSize(11)
+                  .fontSize(12)
                   .fontColor(['#E8C678'])
                 Text(`${this.community.earnedCount} 枚勋章`)
                   .fontSize(11)
@@ -934,7 +934,7 @@ export struct HarmonyDashboardPage {
                 .fontSize(12).fontColor(mpSecondaryText(this.isDark))
             }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
-            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([mpSecondaryText(this.isDark)])
+            SymbolGlyph($r('sys.symbol.chevron_forward')).fontSize(15).fontColor([mpSecondaryText(this.isDark)])
           }.width('100%')
         }
       }
@@ -988,7 +988,7 @@ export struct HarmonyDashboardPage {
       .layoutWeight(1)
 
       Blank().width(0).height(0).bindSheet($$this.showMessagesSheet, this.messagesSheetBuilder(), {
-        detents: HarmonyAdaptiveLayout.adaptiveSheetDetents(this.windowHeightVp),
+        detents: [SheetSize.LARGE],
         preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
         blurStyle: BlurStyle.COMPONENT_REGULAR,
         dragBar: true,
@@ -996,7 +996,7 @@ export struct HarmonyDashboardPage {
         backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
       })
       Blank().width(0).height(0).bindSheet($$this.showModulesSheet, this.modulesSheetBuilder(), {
-        detents: HarmonyAdaptiveLayout.adaptiveSheetDetents(this.windowHeightVp),
+        detents: [SheetSize.LARGE],
         preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
         blurStyle: BlurStyle.COMPONENT_REGULAR,
         dragBar: true,
@@ -2270,7 +2270,7 @@ export struct HarmonyDiagnosticsPage {
                   .fontSize(12.5)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.accentHex)
-                SymbolGlyph($r('sys.symbol.chevron_right'))
+                SymbolGlyph($r('sys.symbol.chevron_forward'))
                   .fontSize(12)
                   .fontColor([this.accentHex])
               }

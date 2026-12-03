@@ -12,6 +12,8 @@ import {
   MpCalendarEpisodeItem,
   MpSiteItem,
   MpServiceConfig,
+  MpStorageConfig,
+  findStorage,
   MpFilterRuleGroup,
   MpRemoteImage
 } from '@moviepilot/core_rust_bridge';
@@ -181,6 +183,9 @@ export struct HarmonySubscriptionsPage {
   @State private loadingFiles: boolean = false;
   @State private filesModeIdx: number = 0; // 0: 下载文件, 1: 媒体库文件
   @State private filesStatusFilter: string = '全部'; // '全部' | '已入库' | '已下载' | '待入库'
+  @State private searchingSubId: number = -1;
+  @State private fileStorages: MpStorageConfig[] = [];
+  private filesGeneration: number = 0;
 
   onBack: () => void = () => {};
   onOpenCalendar: () => void = () => {};
@@ -426,6 +431,7 @@ export struct HarmonySubscriptionsPage {
     this.onOpenMedia(item);
   }
 
+  /** 每次打开重设文件会话，旧订阅回执不能写入新弹窗。 */
   private async openFilesSheet(sub: MpSubscribeItem): Promise<void> {
     this.filesTargetSub = sub;
     this.filesInfo = null;
@@ -436,10 +442,16 @@ export struct HarmonySubscriptionsPage {
     await this.reloadFilesSheet(sub.id);
   }
 
+  /** 文件与公开实例名称一起加载，不读取管理员凭据设置。 */
   private async reloadFilesSheet(subscribeId: number): Promise<void> {
+    const generation = ++this.filesGeneration;
     this.loadingFiles = true;
     try {
-      const info = await MoviePilotRepository.shared().fetchSubscribeFiles(subscribeId);
+      const repo = MoviePilotRepository.shared();
+      const results = await Promise.all([repo.fetchSubscribeFiles(subscribeId), repo.fetchStorages().catch(() => [])]);
+      if (generation !== this.filesGeneration || !this.showFilesSheet || this.filesTargetSub?.id !== subscribeId) { return; }
+      const info = results[0];
+      this.fileStorages = results[1];
       this.filesInfo = info;
       if (info && info.episodes.length > 0) {
         const hasAnyDl = info.episodes.some((e: MpSubscribeEpisodeFiles) => e.downloads.length > 0);
@@ -449,9 +461,19 @@ export struct HarmonySubscriptionsPage {
         }
       }
     } catch {
-      this.filesInfo = null;
+      if (generation === this.filesGeneration && this.showFilesSheet && this.filesTargetSub?.id === subscribeId) { this.filesInfo = null; }
     }
-    this.loadingFiles = false;
+    if (generation === this.filesGeneration) { this.loadingFiles = false; }
+  }
+
+  /** 库文件展示自定义账号名，未知引用原样保留。 */
+  private fileStorageTitle(reference: string): string {
+    return findStorage(this.fileStorages, reference)?.name || reference;
+  }
+
+  /** 库文件品牌来自提供方，不把实例 ID 交给品牌解析器。 */
+  private fileStorageProvider(reference: string): string {
+    return findStorage(this.fileStorages, reference)?.type || reference;
   }
 
   private copyPathToClipboard(filePath: string): void {
@@ -498,6 +520,21 @@ export struct HarmonySubscriptionsPage {
     return this.filesInfo.episodes.filter(
       (e: MpSubscribeEpisodeFiles) => this.episodeFileStatus(e) === this.filesStatusFilter
     );
+  }
+
+  /** 文件详情弹窗当前订阅是否可进入影片详情页（音乐订阅没有影片详情）。 */
+  private canOpenFilesMediaDetail(): boolean {
+    return this.filesTargetSub !== null && this.filesTargetSub.type !== '音乐';
+  }
+
+  /** 从文件详情弹窗顶部摘要卡进入影片详情页：先收起弹窗，再走卡片菜单「查看媒体详情」同一路径。 */
+  private openFilesMediaDetail(): void {
+    const target = this.filesTargetSub;
+    if (!target || !this.canOpenFilesMediaDetail()) { return; }
+    this.showFilesSheet = false;
+    setTimeout(() => {
+      this.openSubMediaDetail(target);
+    }, 120);
   }
 
   private openLibraryFileDetail(lib: MpSubscribeLibraryFile, fallbackSub: MpSubscribeItem | null): void {
@@ -739,9 +776,37 @@ export struct HarmonySubscriptionsPage {
     return HarmonyAdaptiveLayout.posterGridTemplate(this.windowWidthVp);
   }
 
+  private async triggerSubSearch(sub: MpSubscribeItem): Promise<void> {
+    if (this.searchingSubId !== -1) { return; }
+    this.searchingSubId = sub.id;
+    try {
+      const res = await MoviePilotRepository.shared().searchSubscription(sub.id, sub.name);
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: res.message, duration: 2000 });
+      } catch {
+        // ignore toast error when view detached
+      }
+      if (res.ok) {
+        await this.loadSubscriptions();
+      }
+    } catch {
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: '触发订阅搜索失败，请稍后重试', duration: 2000 });
+      } catch {
+        // ignore
+      }
+    } finally {
+      if (this.searchingSubId === sub.id) {
+        this.searchingSubId = -1;
+      }
+    }
+  }
+
   @Builder
   private subscribeCardMenuBuilder(sub: MpSubscribeItem) {
     Menu() {
+      MenuItem({ content: '立即搜索' })
+        .onClick(() => { this.triggerSubSearch(sub); })
       MenuItem({ content: '查看关联文件' })
         .onClick(() => { this.openFilesSheet(sub); })
       MenuItem({ content: '查看媒体详情' })
@@ -794,7 +859,7 @@ export struct HarmonySubscriptionsPage {
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
-                  SymbolGlyph($r('sys.symbol.chevron_right'))
+                  SymbolGlyph($r('sys.symbol.chevron_forward'))
                     .fontSize(14)
                     .fontColor([mpSecondaryText(this.isDark)])
                 }
@@ -1010,7 +1075,7 @@ export struct HarmonySubscriptionsPage {
             Column({ space: 10 }) {
               Row() {
                 Text('订阅站点').fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                Text(this.edSites.length === 0 ? '跟随系统设置 ›' : `已选 ${this.edSites.length} 站 ›`)
+                Text((this.edSites.length === 0 ? '跟随系统设置' : `已选 ${this.edSites.length} 站`) + (this.showSitePicker ? ' ⌄' : ' ›'))
                   .fontSize(13).fontColor(this.accentHex)
               }
               .width('100%')
@@ -1040,7 +1105,7 @@ export struct HarmonySubscriptionsPage {
 
               Row() {
                 Text('优先级规则组').fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                Text(this.edFilterGroups.length === 0 ? '跟随系统设置 ›' : `已选 ${this.edFilterGroups.length} 组 ›`)
+                Text((this.edFilterGroups.length === 0 ? '跟随系统设置' : `已选 ${this.edFilterGroups.length} 组`) + (this.showGroupPicker ? ' ⌄' : ' ›'))
                   .fontSize(13).fontColor(this.accentHex)
               }
               .width('100%')
@@ -1122,6 +1187,35 @@ export struct HarmonySubscriptionsPage {
                   .onChange((v: string) => { this.edCustomWords = v; })
               }
             }
+          }
+
+          if (this.editingSub != null) {
+            // 底部独立危险操作按钮，避免与顶栏保存按钮挤在一起造成误触。
+            Row({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.trash'))
+                .fontSize(15)
+                .fontColor(['#E84855'])
+              Text('取消订阅')
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#E84855')
+            }
+            .width('100%')
+            .height(48)
+            .justifyContent(FlexAlign.Center)
+            .borderRadius(18)
+            .backgroundColor(this.isDark ? '#2A1F24' : '#FDECEC')
+            .border({ width: 1, color: this.isDark ? '#5A3038' : '#F3C7C7' })
+            .onClick(() => {
+              const target = this.editingSub;
+              this.showEditor = false;
+              if (target) {
+                setTimeout(() => {
+                  this.confirmDeleteSub = target;
+                  this.showDeleteConfirm = true;
+                }, 140);
+              }
+            })
           }
         }
         .padding({ bottom: 32 })
@@ -1251,11 +1345,11 @@ export struct HarmonySubscriptionsPage {
         Row({ space: 5 }) {
           HarmonyEntityLogo({
             kind: lib.server.length > 0 ? 'mediaserver' : 'storage',
-            value: lib.server.length > 0 ? (lib.serverType || lib.server) : lib.storage,
+            value: lib.server.length > 0 ? (lib.serverType || lib.server) : this.fileStorageProvider(lib.storage || 'local'),
             logoSize: 16,
             cornerRadius: 4
           })
-          Text(lib.server.length > 0 ? `${lib.server} · ${lib.storage || 'local'}` : (lib.storage || '本地存储'))
+          Text(lib.server.length > 0 ? `${lib.server} · ${this.fileStorageTitle(lib.storage || 'local')}` : this.fileStorageTitle(lib.storage || 'local'))
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor(mpPrimaryText(this.isDark))
@@ -1420,8 +1514,15 @@ export struct HarmonySubscriptionsPage {
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
+
+                  if (this.canOpenFilesMediaDetail()) {
+                    SymbolGlyph($r('sys.symbol.chevron_forward'))
+                      .fontSize(14)
+                      .fontColor([mpSecondaryText(this.isDark)])
+                  }
                 }
                 .width('100%')
+                .onClick(() => { this.openFilesMediaDetail(); })
 
                 if (this.filesInfo) {
                   Row({ space: 8 }) {
@@ -2330,6 +2431,7 @@ export struct HarmonySubscriptionsPage {
                   .width('100%')
                   .onClick(() => { this.openFilesSheet(sub); })
                   .bindContextMenu(this.subscribeCardMenuBuilder(sub), ResponseType.LongPress)
+                  .bindContextMenu(this.subscribeCardMenuBuilder(sub), ResponseType.LongPress)
                 }
               }, (sub: MpSubscribeItem) => `${sub.id}_${sub.state}_${sub.lackEpisode}`)
             }
@@ -2415,7 +2517,7 @@ export struct HarmonySubscriptionsPage {
                             if (sh.count > 0) {
                               Row({ space: 3 }) {
                                 SymbolGlyph($r('sys.symbol.flame'))
-                                  .fontSize(11)
+                                  .fontSize(12)
                                   .fontColor(['#F29B38'])
                                 Text(`${sh.count}`)
                                   .fontSize(11)

@@ -48,6 +48,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -96,6 +97,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -1012,10 +1018,22 @@ fun NativePosterCard(
     val haptic = LocalHapticFeedback.current
     val isPureBlack = LocalAppearanceStore.current.pureBlackDark
     val skelPalette = remember(colors, isPureBlack) { resolveSkeletonPalette(colors, isPureBlack) }
-    val shape = remember(colors.cardRadiusDp) { RoundedCornerShape((colors.cardRadiusDp - 4).coerceIn(12, 20).dp) }
+    val shapeRadiusDp = (colors.cardRadiusDp - 4).coerceIn(12, 20).dp
+    val shape = remember(colors.cardRadiusDp) { RoundedCornerShape(shapeRadiusDp) }
+    val (zoomTrackModifier, captureZoomSource) = rememberMediaZoomSourceTracker(cornerRadius = shapeRadiusDp)
+    val handleCardClick = {
+        captureZoomSource()
+        onClick()
+    }
     var imageFailed by remember(posterUrl) { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     val hasLongPress = contextMenuContent != null || onLongClick != null
+    val television = rememberIsTelevision()
+    val openContextMenu = {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        if (contextMenuContent != null) menuExpanded = true else onLongClick?.invoke()
+        Unit
+    }
     val posterRequest = remember(context, posterUrl) {
         posterUrl?.takeIf { it.isNotBlank() }?.let { url ->
             coil.request.ImageRequest.Builder(context)
@@ -1030,21 +1048,22 @@ fun NativePosterCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .onPreviewKeyEvent { event ->
+                    if (hasLongPress && event.key == Key.Menu) {
+                        if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) {
+                            openContextMenu()
+                        }
+                        true
+                    } else false
+                }
                 .then(
                     if (hasLongPress) {
                         Modifier.combinedClickable(
-                            onClick = onClick,
-                            onLongClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                if (contextMenuContent != null) {
-                                    menuExpanded = true
-                                } else {
-                                    onLongClick?.invoke()
-                                }
-                            },
+                            onClick = handleCardClick,
+                            onLongClick = openContextMenu,
                         )
                     } else {
-                        Modifier.clickable(onClick = onClick)
+                        Modifier.clickable(onClick = handleCardClick)
                     },
                 ),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1053,6 +1072,7 @@ fun NativePosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
+                .then(zoomTrackModifier)
                 .clip(shape)
                 .background(
                     if (posterRequest != null && !imageFailed) {
@@ -1170,6 +1190,16 @@ fun NativePosterCard(
                 maxLines = 1,
             )
         }
+        }
+        if (television && hasLongPress) {
+            IconButton(
+                onClick = openContextMenu,
+                modifier = Modifier.align(Alignment.TopStart)
+                    .remoteFocusHighlight(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.72f), CircleShape),
+            ) {
+                Icon(Icons.Rounded.MoreVert, contentDescription = "$title 更多操作", tint = Color.White)
+            }
         }
         if (contextMenuContent != null) {
             DropdownMenu(
@@ -1384,7 +1414,8 @@ fun FloatingAgentMascot(
         if (!effectiveDocked || anchorX < 0f || vwNow <= 0f) {
             0f
         } else if (dockLeft) {
-            (safeLeftPx - mascotWidthPx * 0.36f) - (anchorX + offsetX)
+            // 左侧与右侧保持完全对称的半身贴边收起，露出的小手紧贴左边缘。
+            (safeLeftPx - mascotWidthPx * 0.50f) - (anchorX + offsetX)
         } else {
             // 右侧再向外收半身，只露出探头与扒边手臂。
             (vwNow - safeRightPx - mascotWidthPx * 0.50f) - (anchorX + offsetX)

@@ -67,6 +67,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,11 +119,18 @@ import kotlin.math.roundToInt
 
 /**
  * Android 端全局会话作用域 Agent 助手形象状态管理：
- * 读写 `plugin/agent_pets`、`user/config/AgentPet` 与全局 `AI_AGENT_PET`，
- * 失败自动记录并无感退回原生内置机器人。
+ * 读写 `system/global/user`（`AI_AGENT_ENABLE` / `AI_AGENT_HIDE_ENTRY` / `AI_AGENT_PET`）、
+ * `plugin/agent_pets` 与 `user/config/AgentPet`，
+ * 后端未启用 Agent 时关闭悬浮入口与形象开关，加载失败自动记录并无感退回原生内置机器人。
  */
 object AndroidAgentPetManager {
     private var scopeKey: String = ""
+    var isAgentEnabled by mutableStateOf(false)
+        private set
+    var isAgentEntryHidden by mutableStateOf(false)
+        private set
+    var hasLoadedPolicy by mutableStateOf(false)
+        private set
     var declarations by mutableStateOf<List<AgentPetDeclarationDto>>(emptyList())
         private set
     var userSelection by mutableStateOf<AgentPetSelection>(AgentPetSelection.FollowDefault)
@@ -138,8 +146,16 @@ object AndroidAgentPetManager {
     var lastFailureMessage by mutableStateOf<String?>(null)
         private set
 
+    /** 仅当后端启用了 Agent 且未隐藏全局入口时，才允许展示悬浮智能助手与形象开关。 */
+    val canShowFloatingAssistant: Boolean
+        get() = shouldAllowFloatingAgentAssistant(
+            agentEnabled = isAgentEnabled,
+            agentEntryHidden = isAgentEntryHidden,
+        )
+
     val effectivePet: AgentPetDeclarationDto?
         get() {
+            if (!canShowFloatingAssistant) return null
             val requested = when (val sel = userSelection) {
                 AgentPetSelection.Builtin -> return null
                 is AgentPetSelection.Plugin -> "${sel.pluginId}:${sel.key}"
@@ -156,9 +172,12 @@ object AndroidAgentPetManager {
             return declarations.firstOrNull { it.id == trimmed }
         }
 
-    /** 清理登录会话范围内缓存的助手选择与失败状态。 */
+    /** 清理登录会话范围内缓存的助手策略、选择与失败状态。 */
     fun reset() {
         scopeKey = ""
+        isAgentEnabled = false
+        isAgentEntryHidden = false
+        hasLoadedPolicy = false
         declarations = emptyList()
         userSelection = AgentPetSelection.FollowDefault
         adminDefaultPetId = ""
@@ -168,10 +187,10 @@ object AndroidAgentPetManager {
         lastFailureMessage = null
     }
 
-    /** 确保指定账号作用域的助手数据已载入。 */
+    /** 确保指定账号作用域的助手策略与数据已载入。 */
     suspend fun ensureLoaded(repository: MoviePilotRepository, accountScopeKey: String) {
         if (accountScopeKey.isBlank()) return
-        if (scopeKey == accountScopeKey && (declarations.isNotEmpty() || isLoading)) return
+        if (scopeKey == accountScopeKey && (hasLoadedPolicy || isLoading)) return
         if (scopeKey != accountScopeKey) {
             reset()
             scopeKey = accountScopeKey
@@ -179,7 +198,7 @@ object AndroidAgentPetManager {
         refresh(repository, clearFailures = false)
     }
 
-    /** 并发刷新助手列表、用户选择和管理员默认项。 */
+    /** 先刷新后端 Agent 策略；仅当允许展示悬浮助手时再并发拉取插件形象列表与用户选择。 */
     suspend fun refresh(repository: MoviePilotRepository, clearFailures: Boolean = false) {
         if (clearFailures) {
             failedIds = emptySet()
@@ -187,10 +206,22 @@ object AndroidAgentPetManager {
         }
         isLoading = true
         try {
+            val policy = repository.fetchGlobalAgentPolicy()
+            if (policy != null) {
+                isAgentEnabled = policy.enabled
+                isAgentEntryHidden = policy.hideEntry
+                adminDefaultPetId = policy.defaultPetId
+                hasLoadedPolicy = true
+            }
+            if (!canShowFloatingAssistant) {
+                declarations = emptyList()
+                failedIds = emptySet()
+                lastFailureMessage = null
+                return
+            }
             coroutineScope {
                 val petsDef = async { repository.fetchAgentPets() }
                 val selDef = async { repository.fetchAgentPetSelection() }
-                val adminDef = async { repository.fetchGlobalAgentPetDefault() }
                 val nextPets = petsDef.await()
                 val oldMap = declarations.associateBy { it.id }
                 declarations = nextPets
@@ -202,16 +233,15 @@ object AndroidAgentPetManager {
                     failedIds = failedIds - upgraded
                 }
                 userSelection = selDef.await()
-                adminDefaultPetId = adminDef.await()
             }
         } finally {
             isLoading = false
         }
     }
 
-    /** 保存助手选择并更新对应的本地运行状态。 */
+    /** 保存助手选择并更新对应的本地运行状态；后端未启用 Agent 时拒绝保存。 */
     suspend fun select(repository: MoviePilotRepository, selection: AgentPetSelection): Boolean {
-        if (isSaving) return false
+        if (!canShowFloatingAssistant || isSaving) return false
         isSaving = true
         lastFailureMessage = null
         try {
@@ -238,10 +268,42 @@ object AndroidAgentPetManager {
     }
 }
 
+/** 仅当后端启用了 Agent 且未隐藏全局悬浮入口时，才允许展示悬浮智能助手选项及形象开关。 */
+internal fun shouldAllowFloatingAgentAssistant(
+    agentEnabled: Boolean,
+    agentEntryHidden: Boolean,
+): Boolean = agentEnabled && !agentEntryHidden
+
+/** 仅当后端允许展示悬浮助手且本地开关开启时，才在界面上挂载悬浮助手或插件形象。 */
+internal fun shouldRenderFloatingAgentAssistant(
+    agentEnabled: Boolean,
+    agentEntryHidden: Boolean,
+    userToggleEnabled: Boolean,
+): Boolean = shouldAllowFloatingAgentAssistant(agentEnabled, agentEntryHidden) && userToggleEnabled
+
+/** 只有页面可见、对话面板关闭且插件已挂载时才允许助手截获触摸。 */
+internal fun isAgentPetTouchInteractive(
+    isVisible: Boolean,
+    panelOpen: Boolean,
+    isMounted: Boolean,
+): Boolean = isVisible && !panelOpen && isMounted
+
+/** 隐藏页面不接收热区更新；可见页面允许预存挂载完成消息之前上报的首个热区。 */
+internal fun shouldAcceptAgentPetAnchor(
+    isVisible: Boolean,
+    panelOpen: Boolean,
+): Boolean = isVisible && !panelOpen
+
+/** 插件的交互请求不能越过宿主显隐与挂载状态开启全屏捕获。 */
+internal fun shouldForceCaptureAgentPetTouches(
+    isInteractive: Boolean,
+    isInteracting: Boolean,
+): Boolean = isInteractive && isInteracting
+
 /**
  * 支持精准热区触摸穿透的透明 WebView（用于 Android `stage` 全屏宠物舞台）：
- * - 当 `passthroughEnabled == true` 且 `!forceCaptureAll` 时，仅接受落在 `anchorRectCss`（含 ±16dp 容差）内的 ACTION_DOWN，
- *   其余全屏区域返回 `false`，将触摸事件 100% 原生穿透给下层 Compose 页面与滚动列表。
+ * - 当 `passthroughEnabled == true` 且 `!forceCaptureAll` 时，仅接受落在 `anchorRectCss`（含 ±24dp 容差）内的 ACTION_DOWN，
+ *   其余全屏区域返回 `false`，将触摸事件交还给下层 Compose 页面与滚动列表。
  */
 @SuppressLint("ViewConstructor")
 private class StagePassthroughWebView(context: Context) : WebView(context) {
@@ -250,6 +312,29 @@ private class StagePassthroughWebView(context: Context) : WebView(context) {
 
     @Volatile
     var forceCaptureAll: Boolean = false
+
+    @Volatile
+    var touchInteractive: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) {
+                val wasCaptured = activeGestureCaptured
+                activeGestureCaptured = false
+                forceCaptureAll = false
+                anchorRectCss = null
+                if (wasCaptured) {
+                    // 隐藏时结束已交给 WebView 的手势，避免重新显示后残留拖拽状态。
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+                    try {
+                        super.dispatchTouchEvent(cancel)
+                    } finally {
+                        cancel.recycle()
+                    }
+                }
+            }
+        }
 
     @Volatile
     var anchorRectCss: RectF? = null
@@ -273,6 +358,10 @@ private class StagePassthroughWebView(context: Context) : WebView(context) {
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (!passthroughEnabled) {
             return super.dispatchTouchEvent(ev)
+        }
+        if (!touchInteractive) {
+            activeGestureCaptured = false
+            return false
         }
         val action = ev.actionMasked
         if (action == MotionEvent.ACTION_DOWN) {
@@ -494,8 +583,9 @@ private fun AndroidPluginAgentPetRuntimeOverlay(
 
     var isMounted by remember(pet.id) { mutableStateOf(false) }
     var anchorRectCss by remember(pet.id) { mutableStateOf<RectF?>(null) }
-    var lastValidAnchorRectCss by remember(pet.id) { mutableStateOf<RectF?>(null) }
     var isInteracting by remember(pet.id) { mutableStateOf(false) }
+    val currentIsVisible = rememberUpdatedState(isVisible)
+    val currentPanelOpen = rememberUpdatedState(panelOpen)
     var speechBubbleText by remember(pet.id) { mutableStateOf<String?>(null) }
     var speechBubbleNonce by remember(pet.id) { mutableStateOf(0) }
     var speechDurationMs by remember(pet.id) { mutableStateOf(3500L) }
@@ -511,9 +601,22 @@ private fun AndroidPluginAgentPetRuntimeOverlay(
         }
     }
 
+    LaunchedEffect(slot, isVisible, panelOpen, isMounted) {
+        if (!isAgentPetTouchInteractive(isVisible, panelOpen, isMounted)) {
+            slot.webView.touchInteractive = false
+            isInteracting = false
+            slot.webView.anchorRectCss = null
+            slot.webView.forceCaptureAll = false
+        }
+        if (!shouldAcceptAgentPetAnchor(isVisible, panelOpen)) {
+            anchorRectCss = null
+        }
+    }
+
     DisposableEffect(slot) {
         onDispose {
             slot.disposed = true
+            slot.webView.touchInteractive = false
             slot.bridge.sendUnmount()
             slot.bridge.abortAllInFlightRequests()
             slot.bridge.cleanupNativeCapabilities()
@@ -631,21 +734,31 @@ private fun AndroidPluginAgentPetRuntimeOverlay(
                 mainHandler.post { onCloseAgent() }
             }
             slot.bridge.onAgentPetAnchor = { x, y, w, h ->
-                val rect = RectF(x, y, x + w, y + h)
-                if (w > 0f && h > 0f) {
-                    lastValidAnchorRectCss = rect
-                }
+                val acceptsAnchor = shouldAcceptAgentPetAnchor(
+                    isVisible = currentIsVisible.value,
+                    panelOpen = currentPanelOpen.value,
+                )
+                // 首个热区可能早于 plugin.mounted 到达；只缓存，不提前启用原生触摸。
+                val rect = if (acceptsAnchor) RectF(x, y, x + w, y + h) else null
                 anchorRectCss = rect
-                slot.webView.anchorRectCss = rect
+                slot.webView.anchorRectCss = if (acceptsAnchor && isMounted) rect else null
             }
             slot.bridge.onAgentPetAnchorCleared = {
-                val fallback = lastValidAnchorRectCss
-                anchorRectCss = fallback
-                slot.webView.anchorRectCss = fallback
+                // 清空消息必须彻底移除命中区，不能回退到过期的助手坐标。
+                anchorRectCss = null
+                slot.webView.anchorRectCss = null
             }
             slot.bridge.onAgentPetInteracting = { active ->
-                isInteracting = active
-                slot.webView.forceCaptureAll = active
+                val capture = shouldForceCaptureAgentPetTouches(
+                    isInteractive = isAgentPetTouchInteractive(
+                        isVisible = currentIsVisible.value,
+                        panelOpen = currentPanelOpen.value,
+                        isMounted = isMounted,
+                    ),
+                    isInteracting = active,
+                )
+                isInteracting = capture
+                slot.webView.forceCaptureAll = capture
             }
             slot.bridge.onAgentPetSay = { text, durationMs ->
                 speechDurationMs = durationMs.toLong()
@@ -766,7 +879,11 @@ private fun AndroidPluginAgentPetRuntimeOverlay(
             }
         }
 
-        val petInteractive = isVisible && !panelOpen && isMounted
+        val petInteractive = isAgentPetTouchInteractive(
+            isVisible = isVisible,
+            panelOpen = panelOpen,
+            isMounted = isMounted,
+        )
         if (pet.isStageMode) {
             // 全屏透明舞台 + 像素级触摸穿透（保持 WebView 自身可见态避免页面挂起，由内层 CSS 与 dispatchTouchEvent 控制显隐穿透）
             Box(
@@ -778,13 +895,15 @@ private fun AndroidPluginAgentPetRuntimeOverlay(
                     factory = {
                         (slot.webView.parent as? ViewGroup)?.removeView(slot.webView)
                         slot.webView.passthroughEnabled = true
-                        slot.webView.forceCaptureAll = petInteractive && isInteracting
+                        slot.webView.touchInteractive = petInteractive
+                        slot.webView.forceCaptureAll = shouldForceCaptureAgentPetTouches(petInteractive, isInteracting)
                         slot.webView.anchorRectCss = if (petInteractive) anchorRectCss else null
                         slot.webView
                     },
                     update = { wv ->
                         wv.passthroughEnabled = true
-                        wv.forceCaptureAll = petInteractive && isInteracting
+                        wv.touchInteractive = petInteractive
+                        wv.forceCaptureAll = shouldForceCaptureAgentPetTouches(petInteractive, isInteracting)
                         wv.anchorRectCss = if (petInteractive) anchorRectCss else null
                     },
                     modifier = Modifier.fillMaxSize(),
@@ -850,10 +969,18 @@ private fun AndroidPluginAgentPetRuntimeOverlay(
                     AndroidView(
                         factory = {
                             (slot.webView.parent as? ViewGroup)?.removeView(slot.webView)
+                            // 点击与拖拽由外层 Compose 盒处理，渲染器 WebView 本身保持穿透。
                             slot.webView.passthroughEnabled = true
+                            slot.webView.touchInteractive = petInteractive
                             slot.webView.forceCaptureAll = false
                             slot.webView.anchorRectCss = null
                             slot.webView
+                        },
+                        update = { wv ->
+                            wv.passthroughEnabled = true
+                            wv.touchInteractive = petInteractive
+                            wv.forceCaptureAll = false
+                            wv.anchorRectCss = null
                         },
                         modifier = Modifier
                             .fillMaxSize()
@@ -963,8 +1090,17 @@ fun AndroidAgentPetPickerSheet(
 
     LaunchedEffect(Unit) {
         AndroidAgentPetManager.refresh(repository, clearFailures = false)
+        if (!AndroidAgentPetManager.canShowFloatingAssistant) {
+            onDismiss()
+            return@LaunchedEffect
+        }
         if (!hasEditedDraft) {
             draftSelection = AndroidAgentPetManager.userSelection
+        }
+    }
+    LaunchedEffect(AndroidAgentPetManager.canShowFloatingAssistant) {
+        if (!AndroidAgentPetManager.canShowFloatingAssistant) {
+            onDismiss()
         }
     }
 
@@ -1015,7 +1151,7 @@ fun AndroidAgentPetPickerSheet(
                     color = colors.accent,
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = !AndroidAgentPetManager.isSaving) {
+                        .clickable(enabled = !AndroidAgentPetManager.isSaving && AndroidAgentPetManager.canShowFloatingAssistant) {
                             scope.launch {
                                 if (AndroidAgentPetManager.select(repository, draftSelection)) {
                                     onDismiss()

@@ -110,15 +110,18 @@ struct NativeBrandOptionGrid: View {
   @Binding var selection: String
   var columns: Int = 3
   var disabled: Bool = false
+  var caseSensitive: Bool = false
+  var accessibilityPrefix: String = ""
 
   @ObservedObject private var appearance = NativeAppearanceStore.shared
 
   var body: some View {
     let gridColumns = Array(
-      repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: max(columns, 1))
+      repeating: GridItem(.flexible(), spacing: 10), count: max(columns, 1))
     LazyVGrid(columns: gridColumns, spacing: 10) {
       ForEach(items) { item in
-        let isSelected = selection.lowercased() == item.id.lowercased()
+        let isSelected =
+          caseSensitive ? selection == item.id : selection.lowercased() == item.id.lowercased()
         Button {
           guard !disabled else { return }
           withAnimation(.easeOut(duration: 0.16)) {
@@ -129,11 +132,14 @@ struct NativeBrandOptionGrid: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
+        .accessibilityIdentifier(
+          accessibilityPrefix.isEmpty ? "" : "\(accessibilityPrefix)-\(item.id)")
       }
     }
     .opacity(disabled ? 0.72 : 1.0)
   }
 
+  /// 构建单个品牌选项；存储实例的选中判断由调用方采用大小写敏感身份。
   private func brandTile(item: NativeBrandChoiceItem, isSelected: Bool) -> some View {
     VStack(spacing: 8) {
       NativeBrandIcon(
@@ -192,7 +198,7 @@ struct NativeBrandMultiOptionGrid: View {
   var body: some View {
     let singleColumn = max(columns, 1) == 1
     let gridColumns = Array(
-      repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: max(columns, 1))
+      repeating: GridItem(.flexible(), spacing: 10), count: max(columns, 1))
     LazyVGrid(columns: gridColumns, spacing: 10) {
       ForEach(items) { item in
         let isSelected = selection.contains(item.id)
@@ -299,6 +305,8 @@ struct NativeSiteIconView: View {
     let scopeDir = NativeMediaArtworkCache.scopeDirectoryName(for: session)
     if let cached = NativeEntityIconCache.shared.image(for: key) {
       image = cached
+      NativeNotificationIconMirror.mirrorSiteIcon(
+        cached, session: session, siteID: siteID, overwrite: false)
       return
     }
     if let disk = await NativeEntityIconCache.shared.diskImage(
@@ -306,6 +314,8 @@ struct NativeSiteIconView: View {
     {
       guard !Task.isCancelled else { return }
       image = disk
+      NativeNotificationIconMirror.mirrorSiteIcon(
+        disk, session: session, siteID: siteID, overwrite: false)
       return
     }
     guard let endpoint = try? APIEndpoint(path: ["site", "icon", String(siteID)]) else { return }
@@ -321,6 +331,27 @@ struct NativeSiteIconView: View {
       guard !Task.isCancelled else { return }
       NativeEntityIconCache.shared.store(decoded, for: key, scopeDir: scopeDir)
       image = decoded
+      NativeNotificationIconMirror.mirrorSiteIcon(
+        decoded, session: session, siteID: siteID, overwrite: true)
+    }
+  }
+}
+
+/// 把已加载的站点图标镜像到 App Group，供通知扩展在站点通知左侧显示；扩展不持有登录凭据，只能读这份副本。
+enum NativeNotificationIconMirror {
+  /// 后台写入首帧 PNG；缓存命中时只补缺失文件，重新从服务端取到图标时才覆盖旧副本。
+  @MainActor
+  static func mirrorSiteIcon(
+    _ asset: NativeImageAsset, session: NativeSession, siteID: Int, overwrite: Bool
+  ) {
+    let address = session.instance.address
+    Task.detached(priority: .utility) {
+      guard let container = NotificationIconStore.sharedContainerURL() else { return }
+      let url = NotificationIconStore.siteIconURL(in: container, address: address, siteID: siteID)
+      guard overwrite || !FileManager.default.fileExists(atPath: url.path),
+        let png = asset.firstFrame.pngData()
+      else { return }
+      try? NotificationIconStore.write(png, to: url)
     }
   }
 }
@@ -469,7 +500,7 @@ struct NativePluginIconView: View {
   }
 }
 
-/// 插件卡片顶部染色背景层：对标 Web `.plugin-card__banner`，深色走 135° 品牌柔光渐变 + 压暗读字遮罩 + 顶部镜面高光，浅色走轻柔渐变 + 右侧图标局部径向氛围光晕。
+/// 插件卡片顶部染色背景层：深色采用克制平面主色渐染（零镜面高光与零立体压暗），浅色走轻柔渐变 + 右侧图标局部径向氛围光晕。
 @MainActor
 struct NativePluginBannerBackground: View {
   let accent: Color
@@ -478,36 +509,16 @@ struct NativePluginBannerBackground: View {
 
   var body: some View {
     if colorScheme == .dark {
-      ZStack {
-        // 135° 品牌主色柔光渐变（对标 Web glass/plain 深色卡片染色密度）
-        LinearGradient(
-          stops: [
-            .init(color: accent.opacity(isInactive ? 0.14 : 0.36), location: 0.0),
-            .init(color: accent.opacity(isInactive ? 0.06 : 0.17), location: 0.56),
-            .init(color: accent.opacity(isInactive ? 0.02 : 0.06), location: 1.0),
-          ],
-          startPoint: .topLeading,
-          endPoint: .bottomTrailing
-        )
-        // 纵向轻度读字遮罩，确保高亮度品牌色上标题与简介始终清晰可读
-        LinearGradient(
-          colors: [
-            Color(red: 18.0 / 255.0, green: 26.0 / 255.0, blue: 42.0 / 255.0).opacity(0.14),
-            Color(red: 18.0 / 255.0, green: 26.0 / 255.0, blue: 42.0 / 255.0).opacity(0.36),
-          ],
-          startPoint: .top,
-          endPoint: .bottom
-        )
-        // 顶部柔和镜面高光层（对标 Web glass banner ::before）
-        LinearGradient(
-          colors: [
-            Color.white.opacity(isInactive ? 0.03 : 0.075),
-            Color.clear,
-          ],
-          startPoint: .top,
-          endPoint: UnitPoint(x: 0.5, y: 0.42)
-        )
-      }
+      // 纯平面主色渐染：零顶部白色镜面高光与零纵向压暗立体阴影，保持明亮通透的扁平层次
+      LinearGradient(
+        stops: [
+          .init(color: accent.opacity(isInactive ? 0.16 : 0.36), location: 0.0),
+          .init(color: accent.opacity(isInactive ? 0.08 : 0.18), location: 0.58),
+          .init(color: accent.opacity(isInactive ? 0.03 : 0.07), location: 1.0),
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+      )
     } else {
       ZStack {
         // 浅色下保持纯净卡面，仅铺极轻对角品牌过渡与右侧图标局部径向光晕

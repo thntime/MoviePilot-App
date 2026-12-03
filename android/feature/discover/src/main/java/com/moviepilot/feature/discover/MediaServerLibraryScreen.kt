@@ -31,7 +31,9 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,6 +43,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -72,11 +75,16 @@ import com.moviepilot.designsystem.NativeAdaptiveBadge
 import com.moviepilot.designsystem.NativeAdaptivePill
 import com.moviepilot.designsystem.NativeEntityLogo
 import com.moviepilot.designsystem.NativeUnplayedCountBadge
+import com.moviepilot.designsystem.rememberForegroundRevision
+import com.moviepilot.designsystem.rememberIsResumed
+import com.moviepilot.rustbridge.InvalidatedContentKind
 import com.moviepilot.designsystem.NativeInlineChipRowSkeleton
 import com.moviepilot.designsystem.NativeSkeletonBlock
 import com.moviepilot.designsystem.ProvideSkeletonShimmer
 import com.moviepilot.designsystem.SkeletonSurfaceRole
 import com.moviepilot.designsystem.nativePosterGridSkeletonItems
+import com.moviepilot.designsystem.rememberIsTelevision
+import com.moviepilot.designsystem.remoteFocusHighlight
 import com.moviepilot.media.MediaPlaybackRequest
 import com.moviepilot.media.QueueTrackSpec
 import com.moviepilot.media.SubtitleTrackItem
@@ -93,6 +101,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+
+/** `media-library` 页面在内容失效登记表中的消费方标识。 */
+private const val MEDIA_LIBRARY_CONTENT_CONSUMER = "media-library"
+
+/** 媒体库内容超过该时长未成功读取，回到前台时静默补拉。 */
+private const val MEDIA_LIBRARY_STALE_MS = 5 * 60_000L
 
 /**
  * 原生媒体服务器浏览页（1:1 对齐 iOS `NativeMediaServerLibraryPage.swift`）：
@@ -114,9 +128,14 @@ fun MediaServerLibraryScreen(
     val colors = LocalMoviePilotColors.current
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val compactHeight = AdaptiveDeviceLayout.isCompactHeight()
+    val isTelevision = rememberIsTelevision()
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
+    val foregroundRevision = rememberForegroundRevision()
+    val isResumed = rememberIsResumed()
+    var isAutoReloading by remember { mutableStateOf(false) }
+    var lastReloadAtMs by remember { mutableLongStateOf(0L) }
 
     var activeServer by remember(initialLibrary) { mutableStateOf(initialLibrary.server) }
     var activeServerType by remember(initialLibrary) { mutableStateOf(initialLibrary.serverType) }
@@ -165,6 +184,7 @@ fun MediaServerLibraryScreen(
     suspend fun reload(showSpinner: Boolean = true) {
         try {
             pager.reload(showSpinner)
+            lastReloadAtMs = System.currentTimeMillis()
         } finally {
             isRefreshing = false
         }
@@ -174,6 +194,31 @@ fun MediaServerLibraryScreen(
         kotlinx.coroutines.flow.merge(repository.playbackProgressReporter.playbackStoppedEvents, repository.watchStateChanges).collect {
             reload(showSpinner = false)
         }
+    }
+
+    /** 通知事件或回前台后的一次性媒体库补拉；游标按页面独立推进，不影响其他页面接收同一信号。 */
+    suspend fun reloadIfContentInvalidated() {
+        if (!isResumed || isAutoReloading) return
+        val invalidated = repository
+            .consumeContentInvalidations(MEDIA_LIBRARY_CONTENT_CONSUMER, setOf(InvalidatedContentKind.Library))
+            .isNotEmpty()
+        val stale = System.currentTimeMillis() - lastReloadAtMs > MEDIA_LIBRARY_STALE_MS
+        if (!invalidated && !stale) return
+        isAutoReloading = true
+        try {
+            reload(showSpinner = false)
+        } finally {
+            isAutoReloading = false
+        }
+    }
+
+    LaunchedEffect(repository, isResumed) {
+        if (!isResumed) return@LaunchedEffect
+        repository.contentInvalidationEvents.collect { reloadIfContentInvalidated() }
+    }
+
+    LaunchedEffect(foregroundRevision) {
+        if (foregroundRevision > 0) reloadIfContentInvalidated()
     }
 
     LaunchedEffect(repository) {
@@ -231,12 +276,31 @@ fun MediaServerLibraryScreen(
         }
     }
 
+    val refreshLibrary: () -> Unit = {
+        if (!isRefreshing && !isLoading && !isLoadingLibraries) {
+            isRefreshing = true
+            scope.launch { reload(showSpinner = false) }
+        }
+    }
+
     val activeLibIdx = libraries.indexOfFirst { it.id == activeLibraryId }.coerceAtLeast(0)
 
     ExpressiveTintedScaffold(
         title = activeLibraryName,
         subtitle = activeServer.takeIf { it.isNotBlank() },
         onBack = onBack,
+        actions = if (isTelevision) {
+            {
+                Button(
+                    onClick = refreshLibrary,
+                    modifier = Modifier.remoteFocusHighlight(CircleShape),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isRefreshing || isLoading || isLoadingLibraries) "刷新中…" else "刷新")
+                }
+            }
+        } else null,
         headerExtra = if (libraries.isNotEmpty()) {
             {
                 ExpressivePillTabRow(
@@ -270,10 +334,7 @@ fun MediaServerLibraryScreen(
     ) {
         PullToRefreshBox(
             isRefreshing = isRefreshing,
-            onRefresh = {
-                isRefreshing = true
-                scope.launch { reload(showSpinner = false) }
-            },
+            onRefresh = refreshLibrary,
             modifier = Modifier.fillMaxSize(),
         ) {
             ProvideSkeletonShimmer {
@@ -356,11 +417,11 @@ fun MediaServerLibraryScreen(
                                     singleLine = true,
                                     textStyle = TextStyle(color = colors.textPrimary, fontSize = 14.sp),
                                     cursorBrush = SolidColor(colors.accent),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().remoteFocusHighlight(),
                                 )
                             }
                             if (searchText.isNotEmpty()) {
-                                IconButton(onClick = { searchText = "" }, modifier = Modifier.size(22.dp)) {
+                                IconButton(onClick = { searchText = "" }, modifier = Modifier.size(22.dp).remoteFocusHighlight(CircleShape)) {
                                     Icon(Icons.Rounded.Close, contentDescription = "清除", tint = colors.textMuted, modifier = Modifier.size(16.dp))
                                 }
                             }

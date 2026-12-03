@@ -72,11 +72,14 @@ export {
   MpSeasonInfo,
   MpMediaDetailBundle,
   MpDashboardStats,
+  MpSystemUpdateStatus,
+  MpSystemUpdateItem,
   MpCommunityMedal,
   MpCommunityState,
   MpCalendarEpisodeItem,
   MpWorkflowActionNode,
   MpWorkflowFlowEdge,
+  MpWorkflowActionDef,
   MpWorkflowShareItem,
   MpAuthorizationItem,
   MpAuthorizationCode,
@@ -93,6 +96,7 @@ export {
   MpRecommendSource,
   MpOperationOutcome,
   MpUserItem,
+  MpUserSavePayload,
   MpMessageItem,
   MpMediaServerLibrary,
   MpMediaServerBrowsePage,
@@ -110,6 +114,13 @@ export {
   MpServiceConfig,
   MpDirectoryConfig,
   MpStorageConfig,
+  storageReference,
+  findStorage,
+  resolveStorage,
+  storageAllowsLinks,
+  storageDirectoryUri,
+  storageFileRequestItem,
+  stringifyStorageRequest,
   MpFilterRuleGroup,
   MpSubscribeRuleSettings,
   MpExternalSubtitle,
@@ -142,6 +153,7 @@ export {
   MpAgentChoiceCard,
   MpAgentChatMessage,
   MpAgentPetDeclaration,
+  MpAgentGlobalPolicy,
   MpAgentPetSelection,
   MpNetworkTestTarget,
   MpNetworkTestOutcome,
@@ -180,3 +192,6 @@ export {
   HarmonyPlaybackProgressReporter,
   PLAYBACK_SYNC_REVISION_KEY
 } from './src/main/ets/api/HarmonyPlaybackProgressReporter';
+
+export { NativePasskeyAuthenticator } from './src/main/ets/api/NativePasskeyAuthenticator';
+export { NativePasskeyProtocol, NativePasskeyInfo, NativePasskeyAvailability } from './src/main/ets/api/NativePasskeyProtocol';

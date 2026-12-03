@@ -60,6 +60,7 @@ import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tune
@@ -91,6 +92,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.TransformOrigin
+import com.moviepilot.designsystem.MediaDetailHeroMotion
+import com.moviepilot.designsystem.rememberMediaZoomSourceTracker
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -133,6 +138,8 @@ import com.moviepilot.designsystem.NativeSectionHeader
 import com.moviepilot.designsystem.NativeTopStatusBarProgressiveBlur
 import com.moviepilot.designsystem.ProvideSkeletonShimmer
 import com.moviepilot.designsystem.nativePosterGridSkeletonItems
+import com.moviepilot.designsystem.rememberIsTelevision
+import com.moviepilot.designsystem.remoteFocusHighlight
 import com.moviepilot.media.MediaPlaybackRequest
 import com.moviepilot.media.QueueTrackSpec
 import com.moviepilot.media.SubtitleTrackItem
@@ -150,6 +157,10 @@ import com.moviepilot.rustbridge.SubscribeItemDto
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.mutableLongStateOf
+import com.moviepilot.designsystem.rememberForegroundRevision
+import com.moviepilot.designsystem.rememberIsResumed
+import com.moviepilot.rustbridge.InvalidatedContentKind
 
 /** 发现页可编排模块项（覆盖内置 10 大发现模块 + 插件通过 `RecommendSource` 动态注册的推荐榜单）。 */
 data class DiscoverModuleToggle(
@@ -164,6 +175,15 @@ data class DiscoverModuleToggle(
 }
 
 private const val PLUGIN_RECOMMEND_PREFIX = "plugin_recommend:"
+
+/** 发现页需重拉「最新入库 / 我的媒体库」的内容失效域。 */
+private val MEDIA_LIBRARY_INVALIDATIONS = setOf(InvalidatedContentKind.Library)
+
+/** 媒体内容超过该时长即视为过期，回到前台时静默补拉一次。 */
+private const val MEDIA_CONTENT_STALE_MS = 5 * 60_000L
+/** discover 页面在内容失效登记表中的消费方标识。 */
+private const val DISCOVER_CONTENT_CONSUMER = "discover"
+
 
 private fun defaultDiscoverModules(): List<DiscoverModuleToggle> = listOf(
     DiscoverModuleToggle("continue", "继续观看", true),
@@ -279,10 +299,12 @@ fun DiscoverScreen(
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val context = LocalContext.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
+    val isTelevision = rememberIsTelevision()
     val compactHeight = AdaptiveDeviceLayout.isCompactHeight()
     val categoryCols = if (AdaptiveDeviceLayout.effectiveContentWidthDp() >= 640) 3 else 2
     val heroHeight = AdaptiveDeviceLayout.discoverHeroHeight()
     val posterWidth = AdaptiveDeviceLayout.discoverPosterWidth()
+    val landscapeCardWidth = AdaptiveDeviceLayout.discoverLandscapeCardWidth()
     val density = LocalDensity.current
     val heroHeightPx = with(density) { heroHeight.toPx().coerceAtLeast(1f) }
     val scope = rememberCoroutineScope()
@@ -318,6 +340,10 @@ fun DiscoverScreen(
     var showModulesSheet by remember { mutableStateOf(false) }
     var isInitialLoading by remember { mutableStateOf(initialSnapshot == null) }
     var isRefreshing by remember { mutableStateOf(false) }
+    val foregroundRevision = rememberForegroundRevision()
+    val isResumed = rememberIsResumed()
+    var mediaSyncedAtMs by remember { mutableLongStateOf(initialSnapshot?.mediaSyncedAtMs ?: 0L) }
+    var isSyncingMediaContent by remember { mutableStateOf(false) }
 
     val modules = remember {
         mutableStateListOf<DiscoverModuleToggle>().apply {
@@ -340,6 +366,7 @@ fun DiscoverScreen(
             heroRatings = heroRatings.toMap(),
             extraSources = extraRecommendSources,
             extraRails = pluginRailItems.toMap(),
+            mediaSyncedAtMs = mediaSyncedAtMs,
         )
     }
 
@@ -408,6 +435,7 @@ fun DiscoverScreen(
             }
             isInitialLoading = false
             isRefreshing = false
+            mediaSyncedAtMs = System.currentTimeMillis()
             syncDiscoverCache()
 
             // 异步并发补拉前 6 条 Hero 的透明片名 Logo 与免配置多元评分
@@ -430,9 +458,49 @@ fun DiscoverScreen(
         }
     }
 
+    val refreshDiscover: () -> Unit = {
+        if (!isRefreshing && !isInitialLoading) {
+            isRefreshing = true
+            scope.launch {
+                try {
+                    loadAll()
+                } finally {
+                    isRefreshing = false
+                }
+            }
+        }
+    }
+
+    /**
+     * 静默补拉媒体服务器内容（「最新入库」+「我的媒体库」），不重拉豆瓣、热门与插件推荐栏，
+     * 也不改动滚动位置。空响应保留旧数据：接口层无法区分「库内确实为空」与「网络/服务器失败」，
+     * 直接覆盖会让整栏消失（比旧内容更糟）。
+     */
+    suspend fun syncMediaContent() {
+        if (isSyncingMediaContent) return
+        isSyncingMediaContent = true
+        try {
+            coroutineScope {
+                val latestDef = async { repository.fetchMediaServerLatest() }
+                val libsDef = async { repository.fetchMediaServerLibraries() }
+                val loadedLatest = latestDef.await()
+                val loadedLibraries = libsDef.await()
+                if (loadedLatest.isNotEmpty()) latestItems = loadedLatest
+                if (loadedLibraries.isNotEmpty()) mediaLibraries = loadedLibraries
+                mediaSyncedAtMs = System.currentTimeMillis()
+                syncDiscoverCache()
+            }
+        } finally {
+            isSyncingMediaContent = false
+        }
+    }
+
     LaunchedEffect(Unit) {
+        val invalidated = repository.consumeContentInvalidations(DISCOVER_CONTENT_CONSUMER, MEDIA_LIBRARY_INVALIDATIONS).isNotEmpty()
         if (trending.isEmpty()) {
             loadAll()
+        } else if (invalidated || System.currentTimeMillis() - mediaSyncedAtMs > MEDIA_CONTENT_STALE_MS) {
+            syncMediaContent()
         }
     }
 
@@ -441,6 +509,26 @@ fun DiscoverScreen(
             val refreshed = repository.fetchContinueWatching()
             continueItems = refreshed
             syncDiscoverCache()
+        }
+    }
+
+    // 通知同步（前台活跃轮询或后台 WorkManager）读到入库/订阅消息后立即刷新；
+    // 页面不在前台时不消费标记，留到回到前台的 foregroundRevision 分支处理，避免锁屏后台请求。
+    LaunchedEffect(repository, isResumed) {
+        if (!isResumed) return@LaunchedEffect
+        repository.contentInvalidationEvents.collect {
+            if (repository.consumeContentInvalidations(DISCOVER_CONTENT_CONSUMER, MEDIA_LIBRARY_INVALIDATIONS).isEmpty()) return@collect
+            if (trending.isEmpty()) loadAll() else syncMediaContent()
+        }
+    }
+
+    LaunchedEffect(foregroundRevision) {
+        if (foregroundRevision == 0) return@LaunchedEffect
+        val invalidated = repository.consumeContentInvalidations(DISCOVER_CONTENT_CONSUMER, MEDIA_LIBRARY_INVALIDATIONS).isNotEmpty()
+        if (trending.isEmpty()) {
+            loadAll()
+        } else if (invalidated || System.currentTimeMillis() - mediaSyncedAtMs > MEDIA_CONTENT_STALE_MS) {
+            syncMediaContent()
         }
     }
 
@@ -494,7 +582,19 @@ fun DiscoverScreen(
     }
     val currentHero = heroItems.getOrNull(pagerState.currentPage)
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (isTelevision) {
+            Row(
+                modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = margin, vertical = 4.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TelevisionRefreshButton(
+                    refreshing = isRefreshing || isInitialLoading,
+                    onClick = refreshDiscover,
+                )
+            }
+        }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         // 1. 底层固定沉浸 Hero 背景（与滚动正文分离，仅在绘制层更新视差与透明度）
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -550,24 +650,39 @@ fun DiscoverScreen(
                             )
                         },
                 ) {
-                    Crossfade(
-                        targetState = currentHero.backdropPath ?: currentHero.posterPath,
-                        animationSpec = tween(durationMillis = 320),
-                        label = "discoverHeroBackdrop",
-                    ) { backdropUrl ->
-                        if (!backdropUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = backdropUrl,
-                                contentDescription = currentHero.title,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Brush.verticalGradient(listOf(Color(0xFF4B3D6B), Color(0xFF2F2342), Color(0xFF241D34)))),
-                            )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds()
+                            .graphicsLayer {
+                                val heroScale = MediaDetailHeroMotion.scrollUpScale(
+                                    scrollUpPx = scrollUpPxProvider(),
+                                    heroHeightPx = heroHeightPx,
+                                )
+                                scaleX = heroScale
+                                scaleY = heroScale
+                                transformOrigin = TransformOrigin(0.5f, 0.38f)
+                            },
+                    ) {
+                        Crossfade(
+                            targetState = currentHero.backdropPath ?: currentHero.posterPath,
+                            animationSpec = tween(durationMillis = 320),
+                            label = "discoverHeroBackdrop",
+                        ) { backdropUrl ->
+                            if (!backdropUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = backdropUrl,
+                                    contentDescription = currentHero.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Brush.verticalGradient(listOf(Color(0xFF4B3D6B), Color(0xFF2F2342), Color(0xFF241D34)))),
+                                )
+                            }
                         }
                     }
                     // 底部多段平滑融底：首屏顶部保持 100% 清透无遮挡
@@ -599,10 +714,7 @@ fun DiscoverScreen(
             // 2. 前景滚动内容层（支持 Android 原生下拉刷新 PullToRefreshBox）
             PullToRefreshBox(
                 isRefreshing = isRefreshing,
-                onRefresh = {
-                    isRefreshing = true
-                    scope.launch { loadAll() }
-                },
+                onRefresh = refreshDiscover,
                 modifier = Modifier.fillMaxSize(),
             ) {
                 val showInitialSkeleton = isInitialLoading &&
@@ -631,10 +743,15 @@ fun DiscoverScreen(
                                 HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { idx ->
                                     val item = heroItems[idx]
                                     val logoUrl = item.logoPath ?: heroLogos[item.resolvedId]
+                                    val (heroZoomTrackModifier, captureHeroZoomSource) = rememberMediaZoomSourceTracker(cornerRadius = 0.dp)
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .clickable { onOpenMedia(item) },
+                                            .then(heroZoomTrackModifier)
+                                            .clickable {
+                                                captureHeroZoomSource()
+                                                onOpenMedia(item)
+                                            },
                                     ) {
                                         Column(
                                             modifier = Modifier
@@ -770,15 +887,64 @@ fun DiscoverScreen(
                                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                                         ) {
                                             items(continueItems, key = { "cw_${it.server}_${it.id}_${it.title}" }, contentType = { "continue_card" }) { cw ->
+                                                val (cwZoomTrackModifier, captureCwZoomSource) = rememberMediaZoomSourceTracker(cornerRadius = 16.dp)
                                                 Column(
                                                     modifier = Modifier
-                                                        .width(238.dp)
+                                                        .width(landscapeCardWidth)
                                                         .clickable {
+                                                            captureCwZoomSource()
                                                             scope.launch {
-                                                                val manifest = cw.id.takeIf { it.isNotBlank() }?.let { id ->
-                                                                    repository.fetchVideoStreamInfo(id, cw.server)
+                                                                val targetId = cw.id.takeIf { it.isNotBlank() }
+                                                                val (manifest, siblingBundle) = if (targetId != null) {
+                                                                    coroutineScope {
+                                                                        val manifestDeferred = async {
+                                                                            repository.fetchVideoStreamInfo(targetId, cw.server)
+                                                                        }
+                                                                        val siblingDeferred = async {
+                                                                            runCatching {
+                                                                                repository.fetchSiblingEpisodesForPlayback(targetId, cw.server)
+                                                                            }.getOrNull()
+                                                                        }
+                                                                        manifestDeferred.await() to siblingDeferred.await()
+                                                                    }
+                                                                } else {
+                                                                    null to null
                                                                 }
                                                                 if (manifest != null) {
+                                                                    val activeServer = manifest.server.ifBlank { cw.server }
+                                                                    val activeServerType = manifest.serverType.ifBlank { cw.serverType }
+                                                                    val episodeQueue = if (manifest.mediaType != "audio" && siblingBundle != null) {
+                                                                        val (epDetail, siblingEps, _) = siblingBundle
+                                                                        val seriesPrefix = epDetail.seriesName.ifBlank { cw.title }
+                                                                        siblingEps.mapIndexed { idx, ep ->
+                                                                            val epNum = ep.episodeNumber ?: (idx + 1)
+                                                                            val epSrv = ep.server.ifBlank { epDetail.server.ifBlank { activeServer } }
+                                                                            val epTitle = "$seriesPrefix E%02d · ${ep.title.ifBlank { "第 $epNum 集" }}".format(epNum)
+                                                                            MediaPlaybackRequest(
+                                                                                url = "",
+                                                                                title = epTitle,
+                                                                                subtitle = epSrv,
+                                                                                artworkUrl = ep.thumb ?: ep.backdrop ?: ep.poster ?: epDetail.poster ?: cw.image,
+                                                                                isAudio = false,
+                                                                                itemId = ep.itemId,
+                                                                                server = epSrv,
+                                                                                serverType = epDetail.serverType.ifBlank { activeServerType },
+                                                                                resumePositionMs = ep.resumePositionMs,
+                                                                                queueIndex = idx,
+                                                                                lazySpec = QueueTrackSpec.MediaServerItem(
+                                                                                    itemId = ep.itemId,
+                                                                                    server = epSrv,
+                                                                                ),
+                                                                            )
+                                                                        }
+                                                                    } else {
+                                                                        emptyList()
+                                                                    }
+                                                                    val episodeQueueIndex = if (episodeQueue.isNotEmpty() && siblingBundle != null) {
+                                                                        siblingBundle.third
+                                                                    } else {
+                                                                        0
+                                                                    }
                                                                     onPlayMedia(
                                                                         MediaPlaybackRequest(
                                                                             url = manifest.contentUrl,
@@ -794,8 +960,8 @@ fun DiscoverScreen(
                                                                             fallbackRoutes = manifest.fallbackRoutes,
                                                                             originUrl = manifest.originUrl,
                                                                             itemId = manifest.itemId,
-                                                                            server = manifest.server.ifBlank { cw.server },
-                                                                            serverType = manifest.serverType.ifBlank { cw.serverType },
+                                                                            server = activeServer,
+                                                                            serverType = activeServerType,
                                                                             mediaSourceId = manifest.mediaSourceId.orEmpty(),
                                                                             playSessionId = manifest.playSessionId,
                                                                             progressSyncMode = manifest.progressSyncMode,
@@ -804,6 +970,8 @@ fun DiscoverScreen(
                                                                             subtitles = manifest.subtitles.map {
                                                                                 SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                                                                             },
+                                                                            queue = episodeQueue,
+                                                                            queueIndex = episodeQueueIndex,
                                                                             danmakuEnabled = manifest.danmakuEnabled,
                                                                             seriesName = manifest.seriesName,
                                                                             seasonNumber = manifest.seasonNumber,
@@ -815,6 +983,7 @@ fun DiscoverScreen(
                                                                         ),
                                                                     )
                                                                 } else {
+                                                                    captureCwZoomSource()
                                                                     onOpenMedia(
                                                                         MediaCardItem(
                                                                             title = cw.title,
@@ -835,6 +1004,7 @@ fun DiscoverScreen(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
                                                             .aspectRatio(16f / 9f)
+                                                            .then(cwZoomTrackModifier)
                                                             .clip(RoundedCornerShape(16.dp))
                                                             .background(Brush.linearGradient(listOf(Color(0xFF473766), Color(0xFF282038))))
                                                             .border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(16.dp)),
@@ -980,16 +1150,21 @@ fun DiscoverScreen(
                                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                                         ) {
                                             items(trending, key = { "tr_${it.resolvedId}" }) { item ->
+                                                val (trZoomTrackModifier, captureTrZoomSource) = rememberMediaZoomSourceTracker(cornerRadius = 16.dp)
                                                 Column(
                                                     modifier = Modifier
-                                                        .width(238.dp)
-                                                        .clickable { onOpenMedia(item) },
+                                                        .width(landscapeCardWidth)
+                                                        .clickable {
+                                                            captureTrZoomSource()
+                                                            onOpenMedia(item)
+                                                        },
                                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                                 ) {
                                                     Box(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
                                                             .aspectRatio(16f / 9f)
+                                                            .then(trZoomTrackModifier)
                                                             .clip(RoundedCornerShape(16.dp))
                                                             .background(colors.surfaceContainerHigh)
                                                             .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp)),
@@ -1193,14 +1368,14 @@ fun DiscoverScreen(
                                         )
                                         LazyRow(
                                             contentPadding = PaddingValues(horizontal = margin),
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(14.dp),
                                         ) {
                                             items(mediaLibraries, key = { "${it.server}_${it.id}" }) { lib ->
                                                 var coverLoaded by remember(lib.imageUrl) { mutableStateOf(false) }
-                                                // 纯净封面呈现（不叠标题遮罩避免挡住封面自带文字），左上角展示服务器品牌图标，右上角展示入库数量
+                                                // 纯净封面呈现（不叠标题遮罩避免挡住封面自带文字），左上角展示服务器品牌图标，右上角展示入库数量；与继续观看/本周趋势共用 16:9 尺寸。
                                                 Box(
                                                     modifier = Modifier
-                                                        .width(204.dp)
+                                                        .width(landscapeCardWidth)
                                                         .aspectRatio(16f / 9f)
                                                         .clip(RoundedCornerShape(18.dp))
                                                         .background(colors.surfaceContainerHigh)
@@ -1402,6 +1577,7 @@ fun DiscoverScreen(
             extraHeight = 40.dp,
             modifier = Modifier.align(Alignment.TopCenter),
         )
+        }
     }
 
     if (showModulesSheet) {
@@ -1471,7 +1647,7 @@ fun DiscoverScreen(
                                         }
                                     },
                                     enabled = idx > 0,
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier.size(32.dp).remoteFocusHighlight(CircleShape),
                                 ) {
                                     Icon(
                                         Icons.Rounded.ArrowUpward,
@@ -1489,7 +1665,7 @@ fun DiscoverScreen(
                                         }
                                     },
                                     enabled = idx < modules.lastIndex,
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier.size(32.dp).remoteFocusHighlight(CircleShape),
                                 ) {
                                     Icon(
                                         Icons.Rounded.ArrowDownward,
@@ -1508,6 +1684,7 @@ fun DiscoverScreen(
                                         checkedTrackColor = colors.accent,
                                         checkedThumbColor = colors.primaryButtonFg,
                                     ),
+                                    modifier = Modifier.remoteFocusHighlight(CircleShape),
                                 )
                             }
                         }
@@ -1693,6 +1870,25 @@ private fun CategoryPosterTile(
     }
 }
 
+/** 电视专用显式刷新入口；加载期间保留焦点，仅忽略重复确认键。 */
+@Composable
+private fun TelevisionRefreshButton(
+    refreshing: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    Button(
+        onClick = { if (!refreshing) onClick() },
+        enabled = enabled,
+        modifier = modifier.remoteFocusHighlight(CircleShape),
+    ) {
+        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(if (refreshing) "刷新中…" else "刷新")
+    }
+}
+
 /** 探索数据源卡定义。 */
 private data class ExploreSourceTab(val id: String, val brand: String, val sub: String, val logo: String)
 
@@ -1715,6 +1911,7 @@ fun ExploreScreen(
     val snackbar = LocalSnackbarHostState.current
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
+    val isTelevision = rememberIsTelevision()
     val compactHeight = AdaptiveDeviceLayout.isCompactHeight()
     val columns = AdaptiveDeviceLayout.posterGridColumns()
     val musicColumns = AdaptiveDeviceLayout.squareGridColumns()
@@ -1827,6 +2024,19 @@ fun ExploreScreen(
         isRefreshing = false
     }
 
+    val refreshExplore: () -> Unit = {
+        if (!isRefreshing && !isLoading) {
+            isRefreshing = true
+            scope.launch {
+                try {
+                    reloadCurrent(showMainLoader = false)
+                } finally {
+                    isRefreshing = false
+                }
+            }
+        }
+    }
+
     LaunchedEffect(cacheKey) {
         val existing = repository.cachedExplore[cacheKey]
         val alreadyLoaded = if (activeSource == "music") existing?.musicAlbums?.isNotEmpty() == true
@@ -1842,6 +2052,11 @@ fun ExploreScreen(
     ExpressiveTintedScaffold(
         title = if (isPluginRecommendSource) pluginRecommendTitle else "分类探索",
         onBack = onBack,
+        actions = if (isTelevision) {
+            {
+                TelevisionRefreshButton(refreshing = isRefreshing || isLoading, onClick = refreshExplore)
+            }
+        } else null,
         headerExtra = if (isPluginRecommendSource) null else {
             {
                 ExpressivePillTabRow(
@@ -2003,10 +2218,7 @@ fun ExploreScreen(
             // 响应式 3~6 列自动分页海报网格 + 原生下拉刷新
             PullToRefreshBox(
                 isRefreshing = isRefreshing,
-                onRefresh = {
-                    isRefreshing = true
-                    scope.launch { reloadCurrent(showMainLoader = false) }
-                },
+                onRefresh = refreshExplore,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
                 ProvideSkeletonShimmer {
@@ -2402,11 +2614,11 @@ fun GlobalSearchScreen(
                             singleLine = true,
                             textStyle = TextStyle(color = colors.textPrimary, fontSize = 15.sp),
                             cursorBrush = SolidColor(colors.accent),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().remoteFocusHighlight(),
                         )
                     }
                     if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }, modifier = Modifier.size(24.dp)) {
+                        IconButton(onClick = { query = "" }, modifier = Modifier.size(24.dp).remoteFocusHighlight(CircleShape)) {
                             Icon(Icons.Rounded.Close, contentDescription = "清除", tint = colors.textMuted, modifier = Modifier.size(16.dp))
                         }
                     }
@@ -2894,6 +3106,7 @@ fun MusicDiscoveryScreen(
     val snackbar = LocalSnackbarHostState.current
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
+    val isTelevision = rememberIsTelevision()
     val cols = AdaptiveDeviceLayout.squareGridColumns()
     val scope = rememberCoroutineScope()
 
@@ -2945,6 +3158,19 @@ fun MusicDiscoveryScreen(
         isRefreshing = false
     }
 
+    val refreshMusic: () -> Unit = {
+        if (!isRefreshing && !isLoading) {
+            isRefreshing = true
+            scope.launch {
+                try {
+                    loadFeed(force = true)
+                } finally {
+                    isRefreshing = false
+                }
+            }
+        }
+    }
+
     LaunchedEffect(repository, selectedFeedKey) {
         loadFeed(force = false)
     }
@@ -2964,6 +3190,15 @@ fun MusicDiscoveryScreen(
     ExpressiveTintedScaffold(
         title = "音乐探索",
         onBack = onBack,
+        actions = if (isTelevision) {
+            {
+                TelevisionRefreshButton(
+                    refreshing = isRefreshing || isLoading,
+                    onClick = refreshMusic,
+                    enabled = repository != null,
+                )
+            }
+        } else null,
         headerExtra = {
             ExpressivePillTabRow(
                 tabs = feeds.map { it.second },
@@ -3004,10 +3239,7 @@ fun MusicDiscoveryScreen(
 
             PullToRefreshBox(
                 isRefreshing = isRefreshing,
-                onRefresh = {
-                    isRefreshing = true
-                    scope.launch { loadFeed(force = true) }
-                },
+                onRefresh = refreshMusic,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
                 if (isLoading && filteredAlbums.isEmpty()) {
@@ -3021,7 +3253,7 @@ fun MusicDiscoveryScreen(
                 } else if (!isLoading && filteredAlbums.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize().padding(horizontal = margin, vertical = 20.dp), contentAlignment = Alignment.TopCenter) {
                         CinematicPanel(padding = 24.dp, showsShadow = false) {
-                            Text("暂无匹配的音乐专辑，可切换上方榜单或下拉刷新。", color = colors.textSecondary, fontSize = 14.sp)
+                            Text("暂无匹配的音乐专辑，可切换上方榜单或${if (isTelevision) "点击刷新按钮" else "下拉刷新"}。", color = colors.textSecondary, fontSize = 14.sp)
                         }
                     }
                 } else {

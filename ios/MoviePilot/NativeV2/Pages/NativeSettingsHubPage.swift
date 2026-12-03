@@ -29,13 +29,18 @@ struct NativeSettingsHubPage: View {
   @State private var cacheBytes: Int64 = 0
   @State private var showsNotificationSettings = false
   @State private var showsWidgetSettings = false
+  @State private var showsPasskeySettings = false
+  @State private var showsServerUpdate = false
+  @State private var serverUpdateStatus: NativeSystemUpdateStatus?
   @State private var showsClearCacheConfirm = false
   @State private var showsLogoutConfirm = false
   @State private var cacheClearedNotice = false
+  @Environment(\.scenePhase) private var scenePhase
   @AppStorage("nativeV2.showFloatingAssistant") private var showFloatingAssistant = true
   @AppStorage("nativeV2.playback.aspectFill") private var playbackAspectFill = false
   @AppStorage("nativeV2.playback.defaultRate") private var playbackDefaultRate = 1.0
   @ObservedObject private var appearance = NativeAppearanceStore.shared
+  @ObservedObject private var petStore: NativeAgentPetStore
 
   init(
     session: NativeSession,
@@ -57,6 +62,7 @@ struct NativeSettingsHubPage: View {
     self.onSelectLanguage = onSelectLanguage
     self.onSwitchServer = onSwitchServer
     self.onLogout = onLogout
+    _petStore = ObservedObject(wrappedValue: NativeAgentPetStore.shared(for: session))
     if snapshot.user.isSuperuser,
       let cached: NativeSettingsHubOverviewCache = NativePageDataCache.shared.get(
         "settingsHub|overview.v2", session: session)
@@ -91,6 +97,7 @@ struct NativeSettingsHubPage: View {
             }
             adminTopStatusGrid
             coreWorkflowSection
+            serverMaintenanceSection
           } else {
             memberAccountBindingSection
             memberPlaybackSection
@@ -108,7 +115,10 @@ struct NativeSettingsHubPage: View {
         .frame(maxWidth: .infinity)
       }
       .scrollIndicators(.hidden)
-      .refreshable { await loadOverview(forceRefresh: true) }
+      .refreshable {
+        await loadOverview(forceRefresh: true)
+        await loadServerUpdateStatus()
+      }
       .modifier(NativeSoftTopScrollEdge())
       .accessibilityIdentifier("native-settings-scroll")
     }
@@ -119,8 +129,18 @@ struct NativeSettingsHubPage: View {
       NativeNotificationSettingsSheet(session: session)
         .nativeAdaptiveSheetSizing()
     }
+    .sheet(isPresented: $showsPasskeySettings) {
+      NativePasskeySettingsSheet(session: session).nativeAdaptiveSheetSizing()
+    }
     .sheet(isPresented: $showsWidgetSettings) {
       NativeWidgetSettingsSheet(session: session)
+        .nativeAdaptiveSheetSizing()
+    }
+    .sheet(
+      isPresented: $showsServerUpdate,
+      onDismiss: { Task { await loadServerUpdateStatus() } }
+    ) {
+      NativeServerUpdateSheet(session: session)
         .nativeAdaptiveSheetSizing()
     }
     .alert(t("清理本地缓存"), isPresented: $showsClearCacheConfirm) {
@@ -144,7 +164,15 @@ struct NativeSettingsHubPage: View {
       Text(t("退出后需要重新输入账号密码或凭据登录当前 MoviePilot 服务。"))
     }
     .task(id: snapshot.scope) {
+      petStore.refresh()
       await loadOverview(forceRefresh: false)
+      await loadServerUpdateStatus(resetBeforeLoad: true)
+    }
+    .onChange(of: scenePhase) { phase in
+      if phase == .active {
+        petStore.refresh()
+        Task { await loadServerUpdateStatus() }
+      }
     }
     .onAppear {
       Task {
@@ -372,6 +400,38 @@ struct NativeSettingsHubPage: View {
     return "\(fill) · \(rate)"
   }
 
+  // MARK: - 2.5 分组：服务器维护（管理员专属）
+
+  /// 管理员专属「服务器维护」入口，与 Android / 鸿蒙设置主页对齐，展示服务端版本与更新状态并拉起更新面板。
+  private var serverMaintenanceSection: some View {
+    settingsGroup(t("服务器维护")) {
+      navRow(
+        title: t("服务器更新"),
+        subtitle: serverUpdateStatus?.entrySummary ?? t("检查服务端版本与更新"),
+        symbol: "arrow.clockwise.circle",
+        id: "native-settings-hub-server-update"
+      ) { showsServerUpdate = true }
+    }
+  }
+
+  /// 仅在管理员会话下静默读取服务端更新状态，切换会话时清空旧值；失败或旧服务端 404 时保留入口可点击查看原因。
+  private func loadServerUpdateStatus(resetBeforeLoad: Bool = false) async {
+    guard snapshot.user.isSuperuser else {
+      serverUpdateStatus = nil
+      return
+    }
+    if resetBeforeLoad {
+      serverUpdateStatus = nil
+    }
+    do {
+      serverUpdateStatus = try await NativeSystemUpdateAPI.status(session: session)
+    } catch is CancellationError {
+      return
+    } catch {
+      return
+    }
+  }
+
   // MARK: - 3. 分组二：通知与智能
 
   private var notificationAndAssistantSection: some View {
@@ -387,23 +447,34 @@ struct NativeSettingsHubPage: View {
           id: "native-settings-hub-notifications"
         ) { onNavigate(.systemModule(.notifications)) }
       }
-      settingsRowDivider
-      HStack(spacing: 14) {
-        iconBadge("text.bubble")
-        Text(t("悬浮智能助手"))
-          .font(.body)
-          .foregroundStyle(.primary)
-        Spacer(minLength: 8)
-        Toggle("", isOn: $showFloatingAssistant)
+      if petStore.canShowFloatingAssistant {
+        settingsRowDivider
+        HStack(spacing: 14) {
+          iconBadge("text.bubble")
+          Text(t("悬浮智能助手"))
+            .font(.body)
+            .foregroundStyle(.primary)
+          Spacer(minLength: 8)
+          Toggle(
+            "",
+            isOn: Binding(
+              get: { petStore.canShowFloatingAssistant && showFloatingAssistant },
+              set: { next in
+                guard petStore.canShowFloatingAssistant else { return }
+                showFloatingAssistant = next
+              }
+            )
+          )
           .labelsHidden()
           .tint(appearance.accentColor)
           .frame(minHeight: 44)
           .accessibilityLabel(t("悬浮智能助手"))
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: 56)
+        .accessibilityIdentifier("native-settings-hub-floating-assistant")
       }
-      .padding(.horizontal, 16)
-      .padding(.vertical, 12)
-      .frame(minHeight: 56)
-      .accessibilityIdentifier("native-settings-hub-floating-assistant")
     }
   }
 
@@ -469,6 +540,13 @@ struct NativeSettingsHubPage: View {
   private var accountAndServerSection: some View {
     let host = session.instance.address.url.host ?? session.instance.address.url.absoluteString
     return settingsGroup(t("服务与账号")) {
+      if NativePasskeyAuthenticator.isAvailable {
+        navRow(
+          title: t("通行密钥"), subtitle: t("管理当前账号的登录密钥"), symbol: "key",
+          id: "native-settings-passkeys"
+        ) { showsPasskeySettings = true }
+        settingsRowDivider
+      }
       navRow(
         title: t("切换服务"), subtitle: host, symbol: "arrow.left.arrow.right.circle",
         id: "native-v2-switch"
@@ -3554,7 +3632,8 @@ private struct NativeMediaServerAccountBindSheet: View {
     if isPlex && usePlexToken {
       return !plexToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    return !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+    let hasUsername = !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return isPlex ? (hasUsername && !password.isEmpty) : hasUsername
   }
 
   var body: some View {

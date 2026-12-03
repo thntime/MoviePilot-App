@@ -1060,6 +1060,10 @@ private struct NativePluginStorePage: View {
   @State private var marketHasMore = true
   @State private var isLoadingMore = false
   @State private var searchText = ""
+  @State private var selectedAuthors: Set<String> = []
+  @State private var selectedLabels: Set<String> = []
+  @State private var selectedRepositories: Set<String> = []
+  @State private var activeSessionScope: NativeSessionScope?
   @State private var isLoading = true
   @State private var loadFailed = false
   @State private var reloadToken = 0
@@ -1092,6 +1096,9 @@ private struct NativePluginStorePage: View {
               }
             }
           }
+          if !marketPlugins.isEmpty {
+            facetFilters
+          }
           if isLoading && marketPlugins.isEmpty {
             NativeCardListSkeletonView(count: 5, style: .pluginCard)
               .transition(.opacity)
@@ -1109,7 +1116,14 @@ private struct NativePluginStorePage: View {
                 Image(systemName: "storefront")
                   .font(.largeTitle)
                   .foregroundStyle(.secondary)
-                Text("暂无匹配的市场插件").font(.headline)
+                Text(hasSelectedFacets ? "没有符合所选筛选条件的插件" : "暂无匹配的市场插件")
+                  .font(.headline)
+                if hasSelectedFacets {
+                  Button("清除全部筛选", action: clearAllFacets)
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(NativeTheme.brand)
+                }
               }
               .frame(maxWidth: .infinity, minHeight: 160)
             }
@@ -1258,24 +1272,167 @@ private struct NativePluginStorePage: View {
       }
     }
     .task(id: reloadToken) {
+      resetFacetsForSessionIfNeeded()
       await load(forceMarket: false, forceRefresh: reloadToken > 0)
     }
+    .onChange(of: session.scope) { _ in
+      resetFacetsForSessionIfNeeded()
+    }
+  }
+
+  /// 作者、标签与仓库选项来自完整市场快照，避免受当前筛选列表影响。
+  private var facetItems: [PluginMarketFacetItem] {
+    marketPlugins.map {
+      PluginMarketFacetItem(
+        id: $0.id, author: $0.author, labels: $0.labels, repositoryURL: $0.repoURL)
+    }
+  }
+
+  private var facetOptions: PluginMarketFacetOptions {
+    PluginMarketFacetOptions.make(from: facetItems)
+  }
+
+  private var facetMatchedIndices: Set<Int> {
+    PluginMarketFacetOptions.matchingIndices(
+      in: facetItems, authors: selectedAuthors, labels: selectedLabels,
+      repositories: selectedRepositories)
+  }
+
+  /// 筛选胶囊单行横滑，清除图标固定在尾部，避免窄屏或大字号时被挤出可视区域。
+  private var facetFilters: some View {
+    HStack(spacing: 6) {
+      ScrollView(.horizontal) {
+        HStack(spacing: 8) {
+          facetMenu(title: "作者", values: facetOptions.authors, selection: $selectedAuthors)
+          facetMenu(title: "标签", values: facetOptions.labels, selection: $selectedLabels)
+          facetMenu(
+            title: "仓库", values: facetOptions.repositories, selection: $selectedRepositories,
+            displayValue: PluginMarketFacetOptions.repositoryTitle(for:))
+        }
+        .frame(minHeight: 44)
+        .padding(.vertical, 2)
+      }
+      .scrollIndicators(.hidden)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      if hasSelectedFacets {
+        Button(action: clearAllFacets) {
+          Image(systemName: "xmark")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(NativeTheme.brand)
+            .frame(width: 34, height: 34)
+            .background(NativeTheme.brand.opacity(0.13), in: Circle())
+            .overlay(Circle().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.7))
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("清除全部市场筛选")
+        .accessibilityIdentifier("native-market-clear-filters")
+      }
+    }
+    .accessibilityIdentifier("native-market-facet-filters")
+  }
+
+  /// 单个多选筛选胶囊，菜单选项使用原生 Toggle。
+  private func facetMenu(
+    title: String,
+    values: [String],
+    selection: Binding<Set<String>>,
+    displayValue: @escaping (String) -> String = { $0 }
+  ) -> some View {
+    let selectedCount = selection.wrappedValue.count
+    return Menu {
+      Section(title) {
+        ForEach(values, id: \.self) { value in
+          facetToggle(value: value, selection: selection, displayValue: displayValue)
+        }
+      }
+      if selectedCount > 0 {
+        Button {
+          selection.wrappedValue.removeAll()
+        } label: {
+          Label("清除\(title)筛选", systemImage: "xmark.circle")
+        }
+      }
+    } label: {
+      HStack(spacing: 5) {
+        Text(selectedCount == 0 ? title : "\(title) \(selectedCount)")
+        Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
+      }
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(selectedCount == 0 ? Color.primary : NativeTheme.brand)
+      .padding(.horizontal, 12)
+      .frame(minHeight: 34)
+      .background(
+        selectedCount == 0 ? Color.primary.opacity(0.055) : NativeTheme.brand.opacity(0.13),
+        in: Capsule())
+      .overlay(Capsule().strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.7))
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("\(title)筛选，已选\(selectedCount)项")
+  }
+
+  /// 新系统保持菜单展开连续多选，iOS 16.0–16.3 保留默认菜单行为。
+  @ViewBuilder
+  private func facetToggle(
+    value: String, selection: Binding<Set<String>>, displayValue: @escaping (String) -> String
+  ) -> some View {
+    let toggle = Toggle(isOn: Binding(
+      get: { selection.wrappedValue.contains(value) },
+      set: { isSelected in
+        if isSelected { selection.wrappedValue.insert(value) }
+        else { selection.wrappedValue.remove(value) }
+      }
+    )) { Text(displayValue(value)) }
+    if #available(iOS 16.4, *) {
+      toggle.menuActionDismissBehavior(.disabled)
+    } else {
+      toggle
+    }
+  }
+
+  private var hasSelectedFacets: Bool {
+    !selectedAuthors.isEmpty || !selectedLabels.isEmpty || !selectedRepositories.isEmpty
+  }
+
+  private func clearAllFacets() {
+    selectedAuthors.removeAll()
+    selectedLabels.removeAll()
+    selectedRepositories.removeAll()
+  }
+
+  private func reconcileFacetSelections() {
+    let retained = facetOptions.retainingSelections(
+      authors: selectedAuthors, labels: selectedLabels, repositories: selectedRepositories)
+    selectedAuthors = retained.authors
+    selectedLabels = retained.labels
+    selectedRepositories = retained.repositories
+  }
+
+  private func resetFacetsForSessionIfNeeded() {
+    guard activeSessionScope != session.scope else { return }
+    activeSessionScope = session.scope
+    clearAllFacets()
   }
 
   private var filteredItems: [NativeMarketPluginRecord] {
     let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let matched = marketPlugins.filter { plugin in
+    let matchedFacetIndices = facetMatchedIndices
+    let matched = marketPlugins.enumerated().compactMap { index, plugin -> NativeMarketPluginRecord? in
+      guard matchedFacetIndices.contains(index) else { return nil }
       switch marketFilter {
       case .all: break
-      case .updatable: guard plugin.hasUpdate else { return false }
-      case .notInstalled: guard !plugin.installed else { return false }
+      case .updatable: guard plugin.hasUpdate else { return nil }
+      case .notInstalled: guard !plugin.installed else { return nil }
       }
-      guard !trimmed.isEmpty else { return true }
-      return plugin.displayName.lowercased().contains(trimmed)
+      guard !trimmed.isEmpty else { return plugin }
+      guard plugin.displayName.lowercased().contains(trimmed)
         || plugin.id.lowercased().contains(trimmed)
         || plugin.summary.lowercased().contains(trimmed)
         || plugin.author.lowercased().contains(trimmed)
         || plugin.labels.contains(where: { $0.lowercased().contains(trimmed) })
+      else { return nil }
+      return plugin
     }
     switch sortMode {
     case .defaultOrder: return matched
@@ -1323,6 +1480,7 @@ private struct NativePluginStorePage: View {
         cacheKey, session: session)
     {
       marketPlugins = cached
+      reconcileFacetSelections()
       marketHasMore = false
       isLoading = false
       loadFailed = false
@@ -1351,6 +1509,7 @@ private struct NativePluginStorePage: View {
       ).value
       let valid = loaded.filter { !$0.id.isEmpty }
       marketPlugins = valid
+      reconcileFacetSelections()
       marketHasMore = false
       NativePageDataCache.shared.set(valid, for: cacheKey, session: session)
       Task { await loadStatsAndRatings(ids: valid.map(\.id)) }
@@ -1464,145 +1623,183 @@ private struct NativePluginCardSurface: View {
     let accent = resolvedAccentColor
     let cardShape = RoundedRectangle(cornerRadius: 20, style: .continuous)
 
-    return CinematicPanel(padding: 0, cornerRadius: 20, style: .subtle) {
-      VStack(alignment: .leading, spacing: 0) {
-        VStack(alignment: .leading, spacing: 8) {
-          HStack(alignment: .center, spacing: 6) {
-            if isInstalledContext {
-              Circle()
-                .fill(isInactive ? Color.secondary.opacity(0.42) : NativeTheme.success)
-                .frame(width: 7, height: 7)
-            }
-            Text(plugin.displayName)
-              .font(.headline.weight(.semibold))
-              .foregroundStyle(isInactive ? Color.secondary : Color.primary)
-              .lineLimit(1)
-            if plugin.isInstance {
-              Text("分身")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(NativeTheme.info)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 1.5)
-                .background { Capsule().fill(NativeTheme.info.opacity(0.14)) }
-            }
-            if !plugin.version.isEmpty {
-              Text("v\(plugin.version)")
-                .font(.caption2.monospacedDigit().weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 6.5)
-                .padding(.vertical, 2)
-                .background {
-                  Capsule()
-                    .fill(Color.primary.opacity(isDark ? 0.08 : 0.05))
-                    .overlay {
-                      Capsule().strokeBorder(
-                        Color.primary.opacity(isDark ? 0.14 : 0.10), lineWidth: 0.5)
-                    }
-                }
-                .lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            if isMutating {
-              ProgressView().controlSize(.mini).tint(.primary)
-            } else {
-              statusBadge
-            }
+    let cardInner = VStack(alignment: .leading, spacing: 0) {
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(alignment: .center, spacing: 6) {
+          if isInstalledContext {
+            Circle()
+              .fill(isInactive ? Color.secondary.opacity(0.42) : NativeTheme.success)
+              .frame(width: 7, height: 7)
           }
-
-          HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-              if !plugin.summary.isEmpty {
-                Text(plugin.summary)
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-                  .lineLimit(3)
-                  .fixedSize(horizontal: false, vertical: true)
-              }
-              if !isInstalledContext && !plugin.labels.isEmpty {
-                HStack(spacing: 5) {
-                  ForEach(plugin.labels.prefix(3), id: \.self) { label in
-                    Text(label)
-                      .font(.caption2.weight(.medium))
-                      .foregroundStyle(accent)
-                      .padding(.horizontal, 6.5)
-                      .padding(.vertical, 2)
-                      .background {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                          .fill(accent.opacity(isDark ? 0.18 : 0.12))
-                      }
-                      .lineLimit(1)
-                  }
-                }
-              }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            NativePluginIconView(
-              session: session,
-              iconReference: plugin.pluginIcon,
-              size: 46,
-              cornerRadius: 12,
-              inactive: isInactive,
-              onAccentResolved: { resolved in
-                if extractedAccent != resolved {
-                  extractedAccent = resolved
-                }
-              })
+          Text(plugin.displayName)
+            .font(.headline.weight(.semibold))
+            .foregroundStyle(isInactive ? Color.secondary : Color.primary)
+            .lineLimit(1)
+          if plugin.isInstance {
+            Text("分身")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(NativeTheme.info)
+              .padding(.horizontal, 5.5)
+              .padding(.vertical, 1.5)
+              .background { Capsule().fill(NativeTheme.info.opacity(0.14)) }
           }
-        }
-        .padding(.horizontal, 14)
-        .padding(.top, 13)
-        .padding(.bottom, 11)
-        .background {
-          NativePluginBannerBackground(accent: accent, isInactive: isInactive)
-        }
-        .animation(.easeInOut(duration: 0.22), value: effectiveAccentRGB)
-
-        Divider().overlay(isDark ? Color.white.opacity(0.08) : NativeTheme.divider)
-
-        HStack(spacing: 8) {
-          HStack(spacing: 6) {
-            NativePluginAuthorAvatarView(
-              authorURL: plugin.authorURL,
-              authorName: plugin.author,
-              size: 20)
-            Text(Self.formatAuthorDisplay(plugin.author))
-              .font(.caption.weight(.medium))
+          if !plugin.version.isEmpty {
+            Text("v\(plugin.version)")
+              .font(.caption2.monospacedDigit().weight(.medium))
               .foregroundStyle(.secondary)
+              .padding(.horizontal, 6.5)
+              .padding(.vertical, 2)
+              .background {
+                Capsule()
+                  .fill(Color.primary.opacity(isDark ? 0.08 : 0.05))
+                  .overlay {
+                    Capsule().strokeBorder(
+                      Color.primary.opacity(isDark ? 0.14 : 0.10), lineWidth: 0.5)
+                  }
+              }
               .lineLimit(1)
           }
-          Spacer(minLength: 8)
-          if downloads > 0 {
-            HStack(spacing: 3) {
-              Image(systemName: "arrow.down.circle")
-                .font(.system(size: 11, weight: .medium))
-              Text(Self.formatInstallCount(downloads))
-                .font(.caption2.monospacedDigit().weight(.medium))
-            }
-            .foregroundStyle(.secondary)
-          }
-          if effectiveRating > 0 {
-            HStack(spacing: 2.5) {
-              Image(systemName: "star.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(NativeTheme.warning)
-              Text(String(format: "%.1f", effectiveRating))
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.primary.opacity(0.88))
-            }
+          Spacer(minLength: 4)
+          if isMutating {
+            ProgressView().controlSize(.mini).tint(.primary)
+          } else {
+            statusBadge
           }
         }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 38)
-        .background(isDark ? Color.black.opacity(0.16) : Color.black.opacity(0.025))
+
+        HStack(alignment: .center, spacing: 12) {
+          VStack(alignment: .leading, spacing: 6) {
+            if !plugin.summary.isEmpty {
+              Text(plugin.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            if !isInstalledContext && !plugin.labels.isEmpty {
+              HStack(spacing: 5) {
+                ForEach(plugin.labels.prefix(3), id: \.self) { label in
+                  Text(label)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(
+                      isDark ? Color.white.opacity(0.90) : Color.primary.opacity(0.82)
+                    )
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background {
+                      RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.06))
+                        .overlay {
+                          RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                              isDark ? Color.white.opacity(0.20) : Color.black.opacity(0.10),
+                              lineWidth: 0.5)
+                        }
+                    }
+                    .lineLimit(1)
+                }
+              }
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+
+          NativePluginIconView(
+            session: session,
+            iconReference: plugin.pluginIcon,
+            size: 46,
+            cornerRadius: 12,
+            inactive: isInactive,
+            onAccentResolved: { resolved in
+              if extractedAccent != resolved {
+                extractedAccent = resolved
+              }
+            })
+        }
       }
+      .padding(.horizontal, 14)
+      .padding(.top, 13)
+      .padding(.bottom, 11)
+      .background {
+        NativePluginBannerBackground(accent: accent, isInactive: isInactive)
+      }
+      .animation(.easeInOut(duration: 0.22), value: effectiveAccentRGB)
+
+      Divider().overlay(isDark ? Color.white.opacity(0.06) : NativeTheme.divider)
+
+      HStack(spacing: 8) {
+        HStack(spacing: 6) {
+          NativePluginAuthorAvatarView(
+            authorURL: plugin.authorURL,
+            authorName: plugin.author,
+            size: 20)
+          Text(Self.formatAuthorDisplay(plugin.author))
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        Spacer(minLength: 8)
+        if downloads > 0 {
+          HStack(spacing: 3) {
+            Image(systemName: "arrow.down.circle")
+              .font(.system(size: 11, weight: .medium))
+            Text(Self.formatInstallCount(downloads))
+              .font(.caption2.monospacedDigit().weight(.medium))
+          }
+          .foregroundStyle(.secondary)
+        }
+        if effectiveRating > 0 {
+          HStack(spacing: 2.5) {
+            Image(systemName: "star.fill")
+              .font(.system(size: 10))
+              .foregroundStyle(NativeTheme.warning)
+            Text(String(format: "%.1f", effectiveRating))
+              .font(.caption2.monospacedDigit().weight(.semibold))
+              .foregroundStyle(.primary.opacity(0.88))
+          }
+        }
+      }
+      .padding(.horizontal, 14)
+      .frame(minHeight: 38)
+      .background(isDark ? Color.black.opacity(0.06) : Color.black.opacity(0.025))
     }
-    .overlay {
-      cardShape.strokeBorder(
-        accent.opacity(isDark ? (isInactive ? 0.10 : 0.22) : (isInactive ? 0.08 : 0.18)),
-        lineWidth: 0.75
-      )
-      .allowsHitTesting(false)
+
+    return Group {
+      if isDark {
+        // 深色采用原生磨砂玻璃平面卡面（.ultraThinMaterial + 极细平边，零斜向高光、零投影立体感）
+        cardInner
+          .background {
+            ZStack {
+              cardShape.fill(.ultraThinMaterial)
+              cardShape.fill(Color.white.opacity(appearance.pureBlackDark ? 0.03 : 0.055))
+            }
+          }
+          .clipShape(cardShape)
+          .overlay {
+            cardShape.strokeBorder(
+              Color.white.opacity(0.14),
+              lineWidth: 0.75
+            )
+            .allowsHitTesting(false)
+          }
+          .overlay {
+            cardShape.strokeBorder(
+              accent.opacity(isInactive ? 0.12 : 0.22),
+              lineWidth: 0.75
+            )
+            .allowsHitTesting(false)
+          }
+      } else {
+        CinematicPanel(padding: 0, cornerRadius: 20, style: .subtle) {
+          cardInner
+        }
+        .overlay {
+          cardShape.strokeBorder(
+            accent.opacity(isInactive ? 0.08 : 0.18),
+            lineWidth: 0.75
+          )
+          .allowsHitTesting(false)
+        }
+      }
     }
     .contentShape(cardShape)
   }

@@ -23,6 +23,172 @@ import org.junit.Test
 
 /** 在真实 Repository、OkHttp 和 Rust 内核边界回归实例隔离与当前后端合同。 */
 class NativeApiRegressionTest {
+    /** 构造只绑定当前回环实例的公开选项；系统私钥和真实账号均不参与。 */
+    private fun nativePasskeyOptions(instance: String): String {
+        val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
+        val challenge = "MPN1\u0000".toByteArray() + java.security.MessageDigest.getInstance("SHA-256")
+            .digest(instance.trimEnd('/').toByteArray()) + ByteArray(32) { 7 }
+        return """{"success":true,"data":{"transaction_token":"${encoder.encodeToString(ByteArray(32) { 9 })}","options":{"rpId":"movie-pilot.org","userVerification":"required","challenge":"${encoder.encodeToString(challenge)}","allowCredentials":[{"type":"public-key","id":"bG9jYWw"}]}}}"""
+    }
+
+    /** 旧管理弹窗在同实例重登、换账号或切换实例后均不得发送任何凭据请求。 */
+    @Test fun nativePasskeyManagementCannotRebindToAnotherSession() = runBlocking {
+        for ((nextInstance, nextAccount) in listOf("a" to 7, "a" to 8, "b" to 7)) {
+            ApiFixture().use { api ->
+                val passkeyRequests = CopyOnWriteArrayList<String>()
+                api.route = { exchange ->
+                    if (exchange.requestURI.path.contains("/mfa/passkey/")) passkeyRequests += exchange.requestURI.path
+                    exchange.reply(404, "{}")
+                }
+                val repo = repository(); api.login(repo, "a")
+                val management = NativePasskeyManagement(repo)
+                assertTrue(management.isCurrent)
+                repo.logout(); api.login(repo, nextInstance, nextAccount)
+                var systemCalls = 0
+                assertFalse(management.isCurrent)
+                assertFalse(management.available())
+                assertTrue(runCatching { management.list() }.isFailure)
+                assertTrue(runCatching { management.confirmInstance() }.isFailure)
+                assertTrue(runCatching { management.delete(1, "synthetic-only") }.isFailure)
+                assertTrue(runCatching {
+                    management.register("synthetic") { systemCalls += 1; "{}" }
+                }.isFailure)
+                assertEquals(0, systemCalls)
+                assertTrue(passkeyRequests.isEmpty())
+            }
+        }
+    }
+
+    /** 管理员启用当前入口只提交打开管理器时的已认证实例地址。 */
+    @Test fun nativePasskeyInstanceConfirmationUsesAuthenticatedInstance() = runBlocking {
+        ApiFixture().use { api ->
+            val bodies = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/native/instance")) {
+                    assertEquals("POST", exchange.requestMethod)
+                    bodies += exchange.requestBody.bufferedReader().readText()
+                    exchange.reply(200, """{"success":true,"data":{"available":true}}""")
+                } else exchange.reply(404, "{}")
+            }
+            val repo = repository(); api.login(repo, "a")
+            val management = NativePasskeyManagement(repo)
+            assertTrue(management.canConfigureInstance)
+            management.confirmInstance()
+            val body = kotlinx.serialization.json.Json.parseToJsonElement(bodies.single()).jsonObject
+            assertEquals("android", body["platform"]?.jsonPrimitive?.content)
+            assertEquals("${api.base}/a", body["instance_url"]?.jsonPrimitive?.content)
+        }
+    }
+
+    /** 原生通行密钥探测携带当前实例地址，并准确映射缺域名、地址不匹配与旧后端 404 原因。 */
+    @Test fun nativePasskeyAvailabilityMapsDiagnosticReasons() = runBlocking {
+        ApiFixture().use { api ->
+            var statusCode = 200
+            var payload = """{"success":true,"data":{"available":false,"enabled":false,"reason":"instance_url_not_configured"}}"""
+            var capturedQuery: String? = null
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/native/status")) {
+                    capturedQuery = exchange.requestURI.query
+                    exchange.reply(statusCode, payload)
+                } else {
+                    exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository(); api.login(repo, "a")
+            val management = NativePasskeyManagement(repo)
+
+            val missing = management.availability()
+            assertEquals(NativePasskeyAvailability(false, NativePasskeyUnavailableReason.INSTANCE_URL_NOT_CONFIGURED), missing)
+            assertTrue(capturedQuery.orEmpty().contains("platform=android"))
+            assertTrue(capturedQuery.orEmpty().contains("instance_url="))
+
+            payload = """{"success":true,"data":{"available":false,"enabled":false,"reason":"instance_url_mismatch"}}"""
+            assertEquals(NativePasskeyAvailability(false, NativePasskeyUnavailableReason.INSTANCE_URL_MISMATCH), management.availability())
+
+            statusCode = 404
+            payload = "{}"
+            assertEquals(NativePasskeyAvailability(false, NativePasskeyUnavailableReason.BACKEND_OUTDATED), management.availability())
+        }
+    }
+
+    /** 原生登录直接提交当前实例，current 验证成功后才激活会话。 */
+    @Test fun nativePasskeyLoginActivatesOnlyVerifiedIdentity() = runBlocking {
+        ApiFixture().use { api ->
+            val paths = CopyOnWriteArrayList<String>()
+            api.currentUser = { it.reply(200, """{"id":7,"name":"member-7","is_active":true,"is_superuser":false,"permissions":{}}""") }
+            api.route = { exchange ->
+                paths += exchange.requestURI.path
+                when {
+                    exchange.requestURI.path.endsWith("/native/authenticate/start") -> {
+                        val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                        assertTrue(body.contains("${api.base}/a"))
+                        exchange.reply(200, nativePasskeyOptions("${api.base}/a"))
+                    }
+                    exchange.requestURI.path.endsWith("/native/authenticate/finish") -> exchange.reply(200,
+                        """{"access_token":"synthetic-native","user_id":7,"user_name":"member-7","super_user":true,"permissions":{}}""")
+                    else -> exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository(); api.login(repo, "a"); repo.logout()
+            var systemCalls = 0
+            val result = repo.loginWithNativePasskey("${api.base}/a") { options ->
+                systemCalls += 1
+                assertTrue(options.contains("movie-pilot.org"))
+                """{"type":"public-key","id":"local"}"""
+            }
+            assertTrue(result is LoginOutcome.Success)
+            assertEquals(1, systemCalls)
+            val auth = repo.session.value as SessionState.Authenticated
+            assertEquals("synthetic-native", auth.token)
+            assertFalse(auth.identity.isSuperuser)
+            assertEquals(1, paths.count { it.endsWith("/native/authenticate/finish") })
+            assertTrue(paths.none { it.contains("/passkey/authenticate/") })
+        }
+    }
+
+    /** 缺少活跃用户确认时保持未登录，也不重发一次性完成请求。 */
+    @Test fun nativePasskeyCannotActivateMissingCurrentIdentity() = runBlocking {
+        ApiFixture().use { api ->
+            var finished = 0
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/native/authenticate/start")) {
+                    exchange.reply(200, nativePasskeyOptions("${api.base}/a"))
+                } else if (exchange.requestURI.path.endsWith("/native/authenticate/finish")) {
+                    finished += 1
+                    exchange.reply(200, """{"access_token":"synthetic-native","user_id":7,"user_name":"member-7"}""")
+                } else exchange.reply(404, "{}")
+            }
+            val repo = repository(); api.login(repo, "a"); repo.logout()
+            val result = repo.loginWithNativePasskey("${api.base}/a") { """{"type":"public-key","id":"local"}""" }
+            assertTrue(result is LoginOutcome.Failure)
+            assertTrue(repo.session.value is SessionState.NeedsLogin)
+            assertEquals(1, finished)
+        }
+    }
+
+    /** 系统面板挂起时切换实例，旧回调不能提交 finish 或覆盖新会话。 */
+    @Test fun nativePasskeyLateSystemResultCannotCrossInstances() = runBlocking {
+        ApiFixture().use { api ->
+            var finished = 0
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/native/authenticate/start")) {
+                    exchange.reply(200, nativePasskeyOptions("${api.base}/a"))
+                } else {
+                    if (exchange.requestURI.path.endsWith("/native/authenticate/finish")) finished += 1
+                    exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository(); api.login(repo, "a"); repo.logout()
+            val result = repo.loginWithNativePasskey("${api.base}/a") {
+                api.login(repo, "b")
+                """{"type":"public-key","id":"local"}"""
+            }
+            assertTrue(result is LoginOutcome.Failure)
+            assertEquals(0, finished)
+            assertEquals("${api.base}/b", (repo.session.value as SessionState.Authenticated).serverUrl.trimEnd('/'))
+        }
+    }
+
     /** 跨源重定向不能携带任何实例凭据，包括自定义 Cloudflare 头和 Cookie。 */
     @Test fun redirectedImagesStripAllCredentials() {
         ApiFixture().use { target ->
@@ -1086,6 +1252,285 @@ class NativeApiRegressionTest {
             }
             repo.searchResources("测试")
             assertNull(repo.lastSearchError)
+        }
+    }
+
+    /** 继续观看单集入口补全同季分集队列并命中当前集索引；电影与单集季不返回队列。 */
+    @Test fun continueWatchingSiblingEpisodesResolveSeasonQueueForEpisodesOnly() = runBlocking {
+        ApiFixture().use { api ->
+            val repo = repository()
+            api.login(repo, "continue-queue")
+            var seasonRequests = 0
+            api.route = { exchange ->
+                val path = exchange.requestURI.path
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                when {
+                    path.endsWith("/mediaserver/detail") && query.contains("itemid=ep-2") -> exchange.reply(
+                        200,
+                        """{"item_id":"ep-2","server":"Home","server_type":"emby","item_type":"Episode","media_type":"电视剧","title":"第二集","series_id":"series-9","series_name":"测试剧","season_id":"season-1","season_number":1,"episode_number":2}""",
+                    )
+                    path.endsWith("/mediaserver/detail") && query.contains("itemid=movie-1") -> exchange.reply(
+                        200,
+                        """{"item_id":"movie-1","server":"Home","server_type":"emby","item_type":"Movie","media_type":"电影","title":"测试电影"}""",
+                    )
+                    path.endsWith("/mediaserver/detail") && query.contains("itemid=solo-ep") -> exchange.reply(
+                        200,
+                        """{"item_id":"solo-ep","server":"Home","server_type":"emby","item_type":"Episode","media_type":"电视剧","title":"仅一集","series_id":"series-solo","season_id":"season-solo","season_number":1,"episode_number":1}""",
+                    )
+                    path.endsWith("/mediaserver/season-episodes") && query.contains("itemid=series-9") -> {
+                        seasonRequests++
+                        exchange.reply(
+                            200,
+                            """[
+                                {"item_id":"ep-1","server":"Home","item_type":"Episode","title":"第一集","season_number":1,"episode_number":1},
+                                {"item_id":"ep-2","server":"Home","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2},
+                                {"item_id":"ep-3","server":"Home","item_type":"Episode","title":"第三集","season_number":1,"episode_number":3}
+                            ]""",
+                        )
+                    }
+                    path.endsWith("/mediaserver/season-episodes") && query.contains("itemid=series-solo") -> {
+                        seasonRequests++
+                        exchange.reply(
+                            200,
+                            """[{"item_id":"solo-ep","server":"Home","item_type":"Episode","title":"仅一集","season_number":1,"episode_number":1}]""",
+                        )
+                    }
+                    else -> exchange.reply(404, "{}")
+                }
+            }
+
+            val resolved = repo.fetchSiblingEpisodesForPlayback("ep-2", "Home")
+            assertNotNull(resolved)
+            assertEquals("series-9", resolved!!.first.seriesId)
+            assertEquals(3, resolved.second.size)
+            assertEquals(1, resolved.third)
+            assertEquals(1, seasonRequests)
+
+            assertEquals(null, repo.fetchSiblingEpisodesForPlayback("movie-1", "Home"))
+            assertEquals(1, seasonRequests)
+
+            assertEquals(null, repo.fetchSiblingEpisodesForPlayback("solo-ep", "Home"))
+            assertEquals(2, seasonRequests)
+        }
+    }
+
+    /** 触发单条订阅搜索须调用 `POST /api/v1/subscribe/search/{id}` 并区分新排程、进行中与业务失败提示。 */
+    @Test fun searchSubscriptionTriggersSingleSubscribeSearchAndReportsStatus() = runBlocking {
+        ApiFixture().use { api ->
+            val repo = repository()
+            api.login(repo, "sub-search")
+            var mode = "scheduled"
+            api.route = { exchange ->
+                assertEquals("POST", exchange.requestMethod)
+                assertTrue(exchange.requestURI.path.endsWith("/subscribe/search/88"))
+                when (mode) {
+                    "scheduled" -> exchange.reply(
+                        200,
+                        """{"success":true,"message":"已安排搜索，很快开始","data":{"queued_count":1,"ongoing_count":0,"single":true}}""",
+                    )
+                    "running" -> exchange.reply(
+                        200,
+                        """{"success":true,"message":"这个订阅已经在搜索中，请稍候","data":{"queued_count":0,"ongoing_count":1,"single":true}}""",
+                    )
+                    else -> exchange.reply(
+                        200,
+                        """{"success":false,"message":"订阅不存在"}""",
+                    )
+                }
+            }
+
+            val (ok1, msg1) = repo.searchSubscription(88, "三体")
+            assertTrue(ok1)
+            assertEquals("三体 已安排搜索，很快开始", msg1)
+
+            mode = "running"
+            val (ok2, msg2) = repo.searchSubscription(88, "三体")
+            assertTrue(ok2)
+            assertEquals("三体 已经在搜索中，请稍候", msg2)
+
+            mode = "missing"
+            val (ok3, msg3) = repo.searchSubscription(88, "三体")
+            assertEquals(false, ok3)
+            assertEquals("订阅不存在", msg3)
+        }
+    }
+
+    /** 新旧存储目录都走公开脱敏选项，保留顺序、大小写身份和动态提供方。 */
+    @Test fun storageOptionsUsePublicCatalogAndPreserveLegacyFirstMatch() = runBlocking {
+        ApiFixture().use { api ->
+            var payload = """[{"id":"account-SMB-a","type":"smb","name":"家庭"},{"id":"account-SMB-A","type":"smb","name":"工作"},{"id":"plugin-a","type":"dynamic","name":"插件"}]"""
+            val paths = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                paths += exchange.requestURI.path
+                if (exchange.requestURI.path.endsWith("/storage/options")) {
+                    assertEquals("GET", exchange.requestMethod)
+                    assertNotNull(exchange.requestHeaders.keys.firstOrNull { it.equals("Authorization", true) })
+                    exchange.reply(200, payload)
+                } else exchange.reply(403, "{}")
+            }
+            val repo = repository(); api.login(repo, "a")
+            val current = repo.fetchStorages()
+            assertEquals(listOf("account-SMB-a", "account-SMB-A", "plugin-a"), current.map { it.reference })
+            assertEquals("account-SMB-a", StorageIdentity.resolve(current, "smb"))
+            assertEquals("工作", StorageIdentity.find(current, "account-SMB-A")?.name)
+            payload = """{"success":true,"data":[{"type":"smb","name":"旧 SMB"},{"type":"local","name":"本地"}]}"""
+            val old = repo.fetchStorages()
+            assertEquals(listOf("smb", "local"), old.map { it.reference })
+            assertEquals("smb", StorageIdentity.resolve(old, "smb"))
+            assertEquals(2, paths.size)
+            assertTrue(paths.all { it.endsWith("/storage/options") })
+        }
+    }
+
+    /** 真实 HTTP 浏览与手动整理完整转发同路径账号的原始 fileid、扩展数据和大整数。 */
+    @Test fun storageFilesKeepRemoteIdentityThroughBrowseAndTransfer() = runBlocking {
+        ApiFixture().use { api ->
+            val bodies = CopyOnWriteArrayList<kotlinx.serialization.json.JsonObject>()
+            api.route = { exchange ->
+                val body = kotlinx.serialization.json.Json.parseToJsonElement(exchange.requestBody.bufferedReader().readText()).jsonObject
+                bodies += body
+                when {
+                    exchange.requestURI.path.endsWith("/storage/list") -> {
+                        assertEquals("POST", exchange.requestMethod)
+                        val storage = body["storage"]!!.jsonPrimitive.content
+                        exchange.reply(200, """[{"storage":"$storage","type":"dir","path":"/media/","name":"media","fileid":"same-folder","parent_fileid":"root","size":9007199254740993,"drive_id":"$storage-drive","extra":{"keep":true}}]""")
+                    }
+                    exchange.requestURI.path.endsWith("/transfer/manual") -> exchange.reply(200, """{"success":true,"message":"accepted"}""")
+                    else -> exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository(); api.login(repo, "a")
+            val a = repo.fetchFiles("account-SMB-a").single()
+            val b = repo.fetchFiles("account-SMB-A").single()
+            assertEquals(9007199254740993L, a.size)
+            assertEquals("same-folder", a.fileId)
+            assertEquals("root", b.parentFileId)
+            repo.fetchFiles("account-SMB-A", b.path, b)
+            assertEquals(b.requestPayload(), bodies[2])
+            assertEquals("account-SMB-A-drive", bodies[2]["drive_id"]?.jsonPrimitive?.content)
+            val transfer = kotlinx.serialization.json.JsonObject(mapOf("fileitem" to a.requestPayload(), "target_storage" to kotlinx.serialization.json.JsonPrimitive("account-SMB-A")))
+            assertTrue(repo.executeManualTransfer(transfer.toString(), preview = true, background = false).first)
+            assertEquals(a.requestPayload(), bodies[3]["fileitem"])
+            assertEquals("account-SMB-a-drive", bodies[3]["fileitem"]?.jsonObject?.get("drive_id")?.jsonPrimitive?.content)
+            assertEquals("9007199254740993", bodies[3]["fileitem"]?.jsonObject?.get("size")?.jsonPrimitive?.content)
+        }
+    }
+
+    /** 编辑旧目录仅写入选定 ID，保留其扩展项和其他目录的原始内容。 */
+    @Test fun storageDirectoryEditsPreserveUnknownFieldsAndSiblingRecords() = runBlocking {
+        ApiFixture().use { api ->
+            val original = """[{"name":"旧目录","storage":"smb","library_storage":"smb","download_path":"/same","library_path":"/media","transfer_type":"copy","unknown":{"keep":true}},{"name":"其他目录","storage":"unknown-provider","extra":9007199254740993}]"""
+            var saved = ""
+            api.route = { exchange ->
+                assertTrue(exchange.requestURI.path.endsWith("/system/setting/Directories"))
+                if (exchange.requestMethod == "POST") {
+                    saved = exchange.requestBody.bufferedReader().readText()
+                    exchange.reply(200, """{"success":true}""")
+                } else exchange.reply(200, """{"success":true,"data":{"value":$original}}""")
+            }
+            val repo = repository(); api.login(repo, "a")
+            val old = repo.fetchDirectories().first()
+            assertTrue(repo.saveDirectory(old.copy(storage = "account-SMB-A", libraryStorage = "account-SMB-a"), originalName = old.name))
+            val before = kotlinx.serialization.json.Json.parseToJsonElement(original) as kotlinx.serialization.json.JsonArray
+            val after = kotlinx.serialization.json.Json.parseToJsonElement(saved) as kotlinx.serialization.json.JsonArray
+            assertEquals(before[1], after[1])
+            assertEquals(before[0].jsonObject["unknown"], after[0].jsonObject["unknown"])
+            assertEquals("account-SMB-A", after[0].jsonObject["storage"]?.jsonPrimitive?.content)
+            assertEquals("account-SMB-a", after[0].jsonObject["library_storage"]?.jsonPrimitive?.content)
+        }
+    }
+
+    /** 原生各播放入口共用的实际方法先固定旧类型首项，明确 ID 大小写及未知引用不回落。 */
+    @Test fun storagePlaybackFreezesTheCatalogBeforeTicketOrStrmDownload() = runBlocking {
+        ApiFixture().use { api ->
+            val bodies = CopyOnWriteArrayList<Pair<String, kotlinx.serialization.json.JsonObject>>()
+            var options = """[{"id":"account-SMB-a","type":"smb","name":"家庭"},{"id":"account-SMB-A","type":"smb","name":"工作"}]"""
+            api.route = { exchange ->
+                when {
+                    exchange.requestURI.path.endsWith("/storage/options") -> exchange.reply(200, options)
+                    exchange.requestURI.path.endsWith("/storage/download") || exchange.requestURI.path.endsWith("/mediaserver/stream-ticket") -> {
+                        val body = kotlinx.serialization.json.Json.parseToJsonElement(exchange.requestBody.bufferedReader().readText()).jsonObject
+                        bodies += exchange.requestURI.path to body
+                        options = """[{"id":"account-SMB-A","type":"smb","name":"工作"},{"id":"account-SMB-a","type":"smb","name":"家庭"}]"""
+                        val identity = (body["file"]?.jsonObject ?: body)["storage"]?.jsonPrimitive?.content
+                        if (identity == "deleted-ID") exchange.reply(422, "{}")
+                        else if (exchange.requestURI.path.endsWith("/storage/download")) exchange.reply(200, "https://synthetic.invalid/video.mp4")
+                        else exchange.reply(404, "{}")
+                    }
+                    else -> exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository(); api.login(repo, "a")
+            val directory = java.nio.file.Files.createTempDirectory("storage-playback-").toFile()
+            try {
+                for ((reference, expected) in listOf("smb" to "account-SMB-a", "account-SMB-A" to "account-SMB-A", "deleted-ID" to "deleted-ID")) {
+                    options = """[{"id":"account-SMB-a","type":"smb","name":"家庭"},{"id":"account-SMB-A","type":"smb","name":"工作"}]"""
+                    val destination = java.io.File(directory, "${java.util.UUID.randomUUID()}.strm")
+                    val resolved = repo.resolveStoragePlayback(reference, "/same.strm", destination)
+                    assertEquals(expected, bodies.last().second["storage"]?.jsonPrimitive?.content)
+                    if (reference == "deleted-ID") assertNull(resolved) else assertEquals("https://synthetic.invalid/video.mp4", resolved?.url)
+                    assertFalse(destination.exists())
+                }
+                options = """[{"id":"account-SMB-a","type":"smb","name":"家庭"}]"""
+                assertNull(repo.resolveStoragePlayback("smb", "/same.mkv", java.io.File(directory, "never-media.mkv")))
+                assertTrue(bodies.last().first.endsWith("/stream-ticket"))
+                assertEquals("account-SMB-a", bodies.last().second["file"]?.jsonObject?.get("storage")?.jsonPrimitive?.content)
+                options = "[]"
+                val before = bodies.size
+                assertNull(repo.resolveStoragePlayback("smb", "/same.strm", java.io.File(directory, "never.strm")))
+                assertEquals(before, bodies.size)
+            } finally {
+                directory.deleteRecursively()
+            }
+        }
+    }
+
+    /** 实例选项迟到时若 MoviePilot 服务会话已切换，不在新服务继续发送原存储请求。 */
+    @Test fun storagePlaybackRejectsCatalogFromAReplacedSession() = runBlocking {
+        ApiFixture().use { api ->
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val sideEffects = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/storage/options")) {
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    exchange.reply(200, """[{"id":"account-SMB-a","type":"smb","name":"家庭"}]""")
+                } else {
+                    sideEffects += exchange.requestURI.path
+                    exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository(); api.login(repo, "a")
+            val pending = async(kotlinx.coroutines.Dispatchers.Default) {
+                repo.resolveStoragePlayback("smb", "/same.strm", java.io.File(System.getProperty("java.io.tmpdir"), "unused-${java.util.UUID.randomUUID()}.strm"))
+            }
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                repo.logout(); api.login(repo, "b")
+            } finally {
+                release.countDown()
+            }
+            assertNull(pending.await())
+            assertTrue(sideEffects.isEmpty())
+        }
+    }
+
+    /** 实际下载接口完整提交两个账号的同路径预设，不能退化为相同裸路径。 */
+    @Test fun downloadPresetsSubmitTheExactInstanceUri() = runBlocking {
+        ApiFixture().use { api ->
+            val bodies = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                assertTrue(exchange.requestURI.path.endsWith("/download/add"))
+                bodies += kotlinx.serialization.json.Json.parseToJsonElement(exchange.requestBody.bufferedReader().readText()).jsonObject["save_path"]!!.jsonPrimitive.content
+                exchange.reply(200, """{"success":true}""")
+            }
+            val repo = repository(); api.login(repo, "a")
+            val catalog = listOf(StorageConfigDto("家庭", "smb", "account-SMB-a"), StorageConfigDto("工作", "smb", "account-SMB-A"))
+            for (storage in catalog) {
+                assertTrue(repo.addDownload(ResourceItemDto(), savePath = StorageIdentity.directoryUri(catalog, storage.reference, "/same")).first)
+            }
+            assertEquals(listOf("account-SMB-a:/same", "account-SMB-A:/same"), bodies.toList())
         }
     }
 

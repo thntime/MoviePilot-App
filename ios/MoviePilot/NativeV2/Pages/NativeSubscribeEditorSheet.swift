@@ -204,6 +204,9 @@ struct NativeSubscribeEditorSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
               }
+              if subscribeID != nil {
+                deleteSubscribeSection
+              }
             } else {
               if subscribeID != nil {
                 filesEntrySection
@@ -217,7 +220,7 @@ struct NativeSubscribeEditorSheet: View {
               scopeAndDeliverySection
               advancedRulesSection
               if subscribeID != nil {
-                deleteSection
+                deleteSubscribeSection
               }
             }
           }
@@ -322,6 +325,35 @@ struct NativeSubscribeEditorSheet: View {
       }
       .buttonStyle(.plain)
       .accessibilityIdentifier("native-subscribe-editor-open-files")
+    }
+  }
+
+  /// 表单底部独立危险操作卡片，避免与顶栏保存按钮挤在同一胶囊区域导致误触。
+  private var deleteSubscribeSection: some View {
+    CinematicPanel(padding: 0) {
+      Button(role: .destructive) {
+        showsDeleteConfirm = true
+      } label: {
+        HStack(spacing: 8) {
+          if isDeleting {
+            ProgressView()
+              .controlSize(.small)
+              .tint(NativeTheme.danger)
+          } else {
+            Image(systemName: "trash")
+              .font(.subheadline.weight(.semibold))
+          }
+          Text(isDeleting ? "正在取消订阅…" : "取消订阅")
+            .font(.subheadline.weight(.semibold))
+        }
+        .foregroundStyle(NativeTheme.danger)
+        .frame(maxWidth: .infinity, minHeight: 48)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(isDeleting)
+      .accessibilityLabel("删除此订阅")
+      .accessibilityIdentifier("native-subscribe-editor-delete")
     }
   }
 
@@ -849,25 +881,6 @@ struct NativeSubscribeEditorSheet: View {
       .accessibilityIdentifier("native-subscribe-editor-custom-words")
     }
     .padding(.horizontal, 16).padding(.vertical, 12)
-  }
-
-  private var deleteSection: some View {
-    CinematicPanel(padding: 0) {
-      Button(role: .destructive) {
-        showsDeleteConfirm = true
-      } label: {
-        HStack(spacing: 6) {
-          if isDeleting { ProgressView().controlSize(.small).tint(NativeTheme.danger) }
-          Text("取消此订阅")
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(NativeTheme.danger)
-        }
-        .frame(maxWidth: .infinity, minHeight: 46)
-      }
-      .buttonStyle(.plain)
-      .disabled(isDeleting)
-      .accessibilityIdentifier("native-subscribe-editor-delete")
-    }
   }
 
   // MARK: - 通用高对比分组表单控件

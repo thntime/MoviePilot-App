@@ -1,5 +1,7 @@
+import { NativePasskeyAuthenticator } from './NativePasskeyAuthenticator';
+import { NativePasskeyProtocol, NativePasskeyInfo, NativePasskeyAvailability } from './NativePasskeyProtocol';
 import { image } from '@kit.ImageKit';
-import { util } from '@kit.ArkTS';
+import { util, JSON as StorageJSON } from '@kit.ArkTS';
 import { PlaybackRouteCandidate, RustCoreBridge } from '../bridge/RustCoreBridge';
 import { NativeRcpTransport, NativeHttpResponse, SseEventChunk, ByteRangeFetchResult } from '../network/NativeRcpTransport';
 import { NativeHuksStore } from '../security/NativeHuksStore';
@@ -89,6 +91,56 @@ export interface MpMediaDetailBundle {
   seasons: MpSeasonInfo[];
 }
 
+/** 单类服务器更新状态（主程序或站点资源），由服务端后台检查维护。 */
+export interface MpSystemUpdateItem {
+  type: string;
+  state: string;
+  currentVersion: string;
+  version: string;
+  frontendVersion: string;
+  currentAuthVersion: string;
+  authVersion: string;
+  currentIndexerVersion: string;
+  indexerVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  checkedAt: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  error: string;
+  canUpdate: boolean;
+  canInstall: boolean;
+}
+
+/** 服务器更新动作的请求体。 */
+interface MpSystemUpdateTargetPayload {
+  target: string;
+}
+
+/** 服务器后台更新聚合状态，App 只读取服务端状态，不自行判断版本。 */
+export interface MpSystemUpdateStatus {
+  supportsBatchUpdate: boolean;
+  autoUpdate: boolean;
+  autoUpdateResource: boolean;
+  state: string;
+  currentVersion: string;
+  version: string;
+  frontendVersion: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  checkedAt: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  error: string;
+  canUpdate: boolean;
+  canInstall: boolean;
+  updates: MpSystemUpdateItem[];
+}
+
 export interface MpDashboardStats {
   movieCount: number;
   tvCount: number;
@@ -154,14 +206,27 @@ export interface MpWorkflowActionNode {
   id: string;
   name: string;
   type: string;
+  description?: string;
   posX: number;
   posY: number;
+  dataJson?: string;
+  timeout?: number;
+  failPolicy?: string;
 }
 
 export interface MpWorkflowFlowEdge {
   id: string;
   source: string;
   target: string;
+  animated?: boolean;
+  condition?: string;
+}
+
+export interface MpWorkflowActionDef {
+  type: string;
+  name: string;
+  description: string;
+  dataJson: string;
 }
 
 export interface MpWorkflowShareItem {
@@ -321,6 +386,7 @@ export interface MpDownloadTask {
   downloader: string;
 }
 
+/** 文件浏览保留远端定位数据与完整 JSON，界面数量字段不用于重建请求。 */
 export interface MpStorageFile {
   name: string;
   path: string;
@@ -329,6 +395,10 @@ export interface MpStorageFile {
   modifyTime?: number;
   extension: string;
   storage: string;
+  fileId?: string;
+  parentFileId?: string;
+  basename?: string;
+  rawJson?: string;
 }
 
 export interface MpTransferHistoryItem {
@@ -354,7 +424,10 @@ export interface MpWorkflowItem {
   name: string;
   description: string;
   timer: string;
+  triggerType?: string;
+  eventType?: string;
   state: string;
+  result?: string;
   runCount: number;
   actionCount: number;
   actions?: MpWorkflowActionNode[];
@@ -391,6 +464,25 @@ export interface MpUserItem {
   isActive: boolean;
   isSuperuser: boolean;
   avatar: string;
+  isOtp?: boolean;
+  permDiscovery?: boolean;
+  permSearch?: boolean;
+  permSubscribe?: boolean;
+  permManage?: boolean;
+  rawJson?: string;
+}
+
+export interface MpUserSavePayload {
+  id?: number;
+  name: string;
+  email: string;
+  password: string;
+  isActive: boolean;
+  isSuperuser: boolean;
+  permDiscovery: boolean;
+  permSearch: boolean;
+  permSubscribe: boolean;
+  permManage: boolean;
 }
 
 export interface MpMessageItem {
@@ -597,9 +689,77 @@ export interface MpDirectoryConfig {
   rawJson: string;
 }
 
+/** 脱敏存储选项；id 缺省时兼容旧后端的 type 引用。 */
 export interface MpStorageConfig {
   name: string;
   type: string;
+  id?: string;
+}
+
+/** 实例引用保持大小写，名称与提供方类型不参与新身份生成。 */
+export function storageReference(storage: MpStorageConfig): string {
+  return storage.id && storage.id.length > 0 ? storage.id : storage.type;
+}
+
+/** 精确 ID 优先；旧类型只返回配置顺序中的首项，未知引用不回落其他账号。 */
+export function findStorage(storages: MpStorageConfig[], reference: string): MpStorageConfig | undefined {
+  return storages.find((storage: MpStorageConfig) => storageReference(storage) === reference)
+    ?? storages.find((storage: MpStorageConfig) => storage.type === reference);
+}
+
+/** 在操作入口固定旧类型对应的实例，明确未知引用原样保留。 */
+export function resolveStorage(storages: MpStorageConfig[], reference: string): string {
+  const storage = findStorage(storages, reference);
+  return storage ? storageReference(storage) : reference;
+}
+
+/** 跨实例禁止链接整理，不能仅比较相同的提供方类型。 */
+export function storageAllowsLinks(storages: MpStorageConfig[], source: string, target: string): boolean {
+  return resolveStorage(storages, source) === resolveStorage(storages, target);
+}
+
+/** 下载路径携带固定实例前缀；已限定的旧前缀在入口解析，Windows 盘符保持为路径。 */
+export function storageDirectoryUri(storages: MpStorageConfig[], reference: string, path: string): string {
+  const match = /^([A-Za-z0-9][A-Za-z0-9_.-]*):([\s\S]*)$/.exec(path);
+  const qualified = match !== null && !/^[A-Za-z]$/.test(match[1]);
+  const identity = resolveStorage(storages, qualified ? match![1] : reference);
+  const value = qualified ? match![2] : path;
+  return identity === 'local' ? value : `${identity}:${value}`;
+}
+
+/** 使用 API 12 的大整数 JSON 解析，防止远端标识及扩展字段被 Number 舍入。 */
+function parseStorageJson(raw: string): Object | null {
+  try {
+    const options: StorageJSON.ParseOptions = { bigIntMode: StorageJSON.BigIntMode.PARSE_AS_BIGINT };
+    return StorageJSON.parse(raw, undefined, options);
+  } catch {
+    return null;
+  }
+}
+
+/** 完整复制原始文件项，仅替换已固定的账号引用；旧手工构造项使用已知字段兼容。 */
+export function storageFileRequestItem(file: MpStorageFile, reference: string): Record<string, Object> {
+  const original = asRec(parseStorageJson(file.rawJson ?? ''));
+  let item: Record<string, Object> = {};
+  if (original) { item = original; }
+  if (!original) {
+    item['storage'] = reference;
+    item['type'] = file.type;
+    item['path'] = file.path;
+    item['name'] = file.name;
+    item['extension'] = file.extension;
+    item['size'] = file.sizeBytes;
+    if (file.fileId !== undefined) { item['fileid'] = file.fileId; }
+    if (file.parentFileId !== undefined) { item['parent_fileid'] = file.parentFileId; }
+    if (file.basename !== undefined) { item['basename'] = file.basename; }
+  }
+  item['storage'] = reference;
+  return item;
+}
+
+/** 序列化含原始文件项的浏览/整理请求，保留 JSON 大整数数值而不是转换为字符串。 */
+export function stringifyStorageRequest(item: Record<string, Object>): string {
+  return StorageJSON.stringify(item);
 }
 
 export interface MpFilterRuleGroup {
@@ -622,6 +782,8 @@ export interface MpExternalSubtitle {
 export interface MpPlaybackChapter {
   startMs: number;
   title: string;
+  /** 章节缩略图地址；旧后端不返回时为空，界面回退为纯文字行。 */
+  imageUrl?: string;
 }
 
 /** 媒体播放流与鉴权头清单（严禁在 `contentUrl` 拼接 `?token=`，统一经 `headers` 同源携带 `Cookie` + `Authorization`）。 */
@@ -935,6 +1097,13 @@ export interface MpAgentPetDeclaration {
   pluginVersion: string;
   bubbles: string;
   randomActions: string[];
+}
+
+/** 描述后端 `/api/v1/system/global/user` 返回的 Agent 启用状态与默认形象策略。 */
+export interface MpAgentGlobalPolicy {
+  enabled: boolean;
+  hideEntry: boolean;
+  defaultPetId: string;
 }
 
 /** 描述当前用户在默认、内置与插件助手间的持久化选择。 */
@@ -1457,8 +1626,10 @@ export function formatSpeed(bytesPerSec: number): string {
  */
 export class MoviePilotRepository {
   private static instance: MoviePilotRepository | null = null;
+  private storagePlaybackSequence: number = 0;
   readonly transport: NativeRcpTransport = new NativeRcpTransport();
   private multiRatingsCache: Map<string, MpMediaRatingBadge[]> = new Map<string, MpMediaRatingBadge[]>();
+  private nativePasskeySessionGeneration: number = 0;
   baseUrl: string = '';
   token: string = '';
   userName: string = '';
@@ -1638,7 +1809,9 @@ export class MoviePilotRepository {
     }
   }
 
+  /** 以新代次激活实例账号，废弃所有旧原生认证与注册尝试。 */
   configure(baseUrl: string, token: string, userName: string, isSuperuser: boolean, avatar: string = ''): void {
+    this.nativePasskeySessionGeneration++;
     const normalizedBase = RustCoreBridge.normalizeServerAddress(baseUrl);
     const originChanged = normalizedBase !== this.baseUrl;
     this.baseUrl = normalizedBase;
@@ -1657,6 +1830,7 @@ export class MoviePilotRepository {
 
   /** 配置当前实例地址与自签名 HTTPS 证书策略。 */
   configureServer(baseUrl: string, allowSelfSigned: boolean = false): void {
+    this.nativePasskeySessionGeneration++;
     const normalizedBase = RustCoreBridge.normalizeServerAddress(baseUrl);
     const originChanged = normalizedBase !== this.baseUrl;
     this.baseUrl = normalizedBase;
@@ -1670,6 +1844,7 @@ export class MoviePilotRepository {
 
   /** 更新当前会话访问令牌。 */
   setAuthToken(token: string): void {
+    this.nativePasskeySessionGeneration++;
     this.token = token;
   }
 
@@ -1678,7 +1853,9 @@ export class MoviePilotRepository {
     this.transport.onAuthExpired = cb;
   }
 
+  /** 清除当前身份，并阻止旧系统认证结果重新激活会话。 */
   clearSession(): void {
+    this.nativePasskeySessionGeneration++;
     this.token = '';
     this.userAvatar = '';
     this.cachedMediaServers = [];
@@ -1997,6 +2174,216 @@ export class MoviePilotRepository {
     } catch {
       return false;
     }
+  }
+
+  /** 探测当前实例固定 RP 的 HarmonyOS 原生能力，旧后端和无效响应只隐藏入口。 */
+  async probeNativePasskeyEnabled(serverUrl: string): Promise<boolean> {
+    try {
+      const cleanUrl = RustCoreBridge.normalizeServerAddress(serverUrl);
+      await CloudflareAccessOAuthManager.shared().hydrateOrigin(cleanUrl);
+      await CloudflareAccessOAuthManager.shared().refreshIfNeeded(cleanUrl, this.transport.isAllowSelfSigned());
+      const query: Record<string, string> = {};
+      query['platform'] = 'harmony';
+      query['instance_url'] = cleanUrl;
+      const url = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['mfa', 'passkey', 'native', 'status'], query);
+      const response = await this.transport.execute(url, 'GET', '');
+      const root = asRec(parseJsonSafe(response.body));
+      const data = asRec(root?.['data']);
+      return response.status === 200 && boolVal(root, 'success') && boolVal(data, 'available') && boolVal(data, 'enabled');
+    } catch {
+      return false;
+    }
+  }
+
+  /** 通过系统 FIDO2 断言完成固定 RP 登录，系统只接收公开选项，令牌始终送回发起实例。 */
+  async loginWithNativePasskey(
+    serverUrl: string,
+    username: string,
+    authenticate: (optionsJson: string) => Promise<string>,
+    isCurrentAttempt: () => boolean
+  ): Promise<MpLoginResult> {
+    const cleanUrl = RustCoreBridge.normalizeServerAddress(serverUrl);
+    const generation = this.nativePasskeySessionGeneration;
+    // 同实例换账号、退出或外部切换会话，也必须作废系统面板中的旧挑战。
+    const isActive: () => boolean = (): boolean =>
+      generation === this.nativePasskeySessionGeneration && isCurrentAttempt();
+    const failure: MpLoginResult = {
+      success: false, requiresOtp: false, token: '', userName: username,
+      isSuperuser: false, avatar: '', message: '未能完成通行密钥验证，请重新尝试。'
+    };
+    const canceled: MpLoginResult = {
+      success: false, requiresOtp: false, canceled: true, token: '', userName: username,
+      isSuperuser: false, avatar: '', message: ''
+    };
+    await CloudflareAccessOAuthManager.shared().hydrateOrigin(cleanUrl);
+    await CloudflareAccessOAuthManager.shared().refreshIfNeeded(cleanUrl, this.transport.isAllowSelfSigned());
+    if (!isActive()) { return canceled; }
+    const startUrl = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['mfa', 'passkey', 'native', 'authenticate', 'start']);
+    const startResponse = await this.transport.execute(startUrl, 'POST', '', JSON.stringify({
+      username: username.trim(), platform: 'harmony', instance_url: cleanUrl
+    }), 'application/json');
+    if (!isActive()) { return canceled; }
+    if (RustCoreBridge.detectCloudflareAccessChallenge(
+      startResponse.status, startResponse.headers ?? {}, startResponse.body, startUrl
+    ).isChallenge) {
+      failure.message = '检测到 Cloudflare Access 网关拦截，请先完成 Cloudflare Access 认证。';
+      return failure;
+    }
+    const root = asRec(parseJsonSafe(startResponse.body));
+    const data = asRec(root?.['data']);
+    const options = asRec(data?.['options']);
+    const transactionToken = strVal(data, 'transaction_token');
+    if (startResponse.status !== 200 || !boolVal(root, 'success') || !options || !transactionToken
+      || strVal(options, 'rpId') !== 'movie-pilot.org') { return failure; }
+    const nativeRequest = await NativePasskeyProtocol.parse(startResponse.body, cleanUrl);
+    if (!isActive()) { return canceled; }
+    let credentialJson = '';
+    try {
+      credentialJson = await authenticate(nativeRequest.optionsJson);
+    } catch (error) {
+      if ((error as Error).message === 'canceled' || !isActive()) { return canceled; }
+      failure.message = NativePasskeyAuthenticator.errorMessage((error as Error).message);
+      return failure;
+    }
+    if (!isActive()) { return canceled; }
+    if (credentialJson.length > 65536) { return failure; }
+    const credential = asRec(parseJsonSafe(credentialJson));
+    if (!credential) { return failure; }
+    const finishUrl = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['mfa', 'passkey', 'native', 'authenticate', 'finish']);
+    const finishResponse = await this.transport.execute(finishUrl, 'POST', '', JSON.stringify({
+      credential: credential, transaction_token: transactionToken
+    }), 'application/json');
+    if (!isActive()) { return canceled; }
+    const tokenData = unwrapObject(parseJsonSafe(finishResponse.body));
+    const token = strVal(tokenData, 'access_token');
+    if (finishResponse.status !== 200 || !token) { return failure; }
+    const meUrl = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['user', 'current']);
+    const meResponse = await this.transport.execute(meUrl, 'GET', token);
+    if (!isActive()) { return canceled; }
+    const me = unwrapObject(parseJsonSafe(meResponse.body));
+    if (meResponse.status !== 200 || !me || me['is_active'] !== true
+      || numVal(me, 'id') <= 0 || strVal(me, 'name').trim().length === 0) { return failure; }
+    const name = strVal(me, 'name');
+    const superuser = boolVal(me, 'is_superuser');
+    const avatar = strVal(me, 'avatar');
+    this.configure(cleanUrl, token, name, superuser, avatar);
+    this.userLevel = numVal(me, 'level', MoviePilotRepository.parseJwtLevel(token) ?? 1);
+    return {
+      success: true, requiresOtp: false, token: token, userName: name,
+      isSuperuser: superuser, avatar: avatar, userLevel: this.userLevel, message: ''
+    };
+  }
+
+  /** 给管理弹窗绑定一次会话代次；该值不包含账号、令牌或认证资料。 */
+  nativePasskeySession(): number {
+    return this.token ? this.nativePasskeySessionGeneration : -1;
+  }
+
+  /** 查询当前实例和连接地址是否具备原生注册条件，并返回不可用原因。 */
+  async nativePasskeyRegistrationStatus(expectedGeneration: number): Promise<NativePasskeyAvailability> {
+    const generation = expectedGeneration;
+    this.checkNativePasskeySession(generation);
+    const query: Record<string, string> = {};
+    query['platform'] = 'harmony';
+    query['instance_url'] = this.baseUrl;
+    const response = await this.get(['mfa', 'passkey', 'native', 'status'], query);
+    if (generation !== this.nativePasskeySessionGeneration || !this.token) {
+      return { available: false, reason: 'unknown' };
+    }
+    if (response.status === 404) {
+      return { available: false, reason: 'backend_outdated' };
+    }
+    const root = asRec(parseJsonSafe(response.body));
+    const data = asRec(root?.['data']);
+    if (response.status === 200 && boolVal(root, 'success') && boolVal(data, 'available')) {
+      return { available: true, reason: null };
+    }
+    const reason = strVal(data, 'reason');
+    return { available: false, reason: reason ? reason : 'unknown' };
+  }
+
+  /** 管理员明确确认后启用当前地址，配置请求与响应均受原会话代次约束。 */
+  async confirmNativePasskeyInstance(expectedGeneration: number): Promise<void> {
+    this.checkNativePasskeySession(expectedGeneration);
+    if (!this.isSuperuser) { throw new Error('forbidden'); }
+    const response = await this.postJson(['mfa', 'passkey', 'native', 'instance'], JSON.stringify({
+      platform: 'harmony', instance_url: this.baseUrl
+    }));
+    this.checkNativePasskeySession(expectedGeneration);
+    this.checkedNativePasskeyResponse(response);
+  }
+
+  /** 注册允许以 available 为准，实例尚未添加第一把密钥时不能被登录 enabled 状态阻止。 */
+  async nativePasskeyRegistrationAvailable(expectedGeneration: number): Promise<boolean> {
+    return (await this.nativePasskeyRegistrationStatus(expectedGeneration)).available;
+  }
+
+  /** 读取当前账号的全部通行密钥，网页旧凭据继续保留明确的类别标记。 */
+  async fetchPasskeys(expectedGeneration: number): Promise<NativePasskeyInfo[]> {
+    const generation = expectedGeneration;
+    this.checkNativePasskeySession(generation);
+    const response = await this.get(['mfa', 'passkey', 'list']);
+    this.checkNativePasskeySession(generation);
+    const root = this.checkedNativePasskeyResponse(response);
+    const rows = root['data'] as Object[];
+    if (!Array.isArray(rows)) { throw new Error('invalid'); }
+    return rows.map((value: Object): NativePasskeyInfo => {
+      const item = asRec(value);
+      return { id: numVal(item, 'id'), name: strVal(item, 'name', '通行密钥'), native: strVal(item, 'client') === 'native' };
+    });
+  }
+
+  /** 用户明确发起注册；系统返回前后均检查原会话与弹窗生命周期，不能提交迟到结果。 */
+  async registerNativePasskey(
+    name: string,
+    authenticate: (optionsJson: string) => Promise<string>,
+    isCurrentAttempt: () => boolean,
+    expectedGeneration: number
+  ): Promise<void> {
+    const generation = expectedGeneration;
+    const origin = this.baseUrl;
+    this.checkNativePasskeySession(generation);
+    if (!isCurrentAttempt()) { throw new Error('canceled'); }
+    const start = await this.postJson(['mfa', 'passkey', 'native', 'register', 'start'], JSON.stringify({
+      platform: 'harmony', instance_url: origin, name: name.trim().slice(0, 100)
+    }));
+    this.checkNativePasskeySession(generation);
+    if (!isCurrentAttempt() || start.status !== 200) { throw new Error('canceled'); }
+    const request = await NativePasskeyProtocol.parse(start.body, origin, true);
+    this.checkNativePasskeySession(generation);
+    if (!isCurrentAttempt()) { throw new Error('canceled'); }
+    const credentialJson = await authenticate(request.optionsJson);
+    this.checkNativePasskeySession(generation);
+    if (!isCurrentAttempt()) { throw new Error('canceled'); }
+    if (credentialJson.length > 65536) { throw new Error('invalid'); }
+    const credential = asRec(parseJsonSafe(credentialJson));
+    if (!credential) { throw new Error('invalid'); }
+    const finish = await this.postJson(['mfa', 'passkey', 'native', 'register', 'finish'], JSON.stringify({
+      credential: credential, transaction_token: request.transactionToken
+    }));
+    this.checkNativePasskeySession(generation);
+    this.checkedNativePasskeyResponse(finish);
+  }
+
+  /** 使用服务端既有密码确认机制删除当前用户的一条密钥记录。 */
+  async deletePasskey(id: number, password: string, expectedGeneration: number): Promise<void> {
+    const generation = expectedGeneration;
+    this.checkNativePasskeySession(generation);
+    const response = await this.postJson(['mfa', 'passkey', 'delete'], JSON.stringify({ passkey_id: id, password: password }));
+    this.checkNativePasskeySession(generation);
+    this.checkedNativePasskeyResponse(response);
+  }
+
+  /** 同实例重新登录也递增代次，不能把旧系统注册结果写入新的会话。 */
+  private checkNativePasskeySession(generation: number): void {
+    if (!this.token || generation !== this.nativePasskeySessionGeneration) { throw new Error('session_changed'); }
+  }
+
+  /** HTTP 与业务包装均须成功，不将 HTTP 200 的失败结果显示为操作完成。 */
+  private checkedNativePasskeyResponse(response: NativeHttpResponse): Record<string, Object> {
+    const root = asRec(parseJsonSafe(response.body));
+    if (response.status !== 200 || !root || !boolVal(root, 'success')) { throw new Error('failed'); }
+    return root;
   }
 
   /** 使用应用内认证页完成通行密钥登录；外部兼容模式须由用户明确选择。 */
@@ -3674,6 +4061,33 @@ export class MoviePilotRepository {
     return this.toggleSubscribeStatus(sub);
   }
 
+  /** 触发单条订阅立即搜索（对齐 Web `POST /api/v1/subscribe/search/{id}`）。 */
+  async searchSubscription(subId: number, subName: string): Promise<MpSubscribeMutationResult> {
+    const resp = await this.postJson(['subscribe', 'search', String(subId)], '{}');
+    const root = parseJsonSafe(resp.body);
+    const rec = asRec(root);
+    if (resp.status < 200 || resp.status >= 300 || (rec && rec['success'] === false)) {
+      const errMsg = rec ? (strVal(rec, 'message') || strVal(rec, 'detail')) : '';
+      return {
+        ok: false,
+        message: errMsg.length > 0 ? errMsg : '触发订阅搜索失败，请稍后重试',
+        id: subId
+      };
+    }
+    const dataRec = rec ? asRec(rec['data']) : null;
+    const queuedCount = dataRec && dataRec['queued_count'] !== undefined ? numVal(dataRec, 'queued_count', -1) : -1;
+    const ongoingCount = dataRec ? numVal(dataRec, 'ongoing_count', 0) : 0;
+    const alreadyRunning = queuedCount === 0 && ongoingCount > 0;
+    const displayName = subName.trim().length > 0 ? subName.trim() : `订阅 #${subId}`;
+    return {
+      ok: true,
+      message: alreadyRunning
+        ? `${displayName} 已经在搜索中，请稍候`
+        : `${displayName} 已安排搜索，很快开始`,
+      id: subId
+    };
+  }
+
   /** 使用本地日期格式，避免 UTC 转换令日历窗口偏移一天。 */
   private calendarDate(date: Date): string {
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -3937,16 +4351,16 @@ export class MoviePilotRepository {
   }
 
   /** 浏览指定存储目录（使用 `JSON.stringify` 安全序列化特殊字符与引号路径）。 */
-  async fetchStorageFiles(storage: string = 'local', path: string = '/'): Promise<MpStorageFile[]> {
+  async fetchStorageFiles(storage: string = 'local', path: string = '/', directory?: MpStorageFile): Promise<MpStorageFile[]> {
     const reqObj: Record<string, string> = {};
     reqObj['storage'] = storage;
     reqObj['type'] = 'dir';
     reqObj['path'] = path;
     reqObj['name'] = '';
-    const payload = JSON.stringify(reqObj);
+    const payload = directory ? stringifyStorageRequest(storageFileRequestItem(directory, storage)) : JSON.stringify(reqObj);
     const resp = await this.postJson(['storage', 'list'], payload);
     if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const arr = unwrapArray(parseStorageJson(resp.body));
     const out: MpStorageFile[] = [];
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
@@ -3958,7 +4372,11 @@ export class MoviePilotRepository {
         sizeBytes: Math.round(numVal(r, 'size', 0)),
         modifyTime: numVal(r, 'modify_time', 0),
         extension: strVal(r, 'extension'),
-        storage: strVal(r, 'storage', storage)
+        storage: storage,
+        fileId: strVal(r, 'fileid'),
+        parentFileId: strVal(r, 'parent_fileid'),
+        basename: strVal(r, 'basename'),
+        rawJson: StorageJSON.stringify(r)
       });
     }
     return out;
@@ -4018,6 +4436,118 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
+  private parseWorkflowRecord(r: Record<string, Object>): MpWorkflowItem {
+    const rawActions = asArr(r['actions']);
+    const parsedActions: MpWorkflowActionNode[] = [];
+    for (let a = 0; a < rawActions.length; a++) {
+      const ar = asRec(rawActions[a]);
+      if (!ar) { continue; }
+      const dataRec = asRec(ar['data']);
+      const posRec = asRec(ar['position']);
+      const rawTimeout = ar['timeout'];
+      const timeoutNum = typeof rawTimeout === 'number' ? rawTimeout : undefined;
+      const failPol = strVal(ar, 'fail_policy');
+      parsedActions.push({
+        id: strVal(ar, 'id', `n_${a}`),
+        name: strVal(ar, 'name') || (dataRec ? strVal(dataRec, 'label') || strVal(dataRec, 'name') : '') || `节点 ${a + 1}`,
+        type: strVal(ar, 'type') || (dataRec ? strVal(dataRec, 'action') : 'Action'),
+        description: strVal(ar, 'description'),
+        posX: posRec ? numVal(posRec, 'x', 24 + (a % 2) * 220) : (24 + (a % 2) * 220),
+        posY: posRec ? numVal(posRec, 'y', 32 + Math.floor(a / 2) * 116) : (32 + Math.floor(a / 2) * 116),
+        dataJson: dataRec ? JSON.stringify(dataRec) : '{}',
+        timeout: timeoutNum,
+        failPolicy: failPol.length > 0 ? failPol : undefined
+      });
+    }
+    const rawFlows = asArr(r['flows']);
+    const parsedFlows: MpWorkflowFlowEdge[] = [];
+    for (let f = 0; f < rawFlows.length; f++) {
+      const fr = asRec(rawFlows[f]);
+      if (!fr) { continue; }
+      const srcId = strVal(fr, 'source');
+      const dstId = strVal(fr, 'target');
+      if (srcId.length > 0 && dstId.length > 0) {
+        const cond = strVal(fr, 'condition');
+        parsedFlows.push({
+          id: strVal(fr, 'id', `e_${f}`),
+          source: srcId,
+          target: dstId,
+          animated: boolVal(fr, 'animated', true),
+          condition: cond.length > 0 ? cond : undefined
+        });
+      }
+    }
+    const eventType = strVal(r, 'event_type');
+    const triggerType = strVal(r, 'trigger_type') || (eventType.length > 0 ? 'event' : 'timer');
+    return {
+      id: numVal(r, 'id'),
+      name: strVal(r, 'name'),
+      description: strVal(r, 'description'),
+      timer: strVal(r, 'timer'),
+      triggerType,
+      eventType,
+      state: strVal(r, 'state', 'W'),
+      result: strVal(r, 'result'),
+      runCount: numVal(r, 'run_count', 0),
+      actionCount: rawActions.length,
+      actions: parsedActions,
+      flows: parsedFlows,
+      rawJson: JSON.stringify(r)
+    };
+  }
+
+  private serializeWorkflowPayload(wf: MpWorkflowItem): string {
+    const actionsOut: Record<string, Object>[] = [];
+    const actions = wf.actions ?? [];
+    for (let i = 0; i < actions.length; i++) {
+      const a = actions[i];
+      const posObj: Record<string, number> = {};
+      posObj['x'] = a.posX;
+      posObj['y'] = a.posY;
+      const dataParsed = a.dataJson && a.dataJson.length > 0 ? asRec(parseJsonSafe(a.dataJson)) : null;
+      const dataObj: Record<string, Object> = dataParsed ?? {};
+      const actRec: Record<string, Object> = {};
+      actRec['id'] = a.id;
+      actRec['type'] = a.type;
+      actRec['name'] = a.name;
+      actRec['description'] = a.description ?? '';
+      actRec['position'] = posObj;
+      actRec['data'] = dataObj;
+      if (a.timeout !== undefined && a.timeout > 0) {
+        actRec['timeout'] = a.timeout;
+      }
+      if (a.failPolicy && a.failPolicy.length > 0) {
+        actRec['fail_policy'] = a.failPolicy;
+      }
+      actionsOut.push(actRec);
+    }
+    const flowsOut: Record<string, Object>[] = [];
+    const flows = wf.flows ?? [];
+    for (let i = 0; i < flows.length; i++) {
+      const e = flows[i];
+      const edgeRec: Record<string, Object> = {};
+      edgeRec['id'] = e.id.length > 0 ? e.id : `edge_${e.source}_${e.target}`;
+      edgeRec['source'] = e.source;
+      edgeRec['target'] = e.target;
+      edgeRec['animated'] = e.animated !== false;
+      if (e.condition && e.condition.length > 0) {
+        edgeRec['condition'] = e.condition;
+      }
+      flowsOut.push(edgeRec);
+    }
+    const root: Record<string, Object> = {};
+    if (wf.id > 0) { root['id'] = wf.id; }
+    root['name'] = wf.name.trim();
+    root['description'] = wf.description.trim();
+    root['trigger_type'] = (wf.triggerType && wf.triggerType.length > 0) ? wf.triggerType : 'timer';
+    root['timer'] = wf.timer.trim();
+    root['event_type'] = (wf.eventType ?? '').trim();
+    root['state'] = wf.state.length > 0 ? wf.state : 'W';
+    root['actions'] = actionsOut;
+    root['flows'] = flowsOut;
+    return JSON.stringify(root);
+  }
+
   async fetchWorkflows(): Promise<MpWorkflowItem[]> {
     const resp = await this.get(['workflow'], {}, true);
     if (resp.status !== 200) { return []; }
@@ -4026,56 +4556,113 @@ export class MoviePilotRepository {
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
       if (!r) { continue; }
-      const rawActions = asArr(r['actions']);
-      const parsedActions: MpWorkflowActionNode[] = [];
-      for (let a = 0; a < rawActions.length; a++) {
-        const ar = asRec(rawActions[a]);
-        if (!ar) { continue; }
-        const dataRec = asRec(ar['data']);
-        const posRec = asRec(ar['position']);
-        parsedActions.push({
-          id: strVal(ar, 'id', `n_${a}`),
-          name: (dataRec ? strVal(dataRec, 'label') || strVal(dataRec, 'name') : '') || strVal(ar, 'name', `节点 ${a + 1}`),
-          type: strVal(ar, 'type') || (dataRec ? strVal(dataRec, 'action') : 'Action'),
-          posX: posRec ? numVal(posRec, 'x', 16 + (a % 2) * 162) : (16 + (a % 2) * 162),
-          posY: posRec ? numVal(posRec, 'y', 24 + Math.floor(a / 2) * 74) : (24 + Math.floor(a / 2) * 74)
-        });
-      }
-      const rawFlows = asArr(r['flows']);
-      const parsedFlows: MpWorkflowFlowEdge[] = [];
-      for (let f = 0; f < rawFlows.length; f++) {
-        const fr = asRec(rawFlows[f]);
-        if (!fr) { continue; }
-        const srcId = strVal(fr, 'source');
-        const dstId = strVal(fr, 'target');
-        if (srcId.length > 0 && dstId.length > 0) {
-          parsedFlows.push({
-            id: strVal(fr, 'id', `e_${f}`),
-            source: srcId,
-            target: dstId
-          });
-        }
-      }
+      out.push(this.parseWorkflowRecord(r));
+    }
+    return out;
+  }
+
+  /** 拉取单个工作流详情（`GET /api/v1/workflow/{id}`）。 */
+  async fetchWorkflowDetail(workflowId: number): Promise<MpWorkflowItem | null> {
+    const resp = await this.get(['workflow', String(workflowId)]);
+    if (resp.status !== 200) { return null; }
+    const root = asRec(parseJsonSafe(resp.body));
+    if (!root) { return null; }
+    const inner = asRec(root['data']) ?? root;
+    return this.parseWorkflowRecord(inner);
+  }
+
+  /** 拉取工作流可用动作节点目录（`GET /api/v1/workflow/actions`）。 */
+  async fetchWorkflowActionCatalog(): Promise<MpWorkflowActionDef[]> {
+    const resp = await this.get(['workflow', 'actions']);
+    if (resp.status !== 200) { return []; }
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const out: MpWorkflowActionDef[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const r = asRec(arr[i]);
+      if (!r) { continue; }
+      const t = strVal(r, 'type');
+      if (t.length === 0) { continue; }
+      const d = asRec(r['data']);
       out.push({
-        id: numVal(r, 'id'),
-        name: strVal(r, 'name'),
+        type: t,
+        name: strVal(r, 'name') || t,
         description: strVal(r, 'description'),
-        timer: strVal(r, 'timer'),
-        state: strVal(r, 'state', 'W'),
-        runCount: numVal(r, 'run_count', 0),
-        actionCount: rawActions.length,
-        actions: parsedActions,
-        flows: parsedFlows,
-        rawJson: JSON.stringify(r)
+        dataJson: d ? JSON.stringify(d) : '{}'
       });
     }
     return out;
   }
 
-  /** 手动立即执行工作流（`POST /api/v1/workflow/{id}/run`）。 */
-  async runWorkflow(workflowId: number): Promise<boolean> {
-    const resp = await this.postJson(['workflow', String(workflowId), 'run'], '{}');
+  /** 新增工作流（`POST /api/v1/workflow/`）。 */
+  async createWorkflow(
+    name: string,
+    description: string,
+    triggerType: string,
+    timer: string,
+    eventType: string
+  ): Promise<MpOperationOutcome> {
+    const root: Record<string, Object> = {};
+    root['name'] = name.trim();
+    root['description'] = description.trim();
+    root['trigger_type'] = triggerType.length > 0 ? triggerType : 'timer';
+    root['timer'] = triggerType === 'timer' ? timer.trim() : '';
+    root['event_type'] = triggerType === 'event' ? eventType.trim() : '';
+    root['state'] = 'W';
+    root['actions'] = [];
+    root['flows'] = [];
+    const resp = await this.postJson(['workflow'], JSON.stringify(root), true);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    return {
+      ok,
+      message: ok ? `已创建工作流「${name.trim()}」` : (strVal(rec, 'message') || '创建工作流失败')
+    };
+  }
+
+  /** 更新工作流定义、节点与连线（`PUT /api/v1/workflow/{id}`）。 */
+  async updateWorkflow(wf: MpWorkflowItem): Promise<MpOperationOutcome> {
+    const body = this.serializeWorkflowPayload(wf);
+    const resp = await this.putJson(['workflow', String(wf.id)], body);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    return {
+      ok,
+      message: ok ? `已保存工作流「${wf.name.trim()}」` : (strVal(rec, 'message') || '保存工作流失败')
+    };
+  }
+
+  /** 手动立即执行工作流（`POST /api/v1/workflow/{id}/run?from_begin=...`）。 */
+  async runWorkflow(workflowId: number, fromBegin: boolean = true): Promise<boolean> {
+    const q: Record<string, string> = {};
+    q['from_begin'] = fromBegin ? 'true' : 'false';
+    const resp = await this.postJsonQuery(['workflow', String(workflowId), 'run'], q, '{}');
     return resp.status >= 200 && resp.status < 300;
+  }
+
+  /** 重置工作流状态（`POST /api/v1/workflow/{id}/reset`）。 */
+  async resetWorkflow(workflowId: number): Promise<MpOperationOutcome> {
+    const resp = await this.postJson(['workflow', String(workflowId), 'reset'], '{}');
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    return {
+      ok,
+      message: ok ? '工作流状态已重置' : (strVal(rec, 'message') || '重置工作流失败')
+    };
+  }
+
+  /** 分享工作流到社区（`POST /api/v1/workflow/share`）。 */
+  async shareWorkflow(wf: MpWorkflowItem): Promise<MpOperationOutcome> {
+    const body: Record<string, Object> = {};
+    body['workflow_id'] = wf.id;
+    body['share_title'] = wf.name;
+    body['share_comment'] = wf.description;
+    const resp = await this.postJson(['workflow', 'share'], JSON.stringify(body));
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    return {
+      ok,
+      message: ok ? `已分享「${wf.name}」到社区` : (strVal(rec, 'message') || '分享失败')
+    };
   }
 
   /** 启用工作流（`POST /api/v1/workflow/{id}/start`）。 */
@@ -4642,16 +5229,107 @@ export class MoviePilotRepository {
     for (let i = 0; i < arr.length; i++) {
       const r = asRec(arr[i]);
       if (!r) { continue; }
+      const perms = asRec(r['permissions']);
+      const rawAvatar = strVal(r, 'avatar');
       out.push({
         id: numVal(r, 'id'),
         name: strVal(r, 'name'),
         email: strVal(r, 'email'),
         isActive: boolVal(r, 'is_active', true),
         isSuperuser: boolVal(r, 'is_superuser', false),
-        avatar: strVal(r, 'avatar')
+        avatar: rawAvatar.startsWith('data:') ? rawAvatar : this.resolveImageUrl(rawAvatar),
+        isOtp: boolVal(r, 'is_otp', false),
+        permDiscovery: boolVal(perms, 'discovery', true),
+        permSearch: boolVal(perms, 'search', true),
+        permSubscribe: boolVal(perms, 'subscribe', true),
+        permManage: boolVal(perms, 'manage', false),
+        rawJson: JSON.stringify(r)
       });
     }
     return out;
+  }
+
+  private buildMergedUserPayload(payload: MpUserSavePayload, originalRawJson: string): string {
+    const merged: Record<string, Object | null> = {};
+    const orig = originalRawJson.length > 0 ? asRec(parseJsonSafe(originalRawJson)) : null;
+    if (orig) {
+      const keys = Object.keys(orig);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k === 'password' && payload.password.length === 0) {
+          continue;
+        }
+        const v = orig[k];
+        merged[k] = v === undefined ? null : v;
+      }
+    }
+    const mergedPerms: Record<string, Object | null> = {};
+    const origPerms = orig ? asRec(orig['permissions']) : null;
+    if (origPerms) {
+      const pKeys = Object.keys(origPerms);
+      for (let i = 0; i < pKeys.length; i++) {
+        const pk = pKeys[i];
+        const pv = origPerms[pk];
+        mergedPerms[pk] = pv === undefined ? null : pv;
+      }
+    }
+    mergedPerms['discovery'] = payload.isSuperuser || payload.permDiscovery;
+    mergedPerms['search'] = payload.isSuperuser || payload.permSearch;
+    mergedPerms['subscribe'] = payload.isSuperuser || payload.permSubscribe;
+    mergedPerms['manage'] = payload.isSuperuser || payload.permManage;
+
+    const trimmedName = payload.name.trim();
+    const trimmedEmail = payload.email.trim();
+    merged['name'] = trimmedName;
+    merged['email'] = trimmedEmail.length > 0 ? trimmedEmail : null;
+    merged['is_active'] = payload.isActive;
+    merged['is_superuser'] = payload.isSuperuser;
+    merged['permissions'] = mergedPerms;
+    if (payload.id !== undefined && payload.id > 0) {
+      merged['id'] = payload.id;
+    }
+    if (payload.password.length > 0) {
+      merged['password'] = payload.password;
+    }
+    return JSON.stringify(merged);
+  }
+
+  /** 新增用户（`POST /api/v1/user/`，对齐 iOS `NativeUsersPage`）。 */
+  async createUser(payload: MpUserSavePayload): Promise<MpOperationOutcome> {
+    const body = this.buildMergedUserPayload(payload, '');
+    const resp = await this.postJson(['user'], body, true);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    const msg = strVal(rec, 'message') || strVal(rec, 'detail');
+    return {
+      ok,
+      message: ok ? `已新增用户「${payload.name.trim()}」` : (msg || '新增用户失败，请检查用户名是否重复后重试')
+    };
+  }
+
+  /** 更新用户资料与权限（`PUT /api/v1/user/`，合并原始快照以保留服务端细粒度字段）。 */
+  async updateUser(payload: MpUserSavePayload, originalRawJson: string = ''): Promise<MpOperationOutcome> {
+    const body = this.buildMergedUserPayload(payload, originalRawJson);
+    const resp = await this.putJson(['user'], body, true);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    const msg = strVal(rec, 'message') || strVal(rec, 'detail');
+    return {
+      ok,
+      message: ok ? `已更新用户「${payload.name.trim()}」` : (msg || '保存用户失败，请检查用户名是否重复后重试')
+    };
+  }
+
+  /** 删除普通用户（`DELETE /api/v1/user/id/{id}`，与 iOS 一致）。 */
+  async deleteUser(userId: number): Promise<MpOperationOutcome> {
+    const resp = await this.deleteReq(['user', 'id', String(userId)]);
+    const rec = asRec(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && (rec ? boolVal(rec, 'success', true) : true);
+    const msg = strVal(rec, 'message') || strVal(rec, 'detail');
+    return {
+      ok,
+      message: ok ? '已删除用户' : (msg || '删除用户失败，请稍后重试')
+    };
   }
 
   /** 拉取消息中心通知列表（严格使用 V3 `count=25` 参数）。 */
@@ -5326,7 +6004,12 @@ export class MoviePilotRepository {
       if (!chapter) { continue; }
       const start = numVal(chapter, 'start_ms', -1);
       if (!Number.isFinite(start) || start < 0 || chapters.some((value: MpPlaybackChapter) => value.startMs === start)) { continue; }
-      chapters.push({ startMs: Math.floor(start), title: strVal(chapter, 'title') });
+      const chapterImage = strVal(chapter, 'image_url');
+      chapters.push({
+        startMs: Math.floor(start),
+        title: strVal(chapter, 'title'),
+        imageUrl: chapterImage.length > 0 ? this.resolveTrustedSameOriginUrl(chapterImage) : undefined
+      });
     }
     chapters.sort((a: MpPlaybackChapter, b: MpPlaybackChapter) => a.startMs - b.startMs);
     const rawLyrics = strVal(r, 'lyrics_url');
@@ -5775,7 +6458,8 @@ export class MoviePilotRepository {
     }
     const safeExt = cleanExt.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() ||
       (RustCoreBridge.detectPlayableMediaKind(resolvedName, false) === 'audio' ? 'mp3' : 'mp4');
-    const destPath = `${cleanDir}/mp_play_${Date.now()}.${safeExt}`;
+    this.storagePlaybackSequence += 1;
+    const destPath = `${cleanDir}/mp_play_${Date.now()}_${this.storagePlaybackSequence}.${safeExt}`;
     const payload: Record<string, string> = {
       'storage': storage.trim() || 'local',
       'type': 'file',
@@ -6776,10 +7460,14 @@ export class MoviePilotRepository {
   }
 
   /** 读取并无损维护系统数组配置（Downloaders / MediaServers / Directories）。 */
-  private async fetchRawSettingArray(key: string): Promise<Record<string, Object>[]> {
+  private async fetchRawSettingArray(key: string, preserveIntegers: boolean = false): Promise<Record<string, Object>[]> {
     const resp = await this.get(['system', 'setting', key]);
-    if (resp.status !== 200) { return []; }
-    const root = unwrapObject(parseJsonSafe(resp.body));
+    if (resp.status !== 200) {
+      if (preserveIntegers) { throw new Error('无法读取整理目录配置'); }
+      return [];
+    }
+    const root = unwrapObject(preserveIntegers ? parseStorageJson(resp.body) : parseJsonSafe(resp.body));
+    if (preserveIntegers && (!root || !Array.isArray(root['value']))) { throw new Error('整理目录配置格式无效'); }
     const arr = root ? asArr(root['value']) : [];
     const out: Record<string, Object>[] = [];
     for (let i = 0; i < arr.length; i++) {
@@ -6789,8 +7477,10 @@ export class MoviePilotRepository {
     return out;
   }
 
-  private async saveRawSettingArray(key: string, items: Record<string, Object>[]): Promise<boolean> {
-    const resp = await this.postJson(['system', 'setting', key], JSON.stringify(items));
+  /** 目录写回使用原生大整数 JSON，其他既有设置保持原序列化契约。 */
+  private async saveRawSettingArray(key: string, items: Record<string, Object>[], preserveIntegers: boolean = false): Promise<boolean> {
+    const payload = preserveIntegers ? StorageJSON.stringify(items) : JSON.stringify(items);
+    const resp = await this.postJson(['system', 'setting', key], payload);
     return resp.status >= 200 && resp.status < 300;
   }
 
@@ -6911,8 +7601,9 @@ export class MoviePilotRepository {
     return this.saveRawSettingArray('MediaServers', next);
   }
 
+  /** 读取目录保留旧引用和扩展字段，身份转换仅发生在编辑副本。 */
   async fetchDirectories(): Promise<MpDirectoryConfig[]> {
-    const raw = await this.fetchRawSettingArray('Directories');
+    const raw = await this.fetchRawSettingArray('Directories', true);
     return raw.map((r: Record<string, Object>, i: number): MpDirectoryConfig => ({
       name: strVal(r, 'name', `目录 ${i + 1}`),
       priority: Math.round(numVal(r, 'priority', i + 1)),
@@ -6925,15 +7616,17 @@ export class MoviePilotRepository {
       renaming: boolVal(r, 'renaming', true),
       scraping: boolVal(r, 'scraping', true),
       notify: boolVal(r, 'notify', true),
-      rawJson: JSON.stringify(r)
+      rawJson: StorageJSON.stringify(r)
     }));
   }
 
+  /** 将已编辑字段合并到最新目录，保留未知字段和其他账号的原始记录。 */
   async saveDirectory(item: MpDirectoryConfig, originalName: string | null): Promise<boolean> {
-    const list = await this.fetchRawSettingArray('Directories');
-    let obj: Record<string, Object> = {};
-    if (item.rawJson.length > 2) {
-      const p = asRec(parseJsonSafe(item.rawJson));
+    const list = await this.fetchRawSettingArray('Directories', true);
+    const latest = list.find((entry: Record<string, Object>) => originalName !== null && strVal(entry, 'name') === originalName);
+    let obj: Record<string, Object> = latest ?? {};
+    if (!latest && item.rawJson.length > 2) {
+      const p = asRec(parseStorageJson(item.rawJson));
       if (p) { obj = p; }
     }
     obj['name'] = item.name.trim();
@@ -6959,25 +7652,27 @@ export class MoviePilotRepository {
       }
     }
     if (!replaced) { next.push(obj); }
-    return this.saveRawSettingArray('Directories', next);
+    return this.saveRawSettingArray('Directories', next, true);
   }
 
+  /** 删除单个目录时同样保留其他目录的扩展字段和原始整数。 */
   async deleteDirectory(name: string): Promise<boolean> {
-    const list = await this.fetchRawSettingArray('Directories');
+    const list = await this.fetchRawSettingArray('Directories', true);
     const next = list.filter((r: Record<string, Object>) => strVal(r, 'name') !== name);
-    return this.saveRawSettingArray('Directories', next);
+    return this.saveRawSettingArray('Directories', next, true);
   }
 
+  /** 读取普通用户可用的公开脱敏选项，保留实例顺序且不读取存储凭据设置。 */
   async fetchStorages(): Promise<MpStorageConfig[]> {
-    const raw = await this.fetchRawSettingArray('Storages');
+    const response = await this.get(['storage', 'options']);
+    if (response.status !== 200) { return []; }
+    const raw = unwrapArray(parseJsonSafe(response.body));
     const out: MpStorageConfig[] = [];
     for (let i = 0; i < raw.length; i++) {
-      const t = strVal(raw[i], 'type');
-      const n = strVal(raw[i], 'name') || t;
-      if (t.length > 0) { out.push({ name: n, type: t }); }
-    }
-    if (out.length === 0) {
-      out.push({ name: '本地存储', type: 'local' });
+      const item = asRec(raw[i]);
+      const t = strVal(item, 'type');
+      const n = strVal(item, 'name') || t;
+      if (t.length > 0) { out.push({ name: n, type: t, id: strVal(item, 'id') || undefined }); }
     }
     return out;
   }
@@ -7469,14 +8164,27 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
-  /** 读取全局默认助手形象配置 `AI_AGENT_PET`。 */
-  async fetchGlobalAgentPetDefault(): Promise<string> {
+  /** 读取后端全局用户设置中的 Agent 启用状态与默认助手形象策略。 */
+  async fetchGlobalAgentPolicy(): Promise<MpAgentGlobalPolicy | null> {
     const resp = await this.get(['system', 'global', 'user']);
     if (resp.status < 200 || resp.status >= 300) {
-      return '';
+      return null;
     }
     const root = unwrapObject(parseJsonSafe(resp.body));
-    return root ? strVal(root, 'AI_AGENT_PET').trim() : '';
+    if (!root) {
+      return { enabled: false, hideEntry: false, defaultPetId: '' };
+    }
+    return {
+      enabled: boolVal(root, 'AI_AGENT_ENABLE', false),
+      hideEntry: boolVal(root, 'AI_AGENT_HIDE_ENTRY', false),
+      defaultPetId: strVal(root, 'AI_AGENT_PET').trim()
+    };
+  }
+
+  /** 读取全局默认助手形象配置 `AI_AGENT_PET`。 */
+  async fetchGlobalAgentPetDefault(): Promise<string> {
+    const policy = await this.fetchGlobalAgentPolicy();
+    return policy ? policy.defaultPetId : '';
   }
 
   /** 读取单值系统设置（如 `RECOGNIZE_SOURCE` / `SCRAP_SOURCE` / `SEARCH_SOURCE` / `SUBSCRIBE_MODE`）。 */
@@ -7629,6 +8337,114 @@ export class MoviePilotRepository {
   /** 通过当前成员状态更新契约批准申请。 */
   async approveAuthorization(idOrCode: string): Promise<boolean> {
     return this.updateAuthorizationStatus(idOrCode, 'approved');
+  }
+
+  /** 读取服务端后台更新状态；状态由服务端自动检查维护，客户端只做展示。 */
+  async fetchSystemUpdateStatus(): Promise<MpSystemUpdateStatus> {
+    const resp = await this.get(['system', 'update', 'status']);
+    const data = unwrapObject(parseJsonSafe(resp.body));
+    if (resp.status < 200 || resp.status >= 300 || !data) {
+      throw new Error(`读取更新状态失败（HTTP ${resp.status}）`);
+    }
+    return this.parseSystemUpdateStatus(data);
+  }
+
+  /** 请求服务端立即检查更新，客户端不直接访问 GitHub。 */
+  async checkSystemUpdate(): Promise<MpSystemUpdateStatus> {
+    const resp = await this.postJson(['system', 'update', 'check'], '{}');
+    const data = unwrapObject(parseJsonSafe(resp.body));
+    if (resp.status < 200 || resp.status >= 300 || !data) {
+      throw new Error(`检查更新失败（HTTP ${resp.status}）`);
+    }
+    return this.parseSystemUpdateStatus(data);
+  }
+
+  /** 请求服务端后台下载指定类型更新，返回最新状态快照。 */
+  async downloadSystemUpdate(target: string = 'application'): Promise<MpSystemUpdateStatus> {
+    const payload: MpSystemUpdateTargetPayload = { target: target };
+    const resp = await this.postJson(
+      ['system', 'update', 'download'],
+      JSON.stringify(payload)
+    );
+    const data = unwrapObject(parseJsonSafe(resp.body));
+    if (resp.status < 200 || resp.status >= 300 || !data) {
+      const message = strVal(data, 'message', '');
+      throw new Error(message.length > 0 ? message : `启动下载失败（HTTP ${resp.status}）`);
+    }
+    return this.parseSystemUpdateStatus(data);
+  }
+
+  /** 确认安装并触发服务端重启；返回服务端提示文案。 */
+  async installSystemUpdate(target: string = 'application'): Promise<string> {
+    const payload: MpSystemUpdateTargetPayload = { target: target };
+    const resp = await this.postJson(
+      ['system', 'update', 'install'],
+      JSON.stringify(payload)
+    );
+    const data = unwrapObject(parseJsonSafe(resp.body));
+    const ok = resp.status >= 200 && resp.status < 300 && boolVal(data, 'success', true);
+    const message = strVal(data, 'message', '');
+    if (!ok) {
+      throw new Error(message.length > 0 ? message : `安装失败（HTTP ${resp.status}）`);
+    }
+    return message.length > 0 ? message : '已触发重启安装';
+  }
+
+  /** 宽松解析服务端更新聚合状态，字段缺失时保留安全默认值。 */
+  private parseSystemUpdateStatus(data: Record<string, Object>): MpSystemUpdateStatus {
+    const rawItems = asArr(data['updates']);
+    const updates: MpSystemUpdateItem[] = [];
+    for (let i = 0; i < rawItems.length; i++) {
+      const item = asRec(rawItems[i]);
+      if (item) {
+        updates.push(this.parseSystemUpdateItem(item));
+      }
+    }
+    return {
+      supportsBatchUpdate: boolVal(data, 'supports_batch_update', false),
+      autoUpdate: boolVal(data, 'auto_update', false),
+      autoUpdateResource: boolVal(data, 'auto_update_resource', true),
+      state: strVal(data, 'state', 'idle'),
+      currentVersion: strVal(data, 'current_version', ''),
+      version: strVal(data, 'version', ''),
+      frontendVersion: strVal(data, 'frontend_version', ''),
+      releaseName: strVal(data, 'release_name', ''),
+      releaseNotes: strVal(data, 'release_notes', ''),
+      publishedAt: strVal(data, 'published_at', ''),
+      checkedAt: strVal(data, 'checked_at', ''),
+      downloadedBytes: numVal(data, 'downloaded_bytes', 0),
+      totalBytes: numVal(data, 'total_bytes', 0),
+      progress: numVal(data, 'progress', 0),
+      error: strVal(data, 'error', ''),
+      canUpdate: boolVal(data, 'can_update', false),
+      canInstall: boolVal(data, 'can_install', false),
+      updates: updates
+    };
+  }
+
+  /** 解析单类更新项，保留服务端版本与进度。 */
+  private parseSystemUpdateItem(data: Record<string, Object>): MpSystemUpdateItem {
+    return {
+      type: strVal(data, 'type', ''),
+      state: strVal(data, 'state', 'idle'),
+      currentVersion: strVal(data, 'current_version', ''),
+      version: strVal(data, 'version', ''),
+      frontendVersion: strVal(data, 'frontend_version', ''),
+      currentAuthVersion: strVal(data, 'current_auth_version', ''),
+      authVersion: strVal(data, 'auth_version', ''),
+      currentIndexerVersion: strVal(data, 'current_indexer_version', ''),
+      indexerVersion: strVal(data, 'indexer_version', ''),
+      releaseName: strVal(data, 'release_name', ''),
+      releaseNotes: strVal(data, 'release_notes', ''),
+      publishedAt: strVal(data, 'published_at', ''),
+      checkedAt: strVal(data, 'checked_at', ''),
+      downloadedBytes: numVal(data, 'downloaded_bytes', 0),
+      totalBytes: numVal(data, 'total_bytes', 0),
+      progress: numVal(data, 'progress', 0),
+      error: strVal(data, 'error', ''),
+      canUpdate: boolVal(data, 'can_update', false),
+      canInstall: boolVal(data, 'can_install', false)
+    };
   }
 
   /** 读取当前实例的匿名版本统计开关与统计服务地址（`GET /api/v1/system/env`）。 */
