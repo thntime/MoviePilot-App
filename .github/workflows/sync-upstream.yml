@@ -45,16 +45,59 @@ jobs:
           fi
 
       - name: Merge upstream
+        id: merge
         if: steps.fetch.outputs.behind != '0'
         run: |
-          set -euo pipefail
+          set -uo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           # 先对齐到远端分支顶端：本仓比上游多一个工作流提交，若 HEAD 落在旧提交上，
           # 合并会退化成快进并丢掉该提交，随后的推送又会被判成 non-fast-forward。
           git fetch origin "${TARGET_BRANCH}"
           git reset --hard "origin/${TARGET_BRANCH}"
-          git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
+          status=0
+          git merge --no-edit "upstream/${UPSTREAM_BRANCH}" > /tmp/merge.log 2>&1 || status=$?
+          cat /tmp/merge.log
+          if [ "$status" -eq 0 ]; then
+            exit 0
+          fi
+          # 版本号与插件外壳构建产物由本仓脚本重写，冲突时直接采用上游版本；
+          # 其余冲突一律不推送，交人工处理。
+          unresolved=""
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              VERSION | BUILD_NUMBER | android/gradle.properties | \
+              harmony/AppScope/app.json5 | ios/project.yml | \
+              ios/MoviePilot.xcodeproj/project.pbxproj | \
+              shared/plugin-shell/manifest.json | */plugin_shell/manifest.json)
+                git checkout --theirs -- "$file"
+                git add -- "$file"
+                echo "已自动采用上游版本：$file"
+                ;;
+              *)
+                unresolved="${unresolved}${file}"$'\n'
+                ;;
+            esac
+          done <<< "$(git diff --name-only --diff-filter=U)"
+          if [ -n "$unresolved" ]; then
+            git merge --abort
+            printf '未自动解决的冲突：\n%s' "$unresolved" >&2
+            exit 1
+          fi
+          git commit --no-edit
+
+      - name: Regenerate version fields
+        if: steps.fetch.outputs.behind != '0' && steps.merge.outcome == 'success'
+        run: |
+          set -euo pipefail
+          bash scripts/sync-app-version.sh
+          if git diff --quiet; then
+            echo "版本字段已同步"
+          else
+            git add VERSION BUILD_NUMBER android/gradle.properties harmony/AppScope/app.json5 ios/project.yml ios/MoviePilot.xcodeproj/project.pbxproj
+            git commit -m "chore(version): 同步四段版本号与三端平台字段"
+          fi
 
       - name: Push merge
         if: steps.fetch.outputs.behind != '0'
