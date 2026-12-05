@@ -212,6 +212,26 @@ data class StorageFileDto(
     }
 }
 
+/** 存储文件路径识别结果摘要（`GET /api/v1/media/recognize_file`）。 */
+data class StorageRecognizeResultDto(
+    val title: String = "",
+    val originalTitle: String = "",
+    val type: String = "",
+    val year: String = "",
+    val seasonEpisode: String = "",
+    val mediaSource: String = "",
+    val mediaId: String = "",
+    val overview: String = "",
+    /** 海报相对路径，交由仓库统一解析为可加载地址。 */
+    val posterPath: String = "",
+    /** 全剧总集数（TMDB 元数据），未知为 0。 */
+    val episodeCount: Int = 0,
+    /** 全剧季数，未知为 0。 */
+    val seasonCount: Int = 0,
+    /** 本次命中的具体季集，如 `S01E02`；文件夹或无集号时为空。 */
+    val itemEpisode: String = "",
+)
+
 /** 仪表盘核心统计。 */
 @Serializable
 data class DashboardStatsDto(
@@ -483,6 +503,16 @@ data class PluginItemDto(
     @SerialName("add_time") val addTime: Int = 0,
     @SerialName("average_rating") val averageRating: Double = 0.0,
     @SerialName("rating_count") val ratingCount: Int = 0,
+    @SerialName("author_url") val authorUrl: String? = null,
+    @SerialName("plugin_readme") val readmeUrl: String? = null,
+    @SerialName("runtime_status") val runtimeState: String? = null,
+    @SerialName("runtime_message") val runtimeMessage: String? = null,
+    @SerialName("is_instance") val isInstance: Boolean = false,
+    @SerialName("instance_mode") val instanceMode: String? = null,
+    @SerialName("is_default_target") val isDefaultTarget: Boolean = false,
+    @SerialName("is_enabled") val isEnabled: Boolean = true,
+    @SerialName("log_level_effective") val logLevelEffective: String? = null,
+    @SerialName("release") val releaseSupported: Boolean = false,
 )
 
 /** 消息中心通知条目。 */
@@ -619,11 +649,16 @@ data class AgentPetDeclarationDto(
     val normalizedComponent: String get() = component.trim().removePrefix("./").ifBlank { "AgentPet" }
 }
 
-/** 后端 `/api/v1/system/global/user` 返回的 Agent 启用状态与默认形象策略。 */
+/**
+ * 后端 `/api/v1/system/global/user` 返回的用户可见全局策略：
+ * - `enabled` / `hideEntry` / `defaultPetId`：AI 智能助手开关、入口可见性与默认形象；
+ * - `resourceSearchEnabled`：`APP_RESOURCE_SEARCH_ENABLE` 开关，缺失或旧版后端兼容默认 `true`。
+ */
 data class AgentGlobalPolicyDto(
     val enabled: Boolean = false,
     val hideEntry: Boolean = false,
     val defaultPetId: String = "",
+    val resourceSearchEnabled: Boolean = true,
 ) {
     /** 仅当后端启用了 Agent 且未隐藏全局悬浮入口时，才允许展示悬浮智能助手与形象开关。 */
     val canShowFloatingAssistant: Boolean get() = enabled && !hideEntry
@@ -898,6 +933,10 @@ data class TransferQueueItemDto(
     val dest: String = "",
     val state: String = "",
     val size: Long = 0L,
+    val storage: String = "",
+    val type: String = "dir",
+    val path: String = "",
+    val name: String = "",
 )
 
 /** 媒体服务器客户端摘要（对应 `GET /api/v1/mediaserver/clients`）。 */
@@ -1626,6 +1665,7 @@ data class DashboardSessionSnapshot(
     val schedules: List<ScheduledServiceDto> = emptyList(),
     val pluginMetas: List<PluginDashboardMetaDto> = emptyList(),
     val pluginWidgets: Map<String, String> = emptyMap(),
+    val includesDownloaderStats: Boolean = true,
 )
 
 /** 工作台内存会话快照。 */

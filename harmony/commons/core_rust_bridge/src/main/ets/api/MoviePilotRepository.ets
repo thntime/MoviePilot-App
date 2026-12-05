@@ -401,6 +401,32 @@ export interface MpStorageFile {
   rawJson?: string;
 }
 
+/** 存储写操作结果。 */
+export interface MpStorageActionResult {
+  ok: boolean;
+  message: string;
+}
+
+/** 文件路径媒体识别摘要（`/api/v1/media/recognize_file`）。 */
+export interface MpStorageRecognizeResult {
+  title: string;
+  originalTitle: string;
+  type: string;
+  year: string;
+  seasonEpisode: string;
+  mediaSource: string;
+  mediaId: string;
+  overview: string;
+  /** 海报相对路径，交由仓库统一解析。 */
+  posterPath: string;
+  /** 全剧总集数（TMDB 元数据），未知为 0。 */
+  episodeCount: number;
+  /** 全剧季数，未知为 0。 */
+  seasonCount: number;
+  /** 本次命中的具体季集，如 `S01E02`。 */
+  itemEpisode: string;
+}
+
 export interface MpTransferHistoryItem {
   id: number;
   title: string;
@@ -1099,11 +1125,12 @@ export interface MpAgentPetDeclaration {
   randomActions: string[];
 }
 
-/** 描述后端 `/api/v1/system/global/user` 返回的 Agent 启用状态与默认形象策略。 */
+/** 描述后端 `/api/v1/system/global/user` 返回的 Agent 与 App 资源搜索策略。 */
 export interface MpAgentGlobalPolicy {
   enabled: boolean;
   hideEntry: boolean;
   defaultPetId: string;
+  resourceSearchEnable: boolean;
 }
 
 /** 描述当前用户在默认、内置与插件助手间的持久化选择。 */
@@ -1565,6 +1592,24 @@ function boolVal(obj: Record<string, Object> | null, key: string, fallback: bool
   return String(v).toLowerCase() === 'true';
 }
 
+/** 解析后端 `APP_RESOURCE_SEARCH_ENABLE` 全局开关；缺省、空值或旧后端默认返回 `true`，仅显式禁用值返回 `false`。 */
+export function parseResourceSearchEnable(root: Record<string, Object> | null): boolean {
+  if (!root) { return true; }
+  const v = root['APP_RESOURCE_SEARCH_ENABLE'];
+  if (v === null || v === undefined) { return true; }
+  if (typeof v === 'boolean') { return v; }
+  if (typeof v === 'number') { return v !== 0; }
+  if (typeof v === 'string') {
+    const normalized = v.trim().toLowerCase();
+    if (normalized.length === 0) { return true; }
+    if (normalized === 'false' || normalized === '0' || normalized === 'no' || normalized === 'off') {
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
 function parseJsonSafe(raw: string): Object | null {
   try {
     if (!raw || raw.trim().length === 0) { return null; }
@@ -1625,6 +1670,8 @@ export function formatSpeed(bytesPerSec: number): string {
  * 100% 消费真实 MoviePilot V3 REST API，严禁在运行时回退虚假演示数据。
  */
 export class MoviePilotRepository {
+  /** AppStorage 键：后端全局资源搜索开关（默认 `true`，兼容未下发该字段的旧后端）。 */
+  static readonly KEY_APP_RESOURCE_SEARCH_ENABLE: string = 'mp_app_resource_search_enable';
   private static instance: MoviePilotRepository | null = null;
   private storagePlaybackSequence: number = 0;
   readonly transport: NativeRcpTransport = new NativeRcpTransport();
@@ -1668,12 +1715,38 @@ export class MoviePilotRepository {
     return Number.isFinite(level) && level >= 0 ? Math.trunc(level) : null;
   }
 
+  /** 同步资源搜索全局开关到 AppStorage（兼容无 ArkUI 全局对象的单测环境）。 */
+  private static setAppStorageResourceSearchEnable(enabled: boolean): void {
+    try {
+      AppStorage.setOrCreate<boolean>(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE, enabled);
+    } catch {
+      // ignore in non-ArkUI unit test harness
+    }
+  }
+
+  /** 读取当前生效的 `APP_RESOURCE_SEARCH_ENABLE` 状态（默认 `true`）。 */
+  static isResourceSearchEnabled(): boolean {
+    try {
+      const enabled = AppStorage.get<boolean>(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE);
+      return enabled !== false;
+    } catch {
+      return true;
+    }
+  }
+
   static shared(): MoviePilotRepository {
     if (!MoviePilotRepository.instance) {
       const repo = new MoviePilotRepository();
       repo.transport.cfAccessTokenProvider = (requestUrl: string): string => {
         return CloudflareAccessOAuthManager.shared().getAccessTokenForUrl(requestUrl);
       };
+      try {
+        if (AppStorage.get<boolean>(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE) === undefined) {
+          AppStorage.setOrCreate<boolean>(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE, true);
+        }
+      } catch {
+        // ignore in non-ArkUI unit test harness
+      }
       MoviePilotRepository.instance = repo;
     }
     return MoviePilotRepository.instance;
@@ -1818,6 +1891,7 @@ export class MoviePilotRepository {
     this.transport.setBaseUrl(this.baseUrl);
     if (originChanged) {
       this.resetImageConfigState(this.baseUrl);
+      MoviePilotRepository.setAppStorageResourceSearchEnable(true);
     }
     CloudflareAccessOAuthManager.shared().hydrateOrigin(this.baseUrl).catch(() => {});
     this.token = token;
@@ -1838,6 +1912,7 @@ export class MoviePilotRepository {
     this.transport.setAllowSelfSigned(allowSelfSigned);
     if (originChanged) {
       this.resetImageConfigState(this.baseUrl);
+      MoviePilotRepository.setAppStorageResourceSearchEnable(true);
     }
     CloudflareAccessOAuthManager.shared().hydrateOrigin(this.baseUrl).catch(() => {});
   }
@@ -1865,6 +1940,7 @@ export class MoviePilotRepository {
     this.imageContextReadyOrigin = '';
     this.imageContextInflight = null;
     this.transport.clearCookies();
+    MoviePilotRepository.setAppStorageResourceSearchEnable(true);
   }
 
   private normalizeExternalImageUrl(rawUrl: string): string {
@@ -2035,6 +2111,7 @@ export class MoviePilotRepository {
     return RustCoreBridge.buildV3EndpointUrl(this.baseUrl, segments, query, trailingSlash);
   }
 
+  /** 使用当前实例的鉴权边界执行带查询参数的 GET 请求。 */
   async get(
     segments: string[],
     query: Record<string, string> = {},
@@ -2080,6 +2157,7 @@ export class MoviePilotRepository {
     return this.transport.execute(url, 'POST', this.token, payload, 'application/json', extraHeaders);
   }
 
+  /** 将查询参数与 JSON 请求体分别编码，保留存储操作的原始文件定位信息。 */
   async postJsonQuery(segments: string[], query: Record<string, string>, payload: string, trailingSlash: boolean = false): Promise<NativeHttpResponse> {
     const url = this.buildEndpointUrlSafe(segments, query, trailingSlash);
     return this.transport.execute(url, 'POST', this.token, payload, 'application/json');
@@ -2594,7 +2672,8 @@ export class MoviePilotRepository {
     try {
       await Promise.all([
         this.get(['media', 'source']).then(() => {}).catch(() => {}),
-        this.refreshGlobalImageSettings()
+        this.refreshGlobalImageSettings(),
+        this.fetchGlobalAgentPolicy().then(() => {}).catch(() => {})
       ]);
       if (this.baseUrl.length > 0) {
         this.imageContextReadyOrigin = this.baseUrl;
@@ -3687,7 +3766,11 @@ export class MoviePilotRepository {
     return ok;
   }
 
-  async fetchDashboardStats(): Promise<MpDashboardStats> {
+  /** 拉取仪表盘汇总统计；当资源搜索策略关闭或显式禁用时跳过 `dashboard/downloader` 请求。 */
+  async fetchDashboardStats(includeDownloader?: boolean): Promise<MpDashboardStats> {
+    const shouldFetchDownloader = includeDownloader === undefined
+      ? MoviePilotRepository.isResourceSearchEnabled()
+      : includeDownloader;
     const stats: MpDashboardStats = {
       movieCount: 0, tvCount: 0, episodeCount: 0, userCount: 0, musicCount: 0,
       movieMonthly: 0, tvMonthly: 0, episodeMonthly: 0, musicMonthly: 0,
@@ -3695,10 +3778,11 @@ export class MoviePilotRepository {
       downloadSpeed: 0, uploadSpeed: 0, downloadSize: 0, uploadSize: 0,
       memoryPercent: 0, memoryUsedBytes: 0, transferCounts: [], scheduleCount: 0
     };
+    const emptyDownloaderResp: NativeHttpResponse = { status: 200, body: '{}' };
     const results = await Promise.all([
       this.get(['dashboard', 'statistic']),
       this.get(['dashboard', 'storage']),
-      this.get(['dashboard', 'downloader']),
+      shouldFetchDownloader ? this.get(['dashboard', 'downloader']) : Promise.resolve<NativeHttpResponse>(emptyDownloaderResp),
       this.get(['dashboard', 'memory']),
       this.get(['dashboard', 'transfer']),
       this.get(['dashboard', 'schedule'])
@@ -3720,12 +3804,14 @@ export class MoviePilotRepository {
       stats.storageUsedBytes = numVal(stor, 'used_storage');
       stats.storageTotalBytes = numVal(stor, 'total_storage');
     }
-    const dl = unwrapObject(parseJsonSafe(results[2].body));
-    if (dl) {
-      stats.downloadSpeed = numVal(dl, 'download_speed');
-      stats.uploadSpeed = numVal(dl, 'upload_speed');
-      stats.downloadSize = numVal(dl, 'download_size');
-      stats.uploadSize = numVal(dl, 'upload_size');
+    if (shouldFetchDownloader) {
+      const dl = unwrapObject(parseJsonSafe(results[2].body));
+      if (dl) {
+        stats.downloadSpeed = numVal(dl, 'download_speed');
+        stats.uploadSpeed = numVal(dl, 'upload_speed');
+        stats.downloadSize = numVal(dl, 'download_size');
+        stats.uploadSize = numVal(dl, 'upload_size');
+      }
     }
     const memParsed = parseJsonSafe(results[3].body);
     if (Array.isArray(memParsed) && (memParsed as Object[]).length >= 2) {
@@ -4380,6 +4466,178 @@ export class MoviePilotRepository {
       });
     }
     return out;
+  }
+
+  /** 重命名存储文件或目录（`POST /api/v1/storage/rename`）。 */
+  async renameStorageItem(
+    file: MpStorageFile,
+    newName: string,
+    recursive: boolean = false,
+    sourceStorage: string = ''
+  ): Promise<MpStorageActionResult> {
+    const clean = newName.trim();
+    if (clean.length === 0) { return { ok: false, message: '新名称不能为空' }; }
+    if (clean.indexOf('/') >= 0 || clean.indexOf('\\') >= 0) {
+      return { ok: false, message: '名称不能包含路径分隔符' };
+    }
+    const reference = sourceStorage.length > 0 ? sourceStorage : (file.storage || 'local');
+    const query: Record<string, string> = {};
+    query['new_name'] = clean;
+    if (recursive) { query['recursive'] = 'true'; }
+    const payload = stringifyStorageRequest(storageFileRequestItem(file, reference));
+    const resp = await this.postJsonQuery(['storage', 'rename'], query, payload);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const rawMsg = root ? strVal(root, 'message') : '';
+    return {
+      ok,
+      message: rawMsg.length > 0 ? rawMsg : (ok ? `已重命名为「${clean}」` : `重命名失败（HTTP ${resp.status}）`)
+    };
+  }
+
+  /** 在指定目录创建子文件夹（`POST /api/v1/storage/mkdir`）。 */
+  async createStorageFolder(
+    directory: MpStorageFile,
+    name: string,
+    sourceStorage: string = ''
+  ): Promise<MpStorageActionResult> {
+    const clean = name.trim();
+    if (clean.length === 0) { return { ok: false, message: '文件夹名称不能为空' }; }
+    if (clean.indexOf('/') >= 0 || clean.indexOf('\\') >= 0) {
+      return { ok: false, message: '名称不能包含路径分隔符' };
+    }
+    const reference = sourceStorage.length > 0 ? sourceStorage : (directory.storage || 'local');
+    const payload = stringifyStorageRequest(storageFileRequestItem(directory, reference));
+    const query: Record<string, string> = {};
+    query['name'] = clean;
+    const resp = await this.postJsonQuery(['storage', 'mkdir'], query, payload);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const rawMsg = root ? strVal(root, 'message') : '';
+    return {
+      ok,
+      message: rawMsg.length > 0 ? rawMsg : (ok ? `已创建文件夹「${clean}」` : `创建文件夹失败（HTTP ${resp.status}）`)
+    };
+  }
+
+  /** 删除存储文件或目录（`POST /api/v1/storage/delete`）。 */
+  async deleteStorageItem(
+    file: MpStorageFile,
+    sourceStorage: string = ''
+  ): Promise<MpStorageActionResult> {
+    const reference = sourceStorage.length > 0 ? sourceStorage : (file.storage || 'local');
+    const payload = stringifyStorageRequest(storageFileRequestItem(file, reference));
+    const resp = await this.postJson(['storage', 'delete'], payload);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const rawMsg = root ? strVal(root, 'message') : '';
+    return {
+      ok,
+      message: rawMsg.length > 0 ? rawMsg : (ok ? `已删除「${file.name}」` : `删除失败（HTTP ${resp.status}）`)
+    };
+  }
+
+  /** 识别存储路径对应的媒体身份（`GET /api/v1/media/recognize_file`）。 */
+  async recognizeStoragePath(path: string): Promise<MpStorageRecognizeResult | null> {
+    const cleaned = path.trim();
+    if (cleaned.length === 0) { return null; }
+    const query: Record<string, string> = {};
+    query['path'] = cleaned;
+    const resp = await this.get(['media', 'recognize_file'], query);
+    if (resp.status < 200 || resp.status >= 300) { return null; }
+    // 统一响应封装为 `{success, message, data}`，识别实体位于 `data` 内。
+    const root = unwrapObject(parseJsonSafe(resp.body));
+    if (!root) { return null; }
+    const metaRaw: Object | undefined = root['meta_info'];
+    const mediaRaw: Object | undefined = root['media_info'];
+    const meta = asRec(metaRaw);
+    const media = asRec(mediaRaw);
+    const title = strVal(media, 'title') || strVal(media, 'name') || strVal(meta, 'name') || strVal(meta, 'title');
+    if (title.length === 0) { return null; }
+
+    /** 季集数字不足两位时补零，保持识别结果的规范显示。 */
+    const pad2 = (value: number): string => {
+      const text = String(Math.round(value));
+      return text.length >= 2 ? text : `0${text}`;
+    };
+    const beginSeason = numVal(meta, 'begin_season', -1);
+    const beginEpisode = numVal(meta, 'begin_episode', -1);
+    const endEpisode = numVal(meta, 'end_episode', -1);
+    let itemEpisode = '';
+    if (beginSeason >= 0 && beginEpisode >= 0) {
+      itemEpisode = `S${pad2(beginSeason)}E${pad2(beginEpisode)}`;
+      if (endEpisode > beginEpisode) { itemEpisode += `-E${pad2(endEpisode)}`; }
+    } else {
+      itemEpisode = strVal(meta, 'season_episode');
+    }
+
+    const seasonsRec: Object | undefined = media ? media['seasons'] : undefined;
+    const seasons = asRec(seasonsRec);
+    let seasonsEpisodes = 0;
+    let seasonsCount = 0;
+    if (seasons) {
+      const keys = Object.keys(seasons);
+      seasonsCount = keys.length;
+      for (let i = 0; i < keys.length; i++) {
+        const list = seasons[keys[i]];
+        if (Array.isArray(list)) { seasonsEpisodes += (list as Object[]).length; }
+      }
+    }
+    const episodeCount = numVal(media, 'number_of_episodes', 0) > 0
+      ? Math.round(numVal(media, 'number_of_episodes', 0)) : seasonsEpisodes;
+    const seasonCount = numVal(media, 'number_of_seasons', 0) > 0
+      ? Math.round(numVal(media, 'number_of_seasons', 0)) : seasonsCount;
+
+    return {
+      title,
+      originalTitle: strVal(media, 'original_title') || strVal(media, 'en_title'),
+      type: strVal(media, 'type') || strVal(meta, 'type'),
+      year: strVal(media, 'year') || strVal(meta, 'year'),
+      seasonEpisode: itemEpisode,
+      mediaSource: strVal(media, 'media_source') || strVal(meta, 'media_source'),
+      mediaId: strVal(media, 'media_id') || strVal(meta, 'media_id'),
+      overview: strVal(media, 'overview'),
+      posterPath: strVal(media, 'poster_path'),
+      episodeCount,
+      seasonCount,
+      itemEpisode
+    };
+  }
+
+  /** 按路径自动识别并刮削存储项目（`POST /api/v1/media/scrape/{storage}`）。 */
+  async scrapeStorageItem(
+    file: MpStorageFile,
+    sourceStorage: string = ''
+  ): Promise<MpStorageActionResult> {
+    if (file.path.trim().length === 0) { return { ok: false, message: '刮削路径无效' }; }
+    const reference = sourceStorage.length > 0 ? sourceStorage : (file.storage || 'local');
+    const payload = stringifyStorageRequest(storageFileRequestItem(file, reference));
+    const resp = await this.postJsonQuery(['media', 'scrape', reference], {}, payload);
+    const root = asRec(parseJsonSafe(resp.body));
+    const ok = root ? boolVal(root, 'success', resp.status >= 200 && resp.status < 300)
+      : (resp.status >= 200 && resp.status < 300);
+    const rawMsg = root ? strVal(root, 'message') : '';
+    return {
+      ok,
+      message: rawMsg.length > 0 ? rawMsg : (ok ? `「${file.name}」刮削完成` : `刮削失败（HTTP ${resp.status}）`)
+    };
+  }
+
+  /** 订阅系统处理进度 SSE；返回取消函数，操作结束后必须调用以释放连接。 */
+  startSystemProgressStream(
+    processType: string,
+    onProgress: (percent: number, text: string) => void
+  ): () => void {
+    if (processType.length === 0) { return () => {}; }
+    const url = this.buildEndpointUrlSafe(['system', 'progress', processType], {}, false);
+    return this.transport.startSseGet(url, this.token, {}, (ev: SseEventChunk) => {
+      const rec = asRec(parseJsonSafe(ev.data));
+      if (!rec) { return; }
+      onProgress(numVal(rec, 'value', 0), strVal(rec, 'text'));
+    });
   }
 
   async fetchTransferHistory(page: number = 1, count: number = 30): Promise<MpTransferHistoryItem[]> {
@@ -8164,20 +8422,34 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
-  /** 读取后端全局用户设置中的 Agent 启用状态与默认助手形象策略。 */
+  /** 读取后端全局用户设置中的 Agent 与 App 资源搜索策略，并同步到 `AppStorage`。 */
   async fetchGlobalAgentPolicy(): Promise<MpAgentGlobalPolicy | null> {
+    const requestGeneration = this.nativePasskeySessionGeneration;
+    const requestOrigin = this.baseUrl;
+    const requestToken = this.token;
     const resp = await this.get(['system', 'global', 'user']);
+    if (
+      requestGeneration !== this.nativePasskeySessionGeneration ||
+      requestOrigin !== this.baseUrl ||
+      requestToken !== this.token
+    ) {
+      return null;
+    }
     if (resp.status < 200 || resp.status >= 300) {
       return null;
     }
     const root = unwrapObject(parseJsonSafe(resp.body));
     if (!root) {
-      return { enabled: false, hideEntry: false, defaultPetId: '' };
+      MoviePilotRepository.setAppStorageResourceSearchEnable(true);
+      return { enabled: false, hideEntry: false, defaultPetId: '', resourceSearchEnable: true };
     }
+    const resourceSearchEnable = parseResourceSearchEnable(root);
+    MoviePilotRepository.setAppStorageResourceSearchEnable(resourceSearchEnable);
     return {
       enabled: boolVal(root, 'AI_AGENT_ENABLE', false),
       hideEntry: boolVal(root, 'AI_AGENT_HIDE_ENTRY', false),
-      defaultPetId: strVal(root, 'AI_AGENT_PET').trim()
+      defaultPetId: strVal(root, 'AI_AGENT_PET').trim(),
+      resourceSearchEnable: resourceSearchEnable
     };
   }
 

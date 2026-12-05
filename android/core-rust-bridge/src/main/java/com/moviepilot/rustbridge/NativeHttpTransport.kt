@@ -211,7 +211,10 @@ class NativeHttpTransport(
                 val isSameOrigin = !server.isNullOrBlank() && RustCoreBridge.containsUrl(server, reqUrl)
                 if (isSameOrigin) {
                     val firstResp = chain.proceed(original)
-                    val isImageEndpoint = reqUrl.contains("/api/v1/system/img/") || reqUrl.contains("/api/v1/system/cache/image")
+                    val isImageEndpoint =
+                        reqUrl.contains("/api/v1/system/img/") ||
+                            reqUrl.contains("/api/v1/system/cache/image") ||
+                            reqUrl.contains("/api/v1/mediaserver/chapter-image")
                     if (firstResp.code == 401 && isImageEndpoint && !server.isNullOrBlank() && !token.isNullOrBlank()) {
                         firstResp.close()
                         primeMediaSourceCookie(server, token)
@@ -395,6 +398,7 @@ class NativeHttpTransport(
         body: String? = null,
         contentType: String = "application/json; charset=utf-8",
         extraHeaders: Map<String, String> = emptyMap(),
+        readTimeoutSeconds: Long? = null,
     ): NativeHttpResponse = withContext(Dispatchers.IO) {
         val onAuthFailure = authFailureHandler(url, token)
         val reqBuilder = Request.Builder().url(url)
@@ -412,7 +416,12 @@ class NativeHttpTransport(
             "PATCH" -> reqBuilder.patch(requestBody ?: "".toRequestBody(contentType.toMediaType()))
             else -> reqBuilder.method(method.uppercase(), requestBody)
         }
-        client().newCall(reqBuilder.build()).execute().use { resp ->
+        val callClient = if (readTimeoutSeconds != null) {
+            client().newBuilder().readTimeout(readTimeoutSeconds, TimeUnit.SECONDS).build()
+        } else {
+            client()
+        }
+        callClient.newCall(reqBuilder.build()).execute().use { resp ->
             val headersMap = resp.headers.names().associateWith { resp.headers[it].orEmpty() }
             val bodyText = resp.body?.string().orEmpty()
             notifyAuthDecision(onAuthFailure, resp.code, bodyText)

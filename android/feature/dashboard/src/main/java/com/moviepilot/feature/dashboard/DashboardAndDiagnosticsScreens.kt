@@ -1,6 +1,5 @@
 package com.moviepilot.feature.dashboard
 
-import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -137,68 +136,16 @@ import com.moviepilot.rustbridge.SystemModuleStatusDto
 import com.moviepilot.rustbridge.UserIdentity
 import com.moviepilot.rustcore.PermissionsFfi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-
-/** 「我的」仪表盘可编排模块项（支持开关显隐与顺序持久化）。 */
-private data class DashboardModuleToggle(val id: String, val title: String, val enabled: Boolean)
-
-/** 返回「我的」仪表盘默认模块编排顺序（`社区勋章` 置顶紧随用户身份卡之后，对齐 iOS 布局）。 */
-fun defaultDashboardModuleIds(): List<String> = defaultDashboardModules().map { it.id }
-
-private const val DASHBOARD_MODULES_PREFS_NAME = "mp_dashboard_modules_v4"
-
-private fun defaultDashboardModules(): List<DashboardModuleToggle> = listOf(
-    DashboardModuleToggle("community", "社区勋章", true),
-    DashboardModuleToggle("media_stats", "媒体库统计", true),
-    DashboardModuleToggle("storage", "存储空间", true),
-    DashboardModuleToggle("downloader", "下载器", true),
-    DashboardModuleToggle("cpu", "CPU 占用", true),
-    DashboardModuleToggle("memory", "内存占用", true),
-    DashboardModuleToggle("trend", "整理趋势", true),
-    DashboardModuleToggle("bg_services", "后台服务", true),
-    DashboardModuleToggle("plugin_widgets", "插件仪表盘", true),
-)
-
-private fun loadPersistedDashboardModules(context: Context): List<DashboardModuleToggle> {
-    val defaults = defaultDashboardModules()
-    val raw = context.getSharedPreferences(DASHBOARD_MODULES_PREFS_NAME, Context.MODE_PRIVATE)
-        .getString("modules_spec", null)
-        ?.takeIf { it.isNotBlank() } ?: return defaults
-    val byId = defaults.associateBy { it.id }
-    val seen = LinkedHashSet<String>()
-    val result = mutableListOf<DashboardModuleToggle>()
-    raw.split(",").forEach { token ->
-        val parts = token.split(":")
-        val id = parts.getOrNull(0)?.trim().orEmpty()
-        val def = byId[id] ?: return@forEach
-        if (seen.add(id)) {
-            result += def.copy(enabled = parts.getOrNull(1)?.equals("1") ?: def.enabled)
-        }
-    }
-    defaults.forEach { module ->
-        if (seen.add(module.id)) {
-            if (module.id == "cpu") {
-                val memoryIndex = result.indexOfFirst { it.id == "memory" }
-                if (memoryIndex >= 0) result.add(memoryIndex, module) else result += module
-            } else {
-                result += module
-            }
-        }
-    }
-    return result
-}
-
-private fun savePersistedDashboardModules(context: Context, list: List<DashboardModuleToggle>) {
-    val encoded = list.joinToString(",") { "${it.id}:${if (it.enabled) "1" else "0"}" }
-    context.getSharedPreferences(DASHBOARD_MODULES_PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .putString("modules_spec", encoded)
-        .apply()
-}
 
 /**
  * 「我的」个人中心与仪表盘：顶部展示用户头像与身份铭牌卡（`DashboardUserProfileCard`），
@@ -225,76 +172,175 @@ fun DashboardScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val session by repository.session.collectAsState()
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
     val auth = session as? SessionState.Authenticated
     val isAdmin = permissions?.admin != false
-    val initialCache = remember { repository.cachedDashboard }
+    val dashboardScopeKey = auth?.let {
+        dashboardModulesScopeKey(it.serverUrl, it.identity.id, it.identity.name)
+    } ?: "signed-out"
+    val initialCache = remember(repository, dashboardScopeKey) { repository.cachedDashboard }
 
-    var stats by remember { mutableStateOf(initialCache?.stats ?: DashboardStatsDto()) }
-    var communityProfile by remember {
+    var savedModules by remember(dashboardScopeKey) {
+        mutableStateOf(loadPersistedDashboardModules(context, dashboardScopeKey))
+    }
+    var pluginMetas by remember(dashboardScopeKey) {
+        mutableStateOf(initialCache?.pluginMetas.orEmpty().distinctBy(::pluginDashboardModuleId))
+    }
+    var stats by remember(dashboardScopeKey) { mutableStateOf(initialCache?.stats ?: DashboardStatsDto()) }
+    var communityProfile by remember(dashboardScopeKey) {
         mutableStateOf(
             initialCache?.communityProfileJson?.let { raw ->
                 runCatching { medalJson.decodeFromString<CommunityProfile>(raw) }.getOrNull()
             },
         )
     }
-    var bgServices by remember { mutableStateOf(initialCache?.schedules ?: emptyList()) }
-    var pluginWidgets by remember {
-        mutableStateOf<List<Pair<PluginDashboardMetaDto, String>>>(
-            initialCache?.pluginMetas?.mapNotNull { meta ->
-                initialCache.pluginWidgets["${meta.id}:${meta.key}"]?.let { Pair(meta, it) }
-            } ?: emptyList(),
+    var bgServices by remember(dashboardScopeKey) { mutableStateOf(initialCache?.schedules ?: emptyList()) }
+    var pluginWidgets by remember(dashboardScopeKey) {
+        mutableStateOf<Map<String, String>>(
+            initialCache?.pluginMetas.orEmpty()
+                .distinctBy(::pluginDashboardModuleId)
+                .mapNotNull { meta ->
+                    lookupCachedPluginWidget(initialCache?.pluginWidgets, meta)?.let { body ->
+                        pluginDashboardModuleId(meta) to body
+                    }
+                }
+                .toMap(),
         )
     }
-    var showModulesSheet by remember { mutableStateOf(false) }
-    var isInitialLoading by remember { mutableStateOf(initialCache == null) }
-    var isRefreshing by remember { mutableStateOf(false) }
-    val modules = remember {
+    var showModulesSheet by remember(dashboardScopeKey) { mutableStateOf(false) }
+    var isInitialLoading by remember(dashboardScopeKey) { mutableStateOf(initialCache == null) }
+    var isRefreshing by remember(dashboardScopeKey) { mutableStateOf(false) }
+    var dashboardRefreshRevision by remember(dashboardScopeKey) { mutableIntStateOf(0) }
+    var lastLoadedRevision by remember(dashboardScopeKey) {
+        mutableIntStateOf(if (initialCache != null) 0 else -1)
+    }
+    var loadedDownloaderStats by remember(dashboardScopeKey) {
+        mutableStateOf(initialCache?.includesDownloaderStats == true)
+    }
+    val modules = remember(dashboardScopeKey) {
         mutableStateListOf<DashboardModuleToggle>().apply {
-            addAll(loadPersistedDashboardModules(context))
+            addAll(mergeDashboardModules(savedModules, pluginMetas))
         }
     }
 
-    suspend fun loadDashboard() {
-        coroutineScope {
-            val statsDef = async { repository.fetchDashboardStats() }
-            val medalDef = async { repository.fetchCommunityProfileJson() }
-            val svcDef = async { if (isAdmin) repository.fetchScheduledServices() else emptyList() }
-            val metaDef = async { repository.fetchPluginDashboardMetas() }
+    fun isCurrentSessionScope(): Boolean {
+        val currentAuth = repository.session.value as? SessionState.Authenticated ?: return false
+        return dashboardModulesScopeKey(
+            currentAuth.serverUrl,
+            currentAuth.identity.id,
+            currentAuth.identity.name,
+        ) == dashboardScopeKey
+    }
 
-            val loadedStats = statsDef.await()
-            val rawMedal = medalDef.await()
-            val loadedServices = svcDef.await()
-            val metas = metaDef.await()
-
-            stats = loadedStats
-            rawMedal?.let { raw ->
-                communityProfile = runCatching { medalJson.decodeFromString<CommunityProfile>(raw) }.getOrNull()
-            }
-            bgServices = loadedServices
-            val loaded = mutableListOf<Pair<PluginDashboardMetaDto, String>>()
-            val widgetMap = mutableMapOf<String, String>()
-            metas.take(4).forEach { meta ->
-                repository.fetchPluginDashboardWidgetJson(meta.id, meta.key)?.let { body ->
-                    loaded += meta to body
-                    widgetMap["${meta.id}:${meta.key}"] = body
+    /** 以有界并发拉取指定插件仪表盘页面 JSON，解除 4 项上限同时避免高并发冲击后端。 */
+    suspend fun fetchPluginWidgetsConcurrently(metas: List<PluginDashboardMetaDto>): Map<String, String> = coroutineScope {
+        if (metas.isEmpty()) return@coroutineScope emptyMap()
+        val semaphore = Semaphore(4)
+        val results = metas.map { meta ->
+            async {
+                semaphore.withPermit {
+                    currentCoroutineContext().ensureActive()
+                    val body = repository.fetchPluginDashboardWidgetJson(meta.id, meta.key)
+                    currentCoroutineContext().ensureActive()
+                    body?.let { pluginDashboardModuleId(meta) to it }
                 }
             }
-            pluginWidgets = loaded
-            repository.cachedDashboard = DashboardSessionSnapshot(
-                stats = loadedStats,
-                communityProfileJson = rawMedal,
-                schedules = loadedServices,
-                pluginMetas = metas,
-                pluginWidgets = widgetMap,
-            )
-            isInitialLoading = false
-            isRefreshing = false
+        }.awaitAll()
+        buildMap {
+            results.forEach { entry ->
+                if (entry != null) put(entry.first, entry.second)
+            }
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (repository.cachedDashboard == null) {
-            loadDashboard()
+    fun persistVisibleModules(resetToDefaults: Boolean = false) {
+        val updatedPersisted = if (resetToDefaults) {
+            modules.map { PersistedDashboardModule(id = it.id, enabled = it.enabled) }
+        } else {
+            reconcilePersistedDashboardModules(savedModules, modules.toList())
+        }
+        savedModules = updatedPersisted
+        savePersistedDashboardModules(context, dashboardScopeKey, updatedPersisted)
+    }
+
+    /** 仅补拉新开启且尚未缓存的插件仪表盘，不触发整页重拉与下拉刷新闪烁。 */
+    suspend fun fetchMissingEnabledPluginWidgets() {
+        if (!isCurrentSessionScope()) return
+        val missing = missingEnabledPluginDashboardMetas(modules.toList(), pluginWidgets)
+        if (missing.isEmpty()) return
+        val fetched = fetchPluginWidgetsConcurrently(missing)
+        if (fetched.isEmpty() || !isCurrentSessionScope()) return
+        val mergedWidgets = pluginWidgets + fetched
+        pluginWidgets = mergedWidgets
+        repository.cachedDashboard?.let { cached ->
+            repository.cachedDashboard = cached.copy(
+                pluginMetas = pluginMetas,
+                pluginWidgets = cached.pluginWidgets + fetched,
+            )
+        }
+    }
+
+    suspend fun loadDashboard(requestRevision: Int) {
+        val allowDownloader = repository.resourceSearchEnabled.value
+        try {
+            coroutineScope {
+                val statsDef = async { repository.fetchDashboardStats(includeDownloader = allowDownloader) }
+                val medalDef = async { repository.fetchCommunityProfileJson() }
+                val svcDef = async { if (isAdmin) repository.fetchScheduledServices() else emptyList() }
+                val metaDef = async { repository.fetchPluginDashboardMetas() }
+
+                val loadedStats = statsDef.await()
+                val rawMedal = medalDef.await()
+                val loadedServices = svcDef.await()
+                val metas = metaDef.await().distinctBy(::pluginDashboardModuleId)
+                currentCoroutineContext().ensureActive()
+                if (requestRevision != dashboardRefreshRevision || !isCurrentSessionScope()) return@coroutineScope
+
+                stats = loadedStats
+                rawMedal?.let { raw ->
+                    communityProfile = runCatching { medalJson.decodeFromString<CommunityProfile>(raw) }.getOrNull()
+                }
+                bgServices = loadedServices
+                pluginMetas = metas
+                lastLoadedRevision = requestRevision
+                loadedDownloaderStats = allowDownloader
+
+                val mergedModules = mergeDashboardModules(savedModules, metas)
+                modules.clear()
+                modules.addAll(mergedModules)
+
+                val enabledMetas = enabledPluginDashboardMetas(mergedModules)
+                val widgetMap = fetchPluginWidgetsConcurrently(enabledMetas)
+                currentCoroutineContext().ensureActive()
+                if (requestRevision != dashboardRefreshRevision || !isCurrentSessionScope()) return@coroutineScope
+
+                pluginWidgets = widgetMap
+                repository.cachedDashboard = DashboardSessionSnapshot(
+                    stats = loadedStats,
+                    communityProfileJson = rawMedal,
+                    schedules = loadedServices,
+                    pluginMetas = metas,
+                    pluginWidgets = widgetMap,
+                    includesDownloaderStats = allowDownloader,
+                )
+            }
+        } finally {
+            if (requestRevision == dashboardRefreshRevision) {
+                isInitialLoading = false
+                isRefreshing = false
+            }
+        }
+    }
+
+    LaunchedEffect(dashboardScopeKey, dashboardRefreshRevision, resourceSearchEnabled) {
+        if (auth == null) return@LaunchedEffect
+        val needsRevisionLoad = dashboardRefreshRevision > lastLoadedRevision
+        val needsDownloaderLoad = resourceSearchEnabled && !loadedDownloaderStats
+        if (needsRevisionLoad || needsDownloaderLoad) {
+            isRefreshing = !isInitialLoading
+            loadDashboard(dashboardRefreshRevision)
+        } else {
+            fetchMissingEnabledPluginWidgets()
         }
     }
 
@@ -311,8 +357,7 @@ fun DashboardScreen(
         PullToRefreshBox(
             isRefreshing = isRefreshing,
             onRefresh = {
-                isRefreshing = true
-                scope.launch { loadDashboard() }
+                dashboardRefreshRevision += 1
             },
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -523,12 +568,13 @@ fun DashboardScreen(
             }
 
             fun isPairableModule(id: String): Boolean = when (id) {
-                "storage", "downloader", "cpu", "memory", "trend" -> true
+                "storage", "cpu", "memory", "trend" -> true
+                DOWNLOADER_DASHBOARD_MODULE_ID -> resourceSearchEnabled
                 "bg_services" -> bgServices.isNotEmpty()
                 else -> false
             }
 
-            val enabledModules = modules.filter { it.enabled }
+            val enabledModules = visibleDashboardModules(modules, resourceSearchEnabled).filter { it.enabled }
 
             if (isInitialLoading) {
                 NativeDashboardSkeleton()
@@ -687,15 +733,18 @@ fun DashboardScreen(
                             }
                         }
 
-                        "plugin_widgets" -> pluginWidgets.forEach { (meta, widgetJson) ->
-                            item(key = "plugin-widget-${meta.id}-${meta.key}") {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    NativeSectionHeader(title = meta.name.ifBlank { meta.id }, subtitle = "插件仪表盘")
-                                    NativePluginDataPageView(
-                                        rawPageJson = widgetJson,
-                                        resolveImageUrl = { repository.resolveImageUrl(it) },
-                                        scrollable = false,
-                                    )
+                        else -> mod.pluginMeta?.let { meta ->
+                            val widgetJson = pluginWidgets[mod.id]
+                            if (widgetJson != null) {
+                                item(key = "plugin-widget-${mod.id}") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        NativeSectionHeader(title = meta.name.ifBlank { meta.id }, subtitle = "插件仪表盘")
+                                        NativePluginDataPageView(
+                                            rawPageJson = widgetJson,
+                                            resolveImageUrl = { repository.resolveImageUrl(it) },
+                                            scrollable = false,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -741,74 +790,114 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("编辑我的模块", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                        Text("开关显隐并调整仪表盘组件展示顺序", color = colors.textSecondary, fontSize = 12.5.sp)
+                        Text("开关显隐并调整内置及插件仪表盘展示顺序", color = colors.textSecondary, fontSize = 12.5.sp)
                     }
                     NativeAdaptivePill(
                         title = "恢复默认",
                         selected = false,
                         onClick = {
+                            val reset = resetDashboardModulesPreservingGated(
+                                previousModules = modules.toList(),
+                                previousSaved = savedModules,
+                                pluginMetas = pluginMetas,
+                                resourceSearchEnabled = resourceSearchEnabled,
+                            )
                             modules.clear()
-                            modules.addAll(defaultDashboardModules())
-                            savePersistedDashboardModules(context, modules)
+                            modules.addAll(reset)
+                            persistVisibleModules(resetToDefaults = true)
+                            scope.launch { fetchMissingEnabledPluginWidgets() }
                         },
                     )
                 }
+                val editableModules = visibleDashboardModules(modules, resourceSearchEnabled)
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                 ) {
-                    items(modules.size, key = { modules[it].id }) { idx ->
-                        val mod = modules[idx]
+                    items(editableModules.size, key = { editableModules[it].id }) { visibleIdx ->
+                        val mod = editableModules[visibleIdx]
                         CinematicPanel(padding = 12.dp, showsShadow = false) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(mod.title, color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        mod.title,
+                                        color = colors.textPrimary,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    mod.subtitle?.let { subtitle ->
+                                        Text(
+                                            subtitle,
+                                            color = colors.textSecondary,
+                                            fontSize = 11.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                                 IconButton(
                                     onClick = {
-                                        if (idx > 0) {
-                                            val item = modules.removeAt(idx)
-                                            modules.add(idx - 1, item)
-                                            savePersistedDashboardModules(context, modules)
-                                        }
+                                        val reordered = moveVisibleDashboardModule(
+                                            modules = modules.toList(),
+                                            moduleId = mod.id,
+                                            moveUp = true,
+                                            resourceSearchEnabled = resourceSearchEnabled,
+                                        )
+                                        modules.clear()
+                                        modules.addAll(reordered)
+                                        persistVisibleModules()
                                     },
-                                    enabled = idx > 0,
+                                    enabled = visibleIdx > 0,
                                     modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
                                         Icons.Rounded.ArrowUpward,
                                         contentDescription = "上移",
-                                        tint = if (idx > 0) colors.textSecondary else colors.textMuted.copy(alpha = 0.35f),
+                                        tint = if (visibleIdx > 0) colors.textSecondary else colors.textMuted.copy(alpha = 0.35f),
                                         modifier = Modifier.size(18.dp),
                                     )
                                 }
                                 IconButton(
                                     onClick = {
-                                        if (idx < modules.lastIndex) {
-                                            val item = modules.removeAt(idx)
-                                            modules.add(idx + 1, item)
-                                            savePersistedDashboardModules(context, modules)
-                                        }
+                                        val reordered = moveVisibleDashboardModule(
+                                            modules = modules.toList(),
+                                            moduleId = mod.id,
+                                            moveUp = false,
+                                            resourceSearchEnabled = resourceSearchEnabled,
+                                        )
+                                        modules.clear()
+                                        modules.addAll(reordered)
+                                        persistVisibleModules()
                                     },
-                                    enabled = idx < modules.lastIndex,
+                                    enabled = visibleIdx < editableModules.lastIndex,
                                     modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
                                         Icons.Rounded.ArrowDownward,
                                         contentDescription = "下移",
-                                        tint = if (idx < modules.lastIndex) colors.textSecondary else colors.textMuted.copy(alpha = 0.35f),
+                                        tint = if (visibleIdx < editableModules.lastIndex) colors.textSecondary else colors.textMuted.copy(alpha = 0.35f),
                                         modifier = Modifier.size(18.dp),
                                     )
                                 }
                                 Switch(
                                     checked = mod.enabled,
                                     onCheckedChange = { checked ->
-                                        modules[idx] = mod.copy(enabled = checked)
-                                        savePersistedDashboardModules(context, modules)
+                                        val rawIdx = modules.indexOfFirst { it.id == mod.id }
+                                        if (rawIdx >= 0) {
+                                            modules[rawIdx] = mod.copy(enabled = checked)
+                                            persistVisibleModules()
+                                            if (checked && mod.pluginMeta != null) {
+                                                scope.launch { fetchMissingEnabledPluginWidgets() }
+                                            }
+                                        }
                                     },
                                     colors = SwitchDefaults.colors(
                                         checkedTrackColor = colors.accent,
@@ -1001,8 +1090,21 @@ fun MessagesCenterScreen(
     val cardCols = AdaptiveDeviceLayout.cardGridColumns()
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val scope = rememberCoroutineScope()
-    val categories = remember { listOf("全部", "订阅", "整理", "下载", "站点") }
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
+    val categories = remember(resourceSearchEnabled) {
+        if (resourceSearchEnabled) {
+            listOf("全部", "订阅", "整理", "下载", "站点")
+        } else {
+            listOf("全部", "订阅", "整理", "下载")
+        }
+    }
     val pagerState = rememberPagerState(pageCount = { categories.size })
+
+    LaunchedEffect(categories) {
+        if (pagerState.currentPage >= categories.size) {
+            pagerState.scrollToPage(0)
+        }
+    }
 
     var messages by remember { mutableStateOf<List<SystemMessageDto>>(emptyList()) }
     var page by remember { mutableIntStateOf(1) }
@@ -1029,7 +1131,7 @@ fun MessagesCenterScreen(
         headerExtra = {
             ExpressivePillTabRow(
                 tabs = categories,
-                selectedIndex = pagerState.currentPage,
+                selectedIndex = pagerState.currentPage.coerceIn(0, (categories.size - 1).coerceAtLeast(0)),
                 onSelect = { idx -> scope.launch { pagerState.animateScrollToPage(idx) } },
                 scrollable = true,
                 onTintedHeader = true,
@@ -1042,7 +1144,7 @@ fun MessagesCenterScreen(
                 state = pagerState,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) { pageIdx ->
-                val cat = categories[pageIdx]
+                val cat = categories.getOrElse(pageIdx) { "全部" }
                 val filtered = remember(messages, cat) {
                     if (cat == "全部") messages else messages.filter { it.category.contains(cat) }
                 }

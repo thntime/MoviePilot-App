@@ -18,6 +18,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -71,6 +73,10 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
@@ -243,13 +249,9 @@ fun SettingsHubScreen(
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val host = serverUrl.substringAfter("://").substringBefore("/")
-    val appVersion = remember(context) {
-        runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "2.0.3"
-    }
     val listState = rememberLazyListState()
     val isAdmin = permissions?.admin != false
+    val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
 
     var showPasskeySettings by remember { mutableStateOf(false) }
     if (showPasskeySettings) {
@@ -266,18 +268,23 @@ fun SettingsHubScreen(
     var isLoading by remember { mutableStateOf(initialSummary == null) }
     var isRefreshing by remember { mutableStateOf(false) }
     var serverUpdate by remember { mutableStateOf<SystemUpdateStatusDto?>(null) }
+    var loadedSitesSummary by remember { mutableStateOf(initialSummary != null && resourceSearchEnabled) }
 
     suspend fun loadAll() {
+        val allowSites = repository.resourceSearchEnabled.value
         if (isAdmin) {
             coroutineScope {
                 val statsDef = async { repository.fetchDashboardStats() }
-                val sitesDef = async { repository.fetchSites().count { it.isActive } }
+                val sitesDef = if (allowSites) async { repository.fetchSites().count { it.isActive } } else null
                 val usersDef = async { repository.fetchUsers().size.coerceAtLeast(1) }
                 val serversDef = async { repository.fetchMediaServers().count { it.enabled } }
                 val notifDef = async { repository.fetchNotificationChannels().count { it.enabled } }
                 val authDef = async { runCatching { repository.fetchChannelAuthorizations().size }.getOrDefault(0) }
                 stats = statsDef.await()
-                activeSitesCount = sitesDef.await()
+                if (sitesDef != null) {
+                    activeSitesCount = sitesDef.await()
+                    loadedSitesSummary = true
+                }
                 usersCount = usersDef.await()
                 mediaServersCount = serversDef.await()
                 notificationsCount = notifDef.await()
@@ -296,8 +303,8 @@ fun SettingsHubScreen(
         isRefreshing = false
     }
 
-    LaunchedEffect(isAdmin) {
-        if (repository.cachedSettingsSummary == null) {
+    LaunchedEffect(isAdmin, resourceSearchEnabled) {
+        if (repository.cachedSettingsSummary == null || (isAdmin && resourceSearchEnabled && !loadedSitesSummary)) {
             loadAll()
         }
     }
@@ -410,10 +417,12 @@ fun SettingsHubScreen(
                         }
                     }
 
-                    // 2. 三枚并列快捷磁贴（站点管理 / 用户管理 / 渠道授权）
+                    // 2. 并列快捷磁贴（开启资源搜索时展示 站点管理 / 用户管理 / 渠道授权；关闭时收敛为双列 用户管理 / 渠道授权）
                     item {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            QuickTile("站点管理", "$activeSitesCount 启用", Icons.Outlined.Language, colors.success, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenSites)
+                            if (resourceSearchEnabled) {
+                                QuickTile("站点管理", "$activeSitesCount 启用", Icons.Outlined.Language, colors.success, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenSites)
+                            }
                             QuickTile("用户管理", "$usersCount 位成员", Icons.Outlined.Group, colors.accent, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenUsers)
                             QuickTile(
                                 title = "渠道授权",
@@ -446,12 +455,14 @@ fun SettingsHubScreen(
                         CinematicPanel(padding = 0.dp, showsShadow = false) {
                             Column {
                                 if (isAdmin) {
-                                    SettingsRow(Icons.Outlined.Search, "订阅与搜索", "站点范围 · 规则组", onOpenSubscribeSearch)
-                                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
-                                    SettingsRow(Icons.Outlined.Public, "媒体数据源", "搜索与元数据来源", onOpenMediaSources)
-                                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
-                                    SettingsRow(Icons.Outlined.Download, "下载器", "qBittorrent · Transmission · rTorrent", onOpenDownloaders)
-                                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                    if (resourceSearchEnabled) {
+                                        SettingsRow(Icons.Outlined.Search, "订阅与搜索", "站点范围 · 规则组", onOpenSubscribeSearch)
+                                        HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                        SettingsRow(Icons.Outlined.Public, "媒体数据源", "搜索与元数据来源", onOpenMediaSources)
+                                        HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                        SettingsRow(Icons.Outlined.Download, "下载器", "qBittorrent · Transmission · rTorrent", onOpenDownloaders)
+                                        HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                    }
                                     SettingsRow(Icons.Outlined.Dns, "媒体服务器", "$mediaServersCount 个", onOpenMediaServers, isLoadingValue = showInlineShimmer)
                                     HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
                                     SettingsRow(Icons.Outlined.Folder, "整理与目录", "目录映射与刮削", onOpenDirectories)
@@ -620,7 +631,6 @@ fun SettingsHubScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text("客户端版本", color = colors.textSecondary, fontSize = 14.sp)
-                                NativeAdaptiveBadge("v$appVersion", tint = colors.accent)
                             }
                             AppUpdateSettingsPanel(
                                 updateRepository = remember(context) { AppUpdateRepository(context) },
@@ -1221,7 +1231,9 @@ fun PluginsCenterScreen(
     var sortMode by remember { mutableStateOf("default") } // default, latest, installs, rating, name
     var showSortMenu by remember { mutableStateOf(false) }
     val installingIds = remember { mutableStateMapOf<String, Boolean>() }
-    var actionSheetPlugin by remember { mutableStateOf<PluginItemDto?>(null) }
+    var actionSheetPlugin by remember(facetSession) { mutableStateOf<PluginItemDto?>(null) }
+    var managementTarget by remember(facetSession) { mutableStateOf<PluginManagementTarget?>(null) }
+    var advancedMenuExpanded by remember(actionSheetPlugin?.id) { mutableStateOf(false) }
     var marketInstallSheetPlugin by remember { mutableStateOf<PluginItemDto?>(null) }
     var logSheetPlugin by remember { mutableStateOf<PluginItemDto?>(null) }
     var pendingResetPlugin by remember { mutableStateOf<PluginItemDto?>(null) }
@@ -1634,14 +1646,21 @@ fun PluginsCenterScreen(
         }
     }
 
-    // 对齐 iOS 插件卡片上下文菜单的原生 Material 3 底部操作面板（支持点击 `⋮` 或长按卡片呼出）
+    // 插件卡片原生菜单：补齐网页关于、分身与高级操作，保持低频功能折叠和小屏滚动。
     actionSheetPlugin?.let { plugin ->
         val isInstalling = installingIds[plugin.id] == true
-        val validHomeUrl = plugin.repoUrl.trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        val canManage = (facetSession as? SessionState.Authenticated)?.identity?.isSuperuser == true
+        val runtimeAvailable = pluginRuntimeActionsAvailable(plugin) && !isInstalling
+        val validHomeUrl = safePluginExternalUrl(plugin.repoUrl) ?: safePluginExternalUrl(plugin.authorUrl)
+        fun openManagement(page: PluginManagementPage) {
+            actionSheetPlugin = null
+            managementTarget = PluginManagementTarget(plugin, page)
+        }
         NativeGlassSheet(onDismissRequest = { actionSheetPlugin = null }) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -1674,11 +1693,18 @@ fun PluginsCenterScreen(
 
                 CinematicPanel(padding = 4.dp, showsShadow = false) {
                     Column {
+                        PluginSheetActionRow(
+                            icon = Icons.Rounded.Info,
+                            title = "关于",
+                            onClick = { openManagement(PluginManagementPage.About) },
+                        )
+                        HorizontalDivider(color = colors.divider)
                         if (plugin.hasPage) {
                             PluginSheetActionRow(
                                 icon = Icons.Rounded.Extension,
                                 title = "打开数据页",
                                 tint = colors.accent,
+                                enabled = runtimeAvailable,
                                 onClick = {
                                     actionSheetPlugin = null
                                     onOpenPluginDetail(plugin, false)
@@ -1687,8 +1713,50 @@ fun PluginsCenterScreen(
                             HorizontalDivider(color = colors.divider)
                         }
                         PluginSheetActionRow(
+                            icon = Icons.Rounded.Build,
+                            title = if (advancedMenuExpanded) "高级操作 · 收起" else "高级操作 · 展开",
+                            onClick = { advancedMenuExpanded = !advancedMenuExpanded },
+                        )
+                        if (advancedMenuExpanded) {
+                            PluginSheetActionRow(
+                                icon = Icons.Rounded.Extension,
+                                title = "运行能力",
+                                onClick = { openManagement(PluginManagementPage.Capabilities) },
+                            )
+                            PluginSheetActionRow(
+                                icon = Icons.Rounded.Description,
+                                title = "数据摘要",
+                                onClick = { openManagement(PluginManagementPage.DataSummary) },
+                            )
+                            PluginSheetActionRow(
+                                icon = Icons.Rounded.Tune,
+                                title = "实例管理",
+                                onClick = { openManagement(PluginManagementPage.Instances) },
+                            )
+                            PluginSheetActionRow(
+                                icon = Icons.Rounded.Refresh,
+                                title = "重新加载插件",
+                                enabled = canManage && !isInstalling,
+                                onClick = {
+                                    actionSheetPlugin = null
+                                    scope.launch {
+                                        installingIds[plugin.id] = true
+                                        try {
+                                            val (ok, msg) = repository.reloadPlugin(plugin.id)
+                                            if (ok) reloadBoth(forceRefresh = true)
+                                            snackbar?.showSnackbar(msg)
+                                        } finally {
+                                            installingIds.remove(plugin.id)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                        HorizontalDivider(color = colors.divider)
+                        PluginSheetActionRow(
                             icon = Icons.Rounded.Tune,
                             title = "参数配置",
+                            enabled = canManage && runtimeAvailable,
                             onClick = {
                                 actionSheetPlugin = null
                                 onOpenPluginDetail(plugin, true)
@@ -1705,20 +1773,10 @@ fun PluginsCenterScreen(
                         )
                         HorizontalDivider(color = colors.divider)
                         PluginSheetActionRow(
-                            icon = Icons.Rounded.Refresh,
-                            title = "重新加载插件",
-                            onClick = {
-                                actionSheetPlugin = null
-                                scope.launch {
-                                    installingIds[plugin.id] = true
-                                    val (ok, msg) = repository.reloadPlugin(plugin.id)
-                                    if (ok) {
-                                        reloadBoth(forceRefresh = true)
-                                    }
-                                    installingIds.remove(plugin.id)
-                                    snackbar?.showSnackbar(msg)
-                                }
-                            },
+                            icon = Icons.Rounded.ContentCopy,
+                            title = "分身",
+                            enabled = canManage && runtimeAvailable,
+                            onClick = { openManagement(PluginManagementPage.Clone) },
                         )
                         if (plugin.hasUpdate) {
                             HorizontalDivider(color = colors.divider)
@@ -1726,6 +1784,7 @@ fun PluginsCenterScreen(
                                 icon = Icons.Rounded.Download,
                                 title = "更新插件版本",
                                 tint = colors.warning,
+                                enabled = canManage && !isInstalling,
                                 onClick = {
                                     actionSheetPlugin = null
                                     if (!isInstalling) {
@@ -1750,6 +1809,14 @@ fun PluginsCenterScreen(
                                 },
                             )
                         }
+                        if (!plugin.hasUpdate) {
+                            HorizontalDivider(color = colors.divider)
+                            PluginSheetActionRow(
+                                icon = Icons.Rounded.History,
+                                title = "版本历史",
+                                onClick = { openManagement(PluginManagementPage.History) },
+                            )
+                        }
                         if (validHomeUrl != null) {
                             HorizontalDivider(color = colors.divider)
                             PluginSheetActionRow(
@@ -1770,6 +1837,7 @@ fun PluginsCenterScreen(
                             icon = Icons.Rounded.RestartAlt,
                             title = "重置插件数据",
                             tint = colors.warning,
+                            enabled = canManage && runtimeAvailable,
                             onClick = {
                                 actionSheetPlugin = null
                                 pendingResetPlugin = plugin
@@ -1781,6 +1849,7 @@ fun PluginsCenterScreen(
                             title = "卸载此插件",
                             tint = colors.danger,
                             isDanger = true,
+                            enabled = canManage && !isInstalling,
                             onClick = {
                                 actionSheetPlugin = null
                                 pendingUninstallPlugin = plugin
@@ -1791,6 +1860,16 @@ fun PluginsCenterScreen(
                 Spacer(Modifier.height(14.dp))
             }
         }
+    }
+
+    managementTarget?.let { target ->
+        PluginManagementSheet(
+            plugin = target.plugin,
+            page = target.page,
+            repository = repository,
+            onDismiss = { managementTarget = null },
+            onChanged = { scope.launch { reloadBoth(forceRefresh = true) } },
+        )
     }
 
     marketInstallSheetPlugin?.let { target ->
@@ -2331,12 +2410,31 @@ fun PluginDetailScreen(
     openConfigFirst: Boolean = false,
     onBack: () -> Unit,
 ) {
+    val formSession by repository.pluginFormSession.collectAsState()
+    androidx.compose.runtime.key(plugin.id, repository, formSession) {
+        PluginDetailContent(plugin, repository, formSession, openConfigFirst, onBack)
+    }
+}
+
+/** 详情草稿固定在加载它的认证会话内；切实例或账号时销毁旧表单与在途保存。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PluginDetailContent(
+    plugin: PluginItemDto,
+    repository: MoviePilotRepository,
+    formSession: com.moviepilot.rustbridge.PluginFormSessionSnapshot?,
+    openConfigFirst: Boolean,
+    onBack: () -> Unit,
+) {
     val colors = LocalMoviePilotColors.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val scope = rememberCoroutineScope()
     val snackbar = LocalSnackbarHostState.current
 
-    val auth = repository.session.value as? SessionState.Authenticated
+    val authState by repository.session.collectAsState()
+    val auth = authState as? SessionState.Authenticated
+    val canManagePlugin = auth?.identity?.isSuperuser == true
+    var managementPage by remember(authState, plugin.id) { mutableStateOf<PluginManagementPage?>(null) }
     val vueSession = remember(auth) {
         VuePluginSessionPayload(
             serverUrl = auth?.serverUrl ?: "http://127.0.0.1:3000",
@@ -2364,23 +2462,27 @@ fun PluginDetailScreen(
     var forceVueWebMode by remember(plugin.id) { mutableStateOf(false) }
     var usingLegacyVueFallback by remember(plugin.id) { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showAdvancedMenu by remember(plugin.id) { mutableStateOf(false) }
     var hasUnsavedChanges by remember { mutableStateOf(false) }
+    var isSavingConfig by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var showUninstallConfirm by remember { mutableStateOf(false) }
     var showPluginLogSheet by remember { mutableStateOf(false) }
     val vueChrome = remember(plugin.id) { VuePluginChromeController(plugin.name) }
 
+    /** 只加载当前认证代次的表单，保留未保存草稿与在途提交。 */
     suspend fun loadPluginResources() {
         if (!isInstalled) {
             isLoading = false
             return
         }
+        if (hasUnsavedChanges || isSavingConfig || formSession == null || !repository.isPluginFormSessionCurrent(formSession)) return
         isLoading = true
         if (hasDataPage) {
-            pageJson = repository.fetchPluginPageJson(plugin.id)
+            pageJson = repository.fetchPluginPageJson(plugin.id, expectedSession = formSession)
         }
-        formJson = repository.fetchPluginFormJson(plugin.id)
+        formJson = repository.fetchPluginFormJson(plugin.id, expectedSession = formSession)
         isLoading = false
     }
 
@@ -2404,13 +2506,14 @@ fun PluginDetailScreen(
 
     val attemptLeave: () -> Unit = {
         when {
+            isSavingConfig -> scope.launch { snackbar?.showSnackbar("配置正在保存，请稍候。") }
             openInVueWebView && vueChrome.requestClose() -> Unit
             hasUnsavedChanges -> showDiscardDialog = true
             else -> onBack()
         }
     }
 
-    BackHandler(enabled = hasUnsavedChanges || openInVueWebView || hideAppTopBar) {
+    BackHandler(enabled = hasUnsavedChanges || isSavingConfig || openInVueWebView || hideAppTopBar) {
         attemptLeave()
     }
 
@@ -2457,6 +2560,41 @@ fun PluginDetailScreen(
                         expanded = showOverflowMenu,
                         onDismissRequest = { showOverflowMenu = false },
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("关于") },
+                            leadingIcon = { Icon(Icons.Rounded.Info, contentDescription = null) },
+                            onClick = { showOverflowMenu = false; managementPage = PluginManagementPage.About },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("分身") },
+                            enabled = canManagePlugin && !isInstallingOrMutating && pluginRuntimeActionsAvailable(plugin),
+                            leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
+                            onClick = { showOverflowMenu = false; managementPage = PluginManagementPage.Clone },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (showAdvancedMenu) "高级操作 · 收起" else "高级操作 · 展开") },
+                            leadingIcon = { Icon(Icons.Rounded.Build, contentDescription = null) },
+                            onClick = { showAdvancedMenu = !showAdvancedMenu },
+                        )
+                        if (showAdvancedMenu) {
+                            listOf(
+                                "运行能力" to PluginManagementPage.Capabilities,
+                                "数据摘要" to PluginManagementPage.DataSummary,
+                                "实例管理" to PluginManagementPage.Instances,
+                            ).forEach { (label, page) ->
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    onClick = { showOverflowMenu = false; managementPage = page },
+                                )
+                            }
+                        }
+                        if (!hasUpdate) {
+                            DropdownMenuItem(
+                                text = { Text("版本历史") },
+                                leadingIcon = { Icon(Icons.Rounded.History, contentDescription = null) },
+                                onClick = { showOverflowMenu = false; managementPage = PluginManagementPage.History },
+                            )
+                        }
                         if (openInVueWebView && vueChrome.actions.isNotEmpty()) {
                             vueChrome.actions.forEach { act ->
                                 DropdownMenuItem(
@@ -2482,6 +2620,7 @@ fun PluginDetailScreen(
                         if (hasUpdate) {
                             DropdownMenuItem(
                                 text = { Text("更新插件版本") },
+                                enabled = !hasUnsavedChanges && !isSavingConfig,
                                 leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
                                 onClick = {
                                     showOverflowMenu = false
@@ -2501,6 +2640,7 @@ fun PluginDetailScreen(
                         if (!detectedVuePlugin) {
                             DropdownMenuItem(
                                 text = { Text(if (forceVueWebMode) "标准视图查看" else "网页视图查看") },
+                                enabled = !hasUnsavedChanges && !isSavingConfig,
                                 leadingIcon = {
                                     Icon(
                                         if (forceVueWebMode) Icons.Rounded.Tune else Icons.Rounded.Language,
@@ -2523,6 +2663,7 @@ fun PluginDetailScreen(
                         )
                         DropdownMenuItem(
                             text = { Text("重新加载插件") },
+                            enabled = !hasUnsavedChanges && !isSavingConfig,
                             leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
                             onClick = {
                                 showOverflowMenu = false
@@ -2537,6 +2678,7 @@ fun PluginDetailScreen(
                         )
                         DropdownMenuItem(
                             text = { Text("刷新插件数据") },
+                            enabled = !hasUnsavedChanges && !isSavingConfig,
                             leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
                             onClick = {
                                 showOverflowMenu = false
@@ -2545,6 +2687,7 @@ fun PluginDetailScreen(
                         )
                         DropdownMenuItem(
                             text = { Text("重置插件数据") },
+                            enabled = !isSavingConfig,
                             leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null) },
                             onClick = {
                                 showOverflowMenu = false
@@ -2553,6 +2696,7 @@ fun PluginDetailScreen(
                         )
                         DropdownMenuItem(
                             text = { Text("卸载此插件", color = colors.danger) },
+                            enabled = !isSavingConfig,
                             leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger) },
                             onClick = {
                                 showOverflowMenu = false
@@ -2670,6 +2814,8 @@ fun PluginDetailScreen(
             } else {
                 HorizontalPager(
                     state = pagerState,
+                    // 最多两页；保留配置页的 remember 草稿，切到数据页不得销毁未保存输入。
+                    beyondViewportPageCount = pageCount - 1,
                     modifier = Modifier.weight(1f),
                 ) { idx ->
                     val isPageTab = hasDataPage && idx == 0
@@ -2743,14 +2889,7 @@ fun PluginDetailScreen(
                                 documentJson = realFormJson,
                                 vueSession = vueSession,
                                 onSaveFullModel = { fullModel ->
-                                    scope.launch {
-                                        val ok = repository.savePluginFormModel(plugin.id, fullModel)
-                                        hasUnsavedChanges = false
-                                        snackbar?.showSnackbar(
-                                            if (ok) "已保存「${plugin.name}」插件配置"
-                                            else "保存「${plugin.name}」配置失败，请稍后重试",
-                                        )
-                                    }
+                                    repository.savePluginFormModel(plugin.id, fullModel, expectedSession = formSession)
                                 },
                                 onTriggerAction = { api, method, params ->
                                     val res = repository.triggerPluginAction(api, method, params)
@@ -2758,6 +2897,7 @@ fun PluginDetailScreen(
                                     res
                                 },
                                 onDirtyChanged = { hasUnsavedChanges = it },
+                                onSavingChanged = { isSavingConfig = it },
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -2766,6 +2906,16 @@ fun PluginDetailScreen(
             }
         }
     }
+    }
+
+    managementPage?.let { page ->
+        PluginManagementSheet(
+            plugin = plugin.copy(installed = isInstalled, hasUpdate = hasUpdate),
+            page = page,
+            repository = repository,
+            onDismiss = { managementPage = null },
+            onChanged = { scope.launch { loadPluginResources() } },
+        )
     }
 
     if (showPluginLogSheet) {
@@ -2894,14 +3044,15 @@ private fun PluginSheetActionRow(
     title: String,
     tint: Color? = null,
     isDanger: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
-    val resolvedTint = tint ?: colors.textPrimary
+    val resolvedTint = if (enabled) tint ?: colors.textPrimary else colors.textMuted
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2909,7 +3060,7 @@ private fun PluginSheetActionRow(
         Icon(icon, contentDescription = null, tint = resolvedTint, modifier = Modifier.size(20.dp))
         Text(
             text = title,
-            color = if (isDanger) colors.danger else colors.textPrimary,
+            color = if (!enabled) colors.textMuted else if (isDanger) colors.danger else colors.textPrimary,
             fontSize = 15.sp,
             fontWeight = if (isDanger) FontWeight.SemiBold else FontWeight.Medium,
         )
