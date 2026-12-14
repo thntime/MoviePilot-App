@@ -18,16 +18,25 @@ const compilerPath = [process.env.DEVECO_SDK_HOME, process.env.HOS_SDK_HOME,
 assert.ok(compilerPath, '需要 HarmonyOS SDK 附带的 TypeScript 编译器')
 const ts = require(compilerPath)
 
+/** 读取当前仓库中用于验证开关行为的源码。 */
 function read(relative) {
   return fs.readFileSync(path.join(root, relative), 'utf8')
 }
 
 const repoSource = read('harmony/commons/core_rust_bridge/src/main/ets/api/MoviePilotRepository.ets')
+const permissionSource = read('harmony/commons/core_rust_bridge/src/main/ets/api/HarmonyPermissions.ets')
 const compiledRepo = ts.transpileModule(repoSource, {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
   reportDiagnostics: true,
 })
 assert.equal(compiledRepo.diagnostics?.length ?? 0, 0, 'MoviePilotRepository.ets 应无 TypeScript 诊断错误')
+const compiledPermissions = ts.transpileModule(permissionSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+  reportDiagnostics: true,
+})
+assert.equal(compiledPermissions.diagnostics?.length ?? 0, 0, 'HarmonyPermissions.ets 应无 TypeScript 诊断错误')
+const permissionContract = {}
+vm.runInNewContext(compiledPermissions.outputText, { exports: permissionContract, JSON, Object, Array, String })
 
 function createRepoHarness(getHandler) {
   const storage = new Map()
@@ -39,9 +48,23 @@ function createRepoHarness(getHandler) {
   const rust = {
     normalizeServerAddress: raw => String(raw ?? '').trim().replace(/\/+$/, ''),
     buildV3EndpointUrl: (base, parts) => `${base}/api/v1/${parts.join('/')}`,
+    evaluatePermissionsJson: (raw, isSuperuser) => {
+      if (isSuperuser) return JSON.stringify({ discovery: true, search: true, subscribe: true, manage: true, admin: true, features: {} })
+      const parsed = JSON.parse(raw)
+      return JSON.stringify({
+        discovery: parsed.discovery ?? true,
+        search: parsed.search ?? true,
+        subscribe: parsed.subscribe ?? true,
+        manage: parsed.manage ?? false,
+        admin: false,
+        features: parsed.features ?? {},
+      })
+    },
   }
   const huks = {
     shared: () => ({
+      /** 撤销代次由认证专项验证，此处只提供业务方法需要的安全存储接口。 */
+      invalidateAuthWrites() {},
       loadString: async () => '',
       saveString: async () => {},
       saveWidgetSnapshot: async () => {},
@@ -53,11 +76,19 @@ function createRepoHarness(getHandler) {
       getAccessTokenForUrl: () => '',
     }),
   }
+  /** 替换系统网络，不替换被测仓库的业务开关与请求规划。 */
   class StubTransport {
+    /** 此夹具不发送真实网络请求。 */
     setBaseUrl() {}
+    /** 认证代次本身由 Transport 专项验证。 */
+    setSessionToken() {}
+    /** 本用例不依赖证书配置。 */
     setAllowSelfSigned() {}
+    /** 不持有真实 Cookie。 */
     clearCookies() {}
+    /** 令预热路径按尚未取得资源 Cookie 处理。 */
     hasCookie() { return false }
+    /** 默认响应仅用于未被业务夹具覆盖的请求。 */
     async execute() { return { status: 200, body: '{}' } }
   }
   vm.runInNewContext(compiledRepo.outputText, {
@@ -66,6 +97,7 @@ function createRepoHarness(getHandler) {
     Date,
     require: moduleName => {
       if (moduleName.endsWith('/RustCoreBridge')) return { RustCoreBridge: rust }
+      if (moduleName.endsWith('/HarmonyPermissions')) return permissionContract
       if (moduleName.endsWith('/NativeRcpTransport')) return { NativeRcpTransport: StubTransport }
       if (moduleName.endsWith('/NativeHuksStore')) return { NativeHuksStore: huks }
       if (moduleName.endsWith('/CloudflareAccessOAuthManager')) return { CloudflareAccessOAuthManager: cfAccess }
@@ -80,6 +112,7 @@ function createRepoHarness(getHandler) {
     repo,
     MoviePilotRepository: exports.MoviePilotRepository,
     parseResourceSearchEnable: exports.parseResourceSearchEnable,
+    parseMusicEnable: exports.parseMusicEnable,
     storage,
   }
 }
@@ -221,12 +254,86 @@ test('fetchDashboardStats：资源搜索禁用时跳过 dashboard/downloader 请
   assert.equal(stats.downloadSpeed, 2048)
 })
 
+// 严格读取必须区分接口失败和合法空集合；只断言长度以兼容 VM 返回数组。
+test('小组件严格读取拒绝失败或格式错误的接口，同时接受真实空数组', async () => {
+  let response = { status: 503, body: '{"detail":"unavailable"}' }
+  const { repo } = createRepoHarness(async () => response)
+
+  await assert.rejects(repo.fetchDownloads(true), /HTTP 503/)
+  await assert.rejects(repo.fetchTransferHistory(1, 20, undefined, true), /HTTP 503/)
+  await assert.rejects(repo.fetchSubscriptions(true), /HTTP 503/)
+
+  response = { status: 200, body: '{"detail":"not a list"}' }
+  await assert.rejects(repo.fetchDownloads(true), /响应格式无效/)
+  await assert.rejects(repo.fetchTransferHistory(1, 20, undefined, true), /响应格式无效/)
+  await assert.rejects(repo.fetchSubscriptions(true), /响应格式无效/)
+
+  response = { status: 200, body: '[]' }
+  assert.equal(Array.from(await repo.fetchDownloads(true)).length, 0)
+  assert.equal(Array.from(await repo.fetchTransferHistory(1, 20, undefined, true)).length, 0)
+  assert.equal(Array.from(await repo.fetchSubscriptions(true)).length, 0)
+})
+
+test('小组件严格仪表盘读取验证所有关键响应后才返回统计快照', async () => {
+  let failingPath = ''
+  const { repo } = createRepoHarness(async segments => {
+    const joined = segments.join('/')
+    if (joined === failingPath) return { status: 503, body: '{}' }
+    const bodies = {
+      'dashboard/statistic': '{"success":true,"data":{"movie_count":3,"tv_count":4}}',
+      'dashboard/storage': '{"success":true,"data":{"used_storage":20,"total_storage":100}}',
+      'dashboard/downloader': '{"success":true,"data":{"download_speed":5}}',
+      'dashboard/memory': '[10,12.5]',
+      'dashboard/transfer': '[]',
+      'dashboard/schedule': '[]',
+    }
+    return { status: 200, body: bodies[joined] ?? '{}' }
+  })
+
+  const stats = await repo.fetchDashboardStats(undefined, true)
+  assert.equal(stats.movieCount, 3)
+  assert.equal(stats.tvCount, 4)
+  for (const path of ['dashboard/statistic', 'dashboard/storage', 'dashboard/downloader',
+    'dashboard/memory', 'dashboard/transfer', 'dashboard/schedule']) {
+    failingPath = path
+    await assert.rejects(repo.fetchDashboardStats(undefined, true), /HTTP 503/)
+  }
+})
+
+test('hydrateSession：只把有效 user/current 权限解析为 resolved，错误响应保持 fail-closed', async () => {
+  let body = JSON.stringify({
+    id: 7, name: 'member', is_superuser: false,
+    permissions: { discovery: true, search: false, subscribe: true, manage: true, features: { 'workflow.run': false } },
+  })
+  const { repo } = createRepoHarness(async () => ({ status: 200, body }))
+  await repo.hydrateSession()
+  assert.equal(repo.permissionState.status, 'resolved')
+  assert.equal(repo.permissionState.permissions.search, false)
+  assert.equal(repo.permissionState.permissions.manage, true)
+  body = '{'
+  await repo.hydrateSession()
+  assert.equal(repo.permissionState.status, 'error')
+})
+
+test('切换到音乐订阅时按音乐范围读取站点，返回常规列表后恢复完整目录', async () => {
+  const requests = []
+  const { repo } = createRepoHarness(async (segments, query, trailingSlash) => {
+    if (segments[1] !== 'userdata') requests.push([segments.join('/'), query?.media_type, trailingSlash])
+    return { status: 200, body: JSON.stringify({ success: true, data: [] }) }
+  })
+  await repo.fetchSites(true)
+  await repo.fetchSites(false)
+  assert.deepEqual(requests, [['site/rss', 'music', false], ['site', undefined, true]])
+})
+
 test('源码接线约束：根壳路由/深链、更多页、仪表盘、媒体详情、订阅管理、系统设置与智能助手均受 resourceSearchEnable 门控', () => {
   const indexSrc = read('harmony/entry/src/main/ets/pages/Index.ets')
+  const navSrc = read('harmony/commons/design_system/src/main/ets/components/CinematicSurfaces.ets')
   const moreSrc = read('harmony/features/dashboard/src/main/ets/MoreHubPage.ets')
   const dashboardSrc = read('harmony/features/dashboard/src/main/ets/DashboardPages.ets')
   const mediaDetailSrc = read('harmony/features/media/src/main/ets/MediaDetailPage.ets')
   const mediaServerDetailSrc = read('harmony/features/media/src/main/ets/MediaServerDetailPage.ets')
+  const editorSrc = read('harmony/features/subscribe/src/main/ets/HarmonySubscribeEditorSheet.ets')
   const subscribeSrc = read('harmony/features/subscribe/src/main/ets/SubscribePages.ets')
   const settingsSrc = read('harmony/features/settings/src/main/ets/SettingsPages.ets')
   const agentSrc = read('harmony/features/agent/src/main/ets/AgentChatPage.ets')
@@ -234,7 +341,7 @@ test('源码接线约束：根壳路由/深链、更多页、仪表盘、媒体�
   // 1. Index.ets 路由、深链、响应式退栈与复位
   assert.match(indexSrc, /@StorageProp\(MoviePilotRepository\.KEY_APP_RESOURCE_SEARCH_ENABLE\)\s+@Watch\('onResourceSearchPolicyChanged'\)\s+resourceSearchEnable:\s*boolean\s*=\s*true/)
   assert.match(indexSrc, /isResourceSearchRoute\(route:\s*string\)[\s\S]*?'resources'[\s\S]*?'sites'[\s\S]*?'downloads'/)
-  assert.match(indexSrc, /private pushRoute\(route:\s*string\):\s*void\s*\{[\s\S]*?if \(this\.resourceSearchEnable === false && \(route === 'resources' \|\| route === 'sites' \|\| route === 'downloads'\)\)/)
+  assert.match(indexSrc, /private pushRoute\(route:\s*string\):\s*void\s*\{[\s\S]*?harmonyRouteDeniedReason\(policyRoute, this\.permissionState, this\.resourceSearchEnable, this\.musicEnabled\)[\s\S]*?this\.showPermissionToast\(denied\)/)
   assert.match(indexSrc, /else if \(kind === 'resources'\)\s*\{\s*if \(this\.resourceSearchEnable\)/)
   assert.match(indexSrc, /else if \(kind === 'downloads'\)\s*\{\s*if \(this\.resourceSearchEnable\)/)
   assert.match(indexSrc, /else if \(kind === 'sites'\)\s*\{\s*if \(this\.resourceSearchEnable\)/)
@@ -242,9 +349,26 @@ test('源码接线约束：根壳路由/深链、更多页、仪表盘、媒体�
   assert.match(indexSrc, /else if \(this\.currentRoute\(\) === 'downloads'\)\s*\{\s*if \(this\.resourceSearchEnable\)\s*\{\s*HarmonyDownloadsPage/)
   assert.match(indexSrc, /else if \(this\.currentRoute\(\) === 'sites'\)\s*\{\s*if \(this\.resourceSearchEnable\)\s*\{\s*HarmonySitesPage/)
 
+  // 1a. 权限未授予时不挂载会发起请求的 Discover/Subscribe 页；登录 hydrate 回写根状态。
+  assert.match(indexSrc, /if \(this\.canUsePermissionCategory\('discovery'\)\)\s*\{\s*HarmonyDiscoverPage/)
+  assert.match(indexSrc, /if \(this\.canUsePermissionCategory\('subscribe'\)\)\s*\{\s*HarmonySubscriptionsPage/)
+  assert.match(indexSrc, /repo\.hydrateSession\(\)\.then\(\(\) =>\s*\{\s*this\.syncRootSessionFromRepository\(result\);/)
+  assert.match(indexSrc, /private syncRootSessionFromRepository\(result: MpLoginResult\): void/)
+  assert.match(indexSrc, /normalizedDiagnosticSection\(String\(obj\['section'\] \?\? 'check'\)\)/)
+  assert.match(indexSrc, /DIAGNOSTIC_SECTIONS: string\[\] = \['check', 'schedulers', 'logs', 'words', 'recognize', 'network'\]/)
+  assert.match(indexSrc, /onFallbackToLegacy:[\s\S]*?this\.pushRoute\('plugins'\)/)
+  assert.match(indexSrc, /source\.trim\(\)\.toLowerCase\(\) === 'music' && !this\.musicEnabled/)
+
+  // 1b. 导航只展示当前权限允许的发现、订阅和搜索入口。
+  assert.match(navSrc, /@Prop canDiscover: boolean = true/)
+  assert.match(navSrc, /@Prop canSubscribe: boolean = true/)
+  assert.match(navSrc, /@Prop canSearch: boolean = true/)
+  assert.match(navSrc, /private visibleTabs\(\): HarmonyMainTab\[\]/)
+  assert.match(navSrc, /if \(this\.canSearch\) \{\s*Stack\(\{ alignContent: Alignment\.Center \}\)/)
+
   // 2. MoreHubPage.ets 隐藏站点资源与下载管理，保留文件管理与整理历史
   assert.match(moreSrc, /@StorageProp\(MoviePilotRepository\.KEY_APP_RESOURCE_SEARCH_ENABLE\)\s+resourceSearchEnable:\s*boolean\s*=\s*true/)
-  assert.match(moreSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?this\.resourcesHeroBentoCard\(\)[\s\S]*?compactHorizontalBentoCard\('downloads',\s*'下载管理'[\s\S]*?\}\s*else\s*\{[\s\S]*?compactHorizontalBentoCard\('files',\s*'文件管理'[\s\S]*?this\.historyStripBentoCard\(\)/)
+  assert.match(moreSrc, /if \(this\.resourceSearchEnable && this\.canSearch\)\s*\{[\s\S]*?this\.resourcesHeroBentoCard\(\)[\s\S]*?compactHorizontalBentoCard\('downloads',\s*'下载管理'[\s\S]*?\}\s*else if \(this\.canManage\)\s*\{[\s\S]*?compactHorizontalBentoCard\('files',\s*'文件管理'[\s\S]*?this\.historyStripBentoCard\(\)/)
 
   // 3. MediaDetailPage.ets 隐藏搜索资源、搜索本季、搜本集
   assert.match(mediaDetailSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\('搜索资源'\)/)
@@ -253,39 +377,40 @@ test('源码接线约束：根壳路由/深链、更多页、仪表盘、媒体�
 
   // 4. MediaServerDetailPage.ets 隐藏搜索资源按钮与搜索关键词输入框
   assert.match(mediaServerDetailSrc, /@StorageProp\(MoviePilotRepository\.KEY_APP_RESOURCE_SEARCH_ENABLE\)\s+resourceSearchEnable:\s*boolean\s*=\s*true/)
-  assert.match(mediaServerDetailSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*TextInput\(\{\s*placeholder:\s*'搜索关键词（留空跟随默认规则）'/)
+  assert.match(mediaServerDetailSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*HarmonyFormInputRow\(\{\s*label:\s*'搜索关键词'/)
   assert.match(mediaServerDetailSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\('搜索资源'\)/)
 
   // 5. SubscribePages.ets 隐藏立即搜索、跳过站点与下载器请求、隐藏搜索/站点/下载与保存表单项并保留原字段值
   assert.match(subscribeSrc, /@StorageProp\(MoviePilotRepository\.KEY_APP_RESOURCE_SEARCH_ENABLE\)\s+resourceSearchEnable:\s*boolean\s*=\s*true/)
   assert.match(subscribeSrc, /if \(!this\.resourceSearchEnable \|\| this\.searchingSubId !== -1\)/)
   assert.match(subscribeSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*MenuItem\(\{\s*content:\s*'立即搜索'\s*\}\)/)
-  assert.match(subscribeSrc, /\(!this\.resourceSearchEnable \|\| this\.allSites\.length > 0\)\s*\?\s*Promise\.resolve\(this\.allSites\)\s*:\s*repo\.fetchSites\(\)/)
-  assert.match(subscribeSrc, /\(!this\.resourceSearchEnable \|\| this\.allDownloaders\.length > 0\)\s*\?\s*Promise\.resolve\(this\.allDownloaders\)\s*:\s*repo\.fetchDownloaders\(\)/)
-  assert.match(subscribeSrc, /this\.resourceSearchEnable \? '搜索与集数范围' : '集数范围'/)
-  assert.match(subscribeSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*Text\('下载与保存'\)[\s\S]*?Text\('下载器'\)[\s\S]*?kind:\s*'downloader'[\s\S]*?Text\('保存路径'\)/)
-  assert.match(subscribeSrc, /Text\(this\.resourceSearchEnable \? '站点与优先级规则' : '优先级规则'\)/)
-  assert.match(subscribeSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\('订阅站点'\)/)
-  assert.match(subscribeSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\('使用 IMDB ID 精确搜索'\)[\s\S]*?Text\('搜索间隔'\)/)
-  assert.match(subscribeSrc, /keyword:\s*this\.edKeyword\.trim\(\)/)
-  assert.match(subscribeSrc, /savePath:\s*this\.edSavePath\.trim\(\)/)
-  assert.match(subscribeSrc, /downloader:\s*this\.edDownloader/)
-  assert.match(subscribeSrc, /sites:\s*this\.edSites/)
-  assert.match(subscribeSrc, /searchImdbid:\s*this\.edSearchImdb/)
-  assert.match(subscribeSrc, /interval:\s*this\.edInterval/)
+  assert.match(subscribeSrc, /HarmonySubscribeEditorSheet\(\{\s*item: this\.editingSub/)
+  assert.match(editorSrc, /@StorageProp\(MoviePilotRepository\.KEY_APP_RESOURCE_SEARCH_ENABLE\)\s+resourceSearchEnable:/)
+  assert.match(editorSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*const sites = await repo\.fetchSites\(this\.item\.type === '音乐'\);[^}]*repo\.fetchDownloaders\(\)/)
+  assert.match(editorSrc, /this\.resourceSearchEnable \? '搜索与集数范围' : '集数范围'/)
+  assert.match(editorSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*HarmonyFormSectionHeader\(\{\s*title:\s*'下载与保存'\s*\}\)[\s\S]*?Text\('下载器'\)[\s\S]*?kind:\s*'downloader'[\s\S]*?HarmonyFormInputRow\(\{[\s\S]*?label:\s*'保存路径'/)
+  assert.match(editorSrc, /title: this\.resourceSearchEnable \? '站点与优先级规则' : '优先级规则'/)
+  assert.match(editorSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*Row\(\)\s*\{\s*Text\('订阅站点'\)/)
+  assert.match(editorSrc, /if \(this\.resourceSearchEnable && this\.item\.type !== '音乐'\)\s*\{[\s\S]*?Text\('使用 IMDB ID 精确搜索'\)[\s\S]*?if \(this\.resourceSearchEnable\)[\s\S]*?HarmonyFormToggleRow\(\{\s*label: '自定义搜索间隔'[\s\S]*?label: '搜索间隔（小时）'/)
+  assert.match(editorSrc, /interval: this\.resourceSearchEnable \? Number\(this\.edInterval \?\? 0\) : \(this\.item\.interval \?\? 0\)/)
+  for (const field of ['keyword', 'savePath', 'downloader', 'sites', 'searchImdbid']) {
+    assert.match(editorSrc, new RegExp(field + ': this\\.resourceSearchEnable \\? this\\.ed[^:]+: .*this\\.item\\.' + field))
+  }
 
   // 6. SettingsPages.ets 跳过站点与下载器请求、隐藏站点管理/订阅与搜索/下载器/权限项/站点资源更新卡，并拦截弹窗与 CRUD 入口
   assert.match(settingsSrc, /@StorageProp\(MoviePilotRepository\.KEY_APP_RESOURCE_SEARCH_ENABLE\)/)
   assert.match(settingsSrc, /repo\.fetchDashboardStats\(this\.resourceSearchEnable\)/)
   assert.match(settingsSrc, /this\.resourceSearchEnable \? repo\.fetchSites\(\) : Promise\.resolve<MpSiteItem\[\]>\(\[\]\)/)
-  assert.match(settingsSrc, /this\.resourceSearchEnable \? repo\.fetchDownloaders\(\) : Promise\.resolve<MpServiceConfig\[\]>\(\[\]\)/)
+  assert.match(settingsSrc, /this\.loadDownloaders\(\),/)
+  assert.match(settingsSrc, /private async loadDownloaders\(\)[^]*?if \(!this\.resourceSearchEnable \|\| !this\.isSuperuser\) \{ return; \}[^]*?await repo\.fetchDownloaders\(\)/)
   assert.match(settingsSrc, /this\.showDownloadersSheet = false;[\s\S]*?if \(this\.showCrudEditor && this\.crudKind === 'downloader'\)\s*\{\s*this\.showCrudEditor = false;/)
-  assert.match(settingsSrc, /private openDownloadersSheet\(\):\s*void\s*\{\s*if \(this\.resourceSearchEnable === false\)\s*\{\s*return;\s*\}\s*this\.showDownloadersSheet = true;\s*\}/)
+  assert.match(settingsSrc, /private openDownloadersSheet\(\):\s*void\s*\{\s*if \(this\.resourceSearchEnable === false\)\s*\{\s*return;\s*\}\s*this\.downloaderError = '';\s*this\.showDownloadersSheet = true;\s*\}/)
   assert.match(settingsSrc, /private openServiceCrud\(kind:\s*string,\s*item:\s*MpServiceConfig \| null\):\s*void\s*\{\s*if \(kind === 'downloader' && this\.resourceSearchEnable === false\)\s*\{\s*return;\s*\}/)
   assert.match(settingsSrc, /if \(this\.resourceSearchEnable && u\.permSearch !== false\)\s*\{\s*labels\.push\('搜索'\);\s*\}/)
   assert.match(settingsSrc, /private async openSubscribeSearchSettings\(\):\s*Promise<void>\s*\{\s*if \(this\.resourceSearchEnable === false\)\s*\{\s*return;\s*\}/)
-  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\('站点资源搜索'\)/)
-  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*this\.serverUpdatePackageCard\(\s*'站点资源'/)
+  assert.match(settingsSrc, /ForEach\(userCategories\.filter\(\(item: string\[\]\) => item\[0\] !== 'search' \|\| this\.resourceSearchEnable\)/)
+  assert.match(settingsSrc, /feature\[0\] !== 'search\.resource' \|\| this\.resourceSearchEnable/)
+  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*this\.serverUpdateVersionRow\(\s*'认证资源'/)
   assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\('站点管理'\)/)
   assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*HarmonySettingsRow\(\{\s*title:\s*'订阅与搜索'/)
   assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*HarmonySettingsRow\(\{\s*title:\s*'下载器'[\s\S]*?onTap:\s*\(\)\s*=>\s*\{\s*this\.openDownloadersSheet\(\);\s*\}[\s\S]*?Divider\(\)/)
@@ -304,3 +429,36 @@ test('源码接线约束：根壳路由/深链、更多页、仪表盘、媒体�
   assert.match(agentSrc, /currentQuickSkills\(\):\s*string\[\][\s\S]*?if \(this\.resourceSearchEnable\)/)
   assert.match(agentSrc, /this\.resourceSearchEnable[\s\S]*?'检索资源、创建订阅、管理站点、识别文件与排查下载任务'[\s\S]*?'创建订阅、识别文件、查询媒体库与排查整理任务'/)
 })
+
+/** 共享策略解析默认开启；关闭后音乐请求不进入 transport，登出后复原。 */
+test('MUSIC_ENABLE 默认开启，显式关闭后隔离音乐请求并保持影视可用', async () => {
+  let payload = { success: true, data: {} };
+  const { repo, MoviePilotRepository, parseMusicEnable, storage } = createRepoHarness(async () => ({ status: 200, body: JSON.stringify(payload) }));
+  for (const value of [undefined, null, '', 'unknown', true, 1]) assert.equal(parseMusicEnable({ MUSIC_ENABLE: value }), true);
+  for (const value of [false, 0, 'false', 'OFF', 'no']) assert.equal(parseMusicEnable({ MUSIC_ENABLE: value }), false);
+  assert.equal(MoviePilotRepository.isMusicEnabled(), true);
+  payload = { success: true, data: { MUSIC_ENABLE: false } };
+  await repo.fetchGlobalAgentPolicy();
+  assert.equal(storage.get(MoviePilotRepository.KEY_MUSIC_ENABLE), false);
+  assert.equal(MoviePilotRepository.allowsMediaType('音乐'), false);
+  assert.equal(MoviePilotRepository.allowsMediaType('电影'), true);
+  assert.equal(MoviePilotRepository.allowsMediaSource('musicbrainz'), false);
+  assert.equal(MoviePilotRepository.allowsMediaSource('douban'), true);
+  let requests = 0;
+  repo.transport.execute = async () => { requests++; return { status: 200, body: '{}' }; };
+  delete repo.get;
+  assert.equal((await repo.get(['music', 'album', 'fixture'])).status, 403);
+  assert.equal((await repo.postJson(['mediaserver', 'stream-info', 'music'], '{}')).status, 403);
+  assert.equal((await repo.getMultiQuery(['media', 'search'], [['type', 'media'], ['type', 'music']])).status, 403);
+  assert.equal((await repo.get(['mediaserver', 'items'], { item_type: 'MusicAlbum' })).status, 403);
+  assert.equal((await repo.postJson(['subscribe'], '{"type":"音乐"}')).status, 403);
+  assert.equal((await repo.postJsonQuery(['transfer', 'manual'], {}, '{"media_source":"musicbrainz"}')).status, 403);
+  assert.equal((await repo.putJson(['subscribe', '1'], '{"type":"音乐"}')).status, 403);
+  assert.equal(requests, 0);
+  assert.equal((await repo.get(['discover', 'tmdb_movies'])).status, 200);
+  assert.equal(requests, 1);
+  assert.equal((await repo.postJson(['system', 'setting'], '{"type":"音乐","media_source":"musicbrainz"}')).status, 200);
+  assert.equal(requests, 2);
+  repo.clearSession();
+  assert.equal(MoviePilotRepository.isMusicEnabled(), true);
+});

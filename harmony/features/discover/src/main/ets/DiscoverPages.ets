@@ -3,6 +3,7 @@ import {
   MoviePilotRepository,
   NativeHuksStore,
   MpMediaItem,
+  MpExploreFilterOptions,
   mediaServerUnplayedEpisodeCount,
   mediaServerShowsWatchedBadge,
   MpMediaRatingBadge,
@@ -15,9 +16,11 @@ import {
   MpVideoStreamInfo,
   MpMusicAlbum,
   MpRecommendSource,
+  MpSubscribeItem,
   MpRemoteImage,
   PLAYBACK_SYNC_REVISION_KEY
 } from '@moviepilot/core_rust_bridge';
+import { HarmonySubscribeEditorSheet } from '@moviepilot/subscribe';
 import {
   CinematicPanel,
   CustomModulePref,
@@ -57,6 +60,99 @@ import {
 interface ExploreSourceDef {
   key: string;
   label: string;
+}
+
+interface ExploreFilterOption {
+  value: string;
+  label: string;
+}
+
+const TMDB_MOVIE_SORTS: ExploreFilterOption[] = [
+  { value: 'popularity.desc', label: '热门' },
+  { value: 'release_date.desc', label: '最新' },
+  { value: 'vote_average.desc', label: '高分' }
+];
+
+const TMDB_TV_SORTS: ExploreFilterOption[] = [
+  { value: 'popularity.desc', label: '热门' },
+  { value: 'first_air_date.desc', label: '最新' },
+  { value: 'vote_average.desc', label: '高分' }
+];
+
+const TMDB_MOVIE_GENRES: ExploreFilterOption[] = [
+  { value: '', label: '全部类型' },
+  { value: '28', label: '动作' },
+  { value: '878', label: '科幻' },
+  { value: '16', label: '动画' },
+  { value: '35', label: '喜剧' },
+  { value: '18', label: '剧情' },
+  { value: '9648', label: '悬疑' },
+  { value: '80', label: '犯罪' },
+  { value: '14', label: '奇幻' }
+];
+
+const TMDB_TV_GENRES: ExploreFilterOption[] = [
+  { value: '', label: '全部类型' },
+  { value: '10759', label: '动作冒险' },
+  { value: '10765', label: '科幻奇幻' },
+  { value: '16', label: '动画' },
+  { value: '35', label: '喜剧' },
+  { value: '18', label: '剧情' },
+  { value: '9648', label: '悬疑' },
+  { value: '80', label: '犯罪' }
+];
+
+const TMDB_LANGUAGES: ExploreFilterOption[] = [
+  { value: '', label: '全部语言' },
+  { value: 'zh', label: '华语' },
+  { value: 'en', label: '英语' },
+  { value: 'ja', label: '日语' },
+  { value: 'ko', label: '韩语' }
+];
+
+const DOUBAN_SORTS: ExploreFilterOption[] = [
+  { value: 'U', label: '综合' },
+  { value: 'T', label: '近期热门' },
+  { value: 'S', label: '高分' },
+  { value: 'R', label: '最新上线' }
+];
+
+const DOUBAN_TAGS: ExploreFilterOption[] = [
+  { value: '', label: '全部标签' },
+  { value: '华语', label: '华语' },
+  { value: '欧美', label: '欧美' },
+  { value: '日本', label: '日本' },
+  { value: '韩国', label: '韩国' },
+  { value: '喜剧', label: '喜剧' },
+  { value: '动作', label: '动作' },
+  { value: '科幻', label: '科幻' },
+  { value: '动画', label: '动画' },
+  { value: '悬疑', label: '悬疑' }
+];
+
+const BANGUMI_SORTS: ExploreFilterOption[] = [
+  { value: 'rank', label: '评分排行' },
+  { value: 'date', label: '放送日期' },
+  { value: 'heat', label: '热门' }
+];
+
+const BANGUMI_CATS: ExploreFilterOption[] = [
+  { value: '', label: '全部分类' },
+  { value: '1', label: 'TV' },
+  { value: '3', label: '剧场版' },
+  { value: '2', label: 'OVA' },
+  { value: '5', label: 'WEB' },
+  { value: '0', label: '其他' }
+];
+
+function buildBangumiYears(): ExploreFilterOption[] {
+  const out: ExploreFilterOption[] = [{ value: '', label: '全部年份' }];
+  const current = new Date().getFullYear();
+  const minYear = Math.max(current - 9, 2010);
+  for (let y = current; y >= minYear; y--) {
+    out.push({ value: String(y), label: `${y} 年` });
+  }
+  return out;
 }
 
 interface CategoryEntryDef {
@@ -166,6 +262,8 @@ struct PosterCard {
   @Prop showWatchState: boolean = false;
   onTap: () => void = () => {};
   private readonly zoomAnchorId: string = HarmonyMediaZoomStore.nextAnchorId('poster');
+  @State private activeQuickEditor: MpSubscribeItem | null = null;
+  @State private showQuickEditorSheet: boolean = false;
 
   /** 只在整部剧或季上显示已有未看集数；未支持的数据保持未知。 */
   private unplayedEpisodeCount(): number | undefined {
@@ -177,6 +275,7 @@ struct PosterCard {
     return mediaServerShowsWatchedBadge(this.item);
   }
 
+  /** 海报快捷订阅成功后仅允许编辑已读回的规则。 */
   @Builder
   private posterContextMenuBuilder() {
     Menu() {
@@ -188,8 +287,18 @@ struct PosterCard {
       if (!this.item.inLibrary && this.item.source !== 'mediaserver' && this.item.source !== 'library') {
         MenuItem({ content: '快捷添加订阅' })
           .onClick(async () => {
-            const res = await MoviePilotRepository.shared().quickSubscribeMedia(this.item);
+            const repo = MoviePilotRepository.shared();
+            const res = await repo.quickSubscribeMediaWithId(this.item);
             try { promptAction.showToast({ message: res.message, duration: 2000 }); } catch { /* ignore */ }
+            if (res.ok && res.id > 0 && await repo.shouldShowEditDialogOnSubscribe(this.item.type)) {
+              const loadedSub = await repo.fetchSubscriptionDetail(res.id);
+              if (loadedSub !== null) {
+                this.activeQuickEditor = loadedSub;
+                this.showQuickEditorSheet = true;
+              } else {
+                try { promptAction.showToast({ message: '已订阅，规则读取失败，请到我的订阅中编辑', duration: 2500 }); } catch { /* 页面已离开 */ }
+              }
+            }
           })
       }
     }
@@ -304,6 +413,32 @@ struct PosterCard {
       this.onTap();
     })
     .bindContextMenu(this.posterContextMenuBuilder(), ResponseType.LongPress)
+    .bindSheet($$this.showQuickEditorSheet, this.quickEditorSheetBuilder(), {
+      detents: [SheetSize.LARGE],
+      preferType: SheetType.BOTTOM,
+      showClose: false,
+      backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
+    })
+  }
+
+  @Builder
+  private quickEditorSheetBuilder() {
+    if (this.activeQuickEditor !== null) {
+      HarmonySubscribeEditorSheet({
+        item: this.activeQuickEditor,
+        isDefaultRule: false,
+        onDismiss: () => {
+          this.showQuickEditorSheet = false;
+          this.activeQuickEditor = null;
+        },
+        onSaved: (_updated: MpSubscribeItem, msg: string) => {
+          try { promptAction.showToast({ message: msg, duration: 2000 }); } catch { /* ignore */ }
+        },
+        onDeleted: (deleted: MpSubscribeItem) => {
+          try { promptAction.showToast({ message: `已取消订阅「${deleted.name}」`, duration: 2000 }); } catch { /* ignore */ }
+        }
+      })
+    }
   }
 }
 
@@ -314,6 +449,7 @@ struct PosterCard {
  */
 @Component
 export struct HarmonyDiscoverPage {
+  @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_PALETTE_ID) paletteId: string = 'harmony_blue';
   @StorageProp(PLAYBACK_SYNC_REVISION_KEY) @Watch('onPlaybackSyncRevisionChanged') playbackSyncRevision: number = 0;
@@ -348,6 +484,19 @@ export struct HarmonyDiscoverPage {
   onOpenLibrary: (libraryId: string, serverName: string) => void = () => {};
   onPlayMedia: (req: HarmonyPlaybackRequest) => void = () => {};
 
+  /** 响应音乐总开关，撤销保留页面中的音乐内容与操作。 */
+  private onMusicPolicyChanged(): void {
+    if (!this.musicEnabled) {
+      this.musicAlbums = [];
+      this.showMusicAlbumSheet = false;
+      this.selectedMusicAlbum = null;
+      this.continueItems = this.continueItems.filter((item: MpMediaItem) => MoviePilotRepository.allowsMediaType(item.type));
+      this.recentItems = this.recentItems.filter((item: MpMediaItem) => MoviePilotRepository.allowsMediaType(item.type));
+      this.libraries = this.libraries.filter((lib: MpMediaServerLibrary) => MoviePilotRepository.allowsMediaType(lib.type) && lib.serverType !== 'navidrome');
+    }
+    this.loadData();
+  }
+
   aboutToAppear(): void {
     this.modules = HarmonyAppearanceStore.parseModules(this.modulesRaw, DEFAULT_DISCOVER_MODULES);
     this.loadData();
@@ -378,7 +527,7 @@ export struct HarmonyDiscoverPage {
       return;
     }
     this.modules = this.hasLoadedRecommendSources
-      ? HarmonyAppearanceStore.mergeDiscoverModules(this.modulesRaw, this.extraRecommendSources)
+      ? HarmonyAppearanceStore.mergeDiscoverModules(this.modulesRaw, this.extraRecommendSources, false, this.musicEnabled)
       : HarmonyAppearanceStore.parseModules(this.modulesRaw, DEFAULT_DISCOVER_MODULES);
   }
 
@@ -398,9 +547,11 @@ export struct HarmonyDiscoverPage {
     this.loadOptionalModulesIfNeeded();
   }
 
+  /** 同步实例策略后并行读取发现内容，回执按最新策略过滤音乐。 */
   private async loadData(): Promise<void> {
     this.loading = true;
     const repo = MoviePilotRepository.shared();
+    await repo.fetchGlobalAgentPolicy();
     try {
       const res = await Promise.all([
         repo.fetchRecommend('tmdb_trending'),
@@ -409,20 +560,20 @@ export struct HarmonyDiscoverPage {
         repo.fetchRecentlyAdded(),
         repo.fetchRecommend('tmdb_movies'),
         repo.fetchRecommend('tmdb_tvs'),
-        repo.fetchMusicFeed('douban', 1),
+        this.musicEnabled ? repo.fetchMusicFeed('douban', 1) : Promise.resolve<MpMusicAlbum[]>([]),
         repo.fetchRecommendSources()
       ]);
       this.trendingItems = res[0].slice(0, 14);
       this.heroItems = res[0].slice(0, 6);
-      this.continueItems = res[1];
-      this.libraries = res[2];
-      this.recentItems = res[3].slice(0, 14);
+      this.continueItems = res[1].filter((item: MpMediaItem) => MoviePilotRepository.allowsMediaType(item.type));
+      this.libraries = res[2].filter((lib: MpMediaServerLibrary) => MoviePilotRepository.allowsMediaType(lib.type) && (this.musicEnabled || lib.serverType !== 'navidrome'));
+      this.recentItems = res[3].filter((item: MpMediaItem) => MoviePilotRepository.allowsMediaType(item.type)).slice(0, 14);
       this.popularMovies = res[4].slice(0, 14);
       this.popularTvs = res[5].slice(0, 14);
       this.musicAlbums = res[6].slice(0, 14);
       this.extraRecommendSources = res[7];
       this.hasLoadedRecommendSources = true;
-      this.modules = HarmonyAppearanceStore.mergeDiscoverModules(this.modulesRaw, res[7]);
+      this.modules = HarmonyAppearanceStore.mergeDiscoverModules(this.modulesRaw, res[7], false, this.musicEnabled);
     } catch {
       // keep existing state
     }
@@ -461,7 +612,7 @@ export struct HarmonyDiscoverPage {
       try { this.doubanTop250 = (await repo.fetchDoubanTop250(1)).slice(0, 14); } catch { /* ignore */ }
     }
     const enabledPluginMods = this.modules.filter((m: CustomModulePref) =>
-      m.enabled && m.id.startsWith('plugin_recommend:') && Boolean(m.apiPath && m.apiPath.length > 0)
+      m.enabled && MoviePilotRepository.allowsMediaType(m.subtitle ?? '') && m.id.startsWith('plugin_recommend:') && Boolean(m.apiPath && m.apiPath.length > 0)
     );
     if (enabledPluginMods.length > 0) {
       const nextMap: Record<string, MpMediaItem[]> = {};
@@ -607,7 +758,7 @@ export struct HarmonyDiscoverPage {
   }
 
   private categoryEntries(): CategoryEntryDef[] {
-    return [
+    const entries: CategoryEntryDef[] = [
       {
         title: 'TMDB 电影',
         sourceKey: 'tmdb_movies',
@@ -643,6 +794,7 @@ export struct HarmonyDiscoverPage {
         posterUrl: this.musicAlbums.length > 0 ? this.musicAlbums[0].coverUrl : ''
       }
     ];
+    return entries.filter((item: CategoryEntryDef) => this.musicEnabled || item.sourceKey !== 'music');
   }
 
   @Builder
@@ -658,7 +810,7 @@ export struct HarmonyDiscoverPage {
         },
         onAction: () => {
           this.persistModules(
-            HarmonyAppearanceStore.mergeDiscoverModules('', this.extraRecommendSources, true)
+            HarmonyAppearanceStore.mergeDiscoverModules('', this.extraRecommendSources, true, this.musicEnabled)
           );
         }
       })
@@ -670,57 +822,60 @@ export struct HarmonyDiscoverPage {
       Scroll() {
         Column({ space: 8 }) {
           ForEach(this.modules, (mod: CustomModulePref, idx: number) => {
-            CinematicPanel({ panelPadding: 12, cornerRadius: 16 }) {
-              Row({ space: 8 }) {
-                Column({ space: 2 }) {
-                  Text(mod.title)
-                    .fontSize(15)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(mpPrimaryText(this.isDark))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (mod.id.startsWith('plugin_recommend:')) {
-                    Text(mod.subtitle && mod.subtitle.length > 0 ? `插件推荐 · ${mod.subtitle}` : '插件推荐榜单')
-                      .fontSize(11)
-                      .fontColor(mpSecondaryText(this.isDark))
+            if (this.musicEnabled || (mod.id !== 'douban_music' && MoviePilotRepository.allowsMediaType(mod.subtitle ?? ''))) {
+              CinematicPanel({ panelPadding: 12, cornerRadius: 16 }) {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Text(mod.title)
+                      .fontSize(15)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(mpPrimaryText(this.isDark))
                       .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (mod.id.startsWith('plugin_recommend:')) {
+                      Text(mod.subtitle && mod.subtitle.length > 0 ? `插件推荐 · ${mod.subtitle}` : '插件推荐榜单')
+                        .fontSize(11)
+                        .fontColor(mpSecondaryText(this.isDark))
+                        .maxLines(1)
+                    }
                   }
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
 
-                Button({ type: ButtonType.Circle }) {
-                  SymbolGlyph($r('sys.symbol.arrow_up'))
-                    .fontSize(15)
-                    .fontColor([idx > 0 ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark)])
-                }
-                .width(32).height(32)
-                .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                .enabled(idx > 0)
-                .opacity(idx > 0 ? 1 : 0.35)
-                .onClick(() => this.moveModule(idx, -1))
+                  Button({ type: ButtonType.Circle }) {
+                    SymbolGlyph($r('sys.symbol.arrow_up'))
+                      .fontSize(15)
+                      .fontColor([idx > 0 ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark)])
+                  }
+                  .width(32).height(32)
+                  .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                  .enabled(idx > 0)
+                  .opacity(idx > 0 ? 1 : 0.35)
+                  .onClick(() => this.moveModule(idx, -1))
 
-                Button({ type: ButtonType.Circle }) {
-                  SymbolGlyph($r('sys.symbol.arrow_down'))
-                    .fontSize(15)
-                    .fontColor([idx < this.modules.length - 1 ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark)])
-                }
-                .width(32).height(32)
-                .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                .enabled(idx < this.modules.length - 1)
-                .opacity(idx < this.modules.length - 1 ? 1 : 0.35)
-                .onClick(() => this.moveModule(idx, 1))
+                  Button({ type: ButtonType.Circle }) {
+                    SymbolGlyph($r('sys.symbol.arrow_down'))
+                      .fontSize(15)
+                      .fontColor([idx < this.modules.length - 1 ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark)])
+                  }
+                  .width(32).height(32)
+                  .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                  .enabled(idx < this.modules.length - 1)
+                  .opacity(idx < this.modules.length - 1 ? 1 : 0.35)
+                  .onClick(() => this.moveModule(idx, 1))
 
-                Toggle({ type: ToggleType.Switch, isOn: mod.enabled })
-                  .selectedColor(this.accentHex)
-                  .onChange((v: boolean) => this.toggleModule(idx, v))
+                  Toggle({ type: ToggleType.Switch, isOn: mod.enabled })
+                    .selectedColor(this.accentHex)
+                    .onChange((v: boolean) => this.toggleModule(idx, v))
+                }
+                .width('100%')
               }
-              .width('100%')
             }
           }, (mod: CustomModulePref, idx: number) => `${idx}_${mod.id}_${mod.enabled}`)
         }
         .padding({ bottom: 24 })
       }
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .layoutWeight(1)
     }
@@ -840,7 +995,7 @@ export struct HarmonyDiscoverPage {
 
   @Builder
   musicShelf() {
-    if (this.musicAlbums.length > 0) {
+    if (this.musicEnabled && this.musicAlbums.length > 0) {
       Column({ space: 12 }) {
         Row() {
           Text('热门音乐')
@@ -1101,24 +1256,57 @@ export struct HarmonyDiscoverPage {
                     placeholderColor: HarmonyThemeColors.chipFill(this.isDark)
                   })
                   Column()
-                    .width(this.landscapeCardWidth())
-                    .height(52)
-                    .borderRadius({ bottomLeft: 16, bottomRight: 16 })
+                    .width('100%')
+                    .height(54)
                     .linearGradient({ angle: 180, colors: [['#00000000', 0], ['#C8000000', 1]] })
                   Column({ space: 6 }) {
-                    if (entry.percent > 0) {
-                      Text(`看到 ${entry.percent}%`)
-                        .fontSize(11)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(Color.White)
+                    Row() {
+                      if (entry.percent > 0) {
+                        Text(`看到 ${entry.percent}%`)
+                          .fontSize(11)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(Color.White)
+                      }
+                      Blank()
+                      Stack() {
+                        SymbolGlyph($r('sys.symbol.play_fill'))
+                          .fontSize(12)
+                          .fontColor([Color.White])
+                      }
+                      .width(24)
+                      .height(24)
+                      .borderRadius(12)
+                      .backgroundColor('#55000000')
+                      .border({ width: 0.6, color: '#44FFFFFF' })
                     }
-                    Progress({ value: entry.percent, total: 100, type: ProgressType.Linear })
-                      .color(Color.White)
-                      .backgroundColor('#44FFFFFF')
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
+
+                    Stack({ alignContent: Alignment.Start }) {
+                      Row()
+                        .width('100%')
+                        .height(3)
+                        .borderRadius(1.5)
+                        .backgroundColor('#44FFFFFF')
+                      Row()
+                        .width(`${Math.min(100, Math.max(0, entry.percent))}%`)
+                        .height(3)
+                        .borderRadius(1.5)
+                        .backgroundColor(Color.White)
+                    }
+                    .width('100%')
+                    .height(3)
+                    .clip(true)
                   }
+                  .width('100%')
                   .alignItems(HorizontalAlign.Start)
                   .padding({ left: 10, right: 10, bottom: 10 })
                 }
+                .width(this.landscapeCardWidth())
+                .height(this.landscapeCardHeight())
+                .borderRadius(16)
+                .clip(true)
+                .border({ width: 0.6, color: '#22FFFFFF' })
                 .id(`mp_zoom_cw_${entry.id}`)
                 .shadow({ radius: 10, color: '#30000000', offsetY: 4 })
 
@@ -1127,15 +1315,18 @@ export struct HarmonyDiscoverPage {
                   .fontWeight(FontWeight.Bold)
                   .fontColor(mpPrimaryText(this.isDark))
                   .maxLines(1)
-                  .width(this.landscapeCardWidth())
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
                 if (entry.subtitle.length > 0) {
                   Text(entry.subtitle)
                     .fontSize(11.5)
                     .fontColor(mpSecondaryText(this.isDark))
                     .maxLines(1)
-                    .width(this.landscapeCardWidth())
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .width('100%')
                 }
               }
+              .width(this.landscapeCardWidth())
               .alignItems(HorizontalAlign.Start)
               .onClick(() => {
                 HarmonyMediaZoomStore.captureById(this.getUIContext(), `mp_zoom_cw_${entry.id}`, 16);
@@ -1143,6 +1334,7 @@ export struct HarmonyDiscoverPage {
               })
             }, (entry: MpMediaItem) => entry.id)
           }
+          .alignItems(VerticalAlign.Top)
           .padding({ left: 16, right: 16 })
         }
         .scrollable(ScrollDirection.Horizontal)
@@ -1349,7 +1541,7 @@ export struct HarmonyDiscoverPage {
 
             // 2. 按用户自定义顺序与显隐渲染全部 10 大发现模块
             ForEach(this.modules, (mod: CustomModulePref) => {
-              if (mod.enabled) {
+              if (mod.enabled && (this.musicEnabled || mod.id !== 'douban_music') && MoviePilotRepository.allowsMediaType(mod.subtitle ?? '')) {
                 this.renderModuleById(mod.id)
               }
             }, (mod: CustomModulePref) => `${mod.id}_${mod.enabled}`)
@@ -1390,6 +1582,7 @@ export struct HarmonyDiscoverPage {
         }
         .padding({ bottom: this.isShortLandscape() ? 84 : 128 })
       }
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .onDidScroll(() => {
         const off = this.scroller.currentOffset();
@@ -1423,6 +1616,7 @@ export struct HarmonyDiscoverPage {
  */
 @Component
 export struct HarmonyMediaServerLibraryPage {
+  @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
@@ -1458,6 +1652,11 @@ export struct HarmonyMediaServerLibraryPage {
   private readonly genreOptions: string[] = ['', '动作', '科幻', '剧情', '喜剧', '犯罪', '悬疑', '动画'];
 
   /** 进入媒体库时重新查询当前服务器用户的数据。 */
+  /** 响应音乐总开关，撤销保留页面中的音乐内容与操作。 */
+  private onMusicPolicyChanged(): void {
+    this.initLibraries();
+  }
+
   aboutToAppear(): void {
     this.initLibraries();
   }
@@ -1474,9 +1673,9 @@ export struct HarmonyMediaServerLibraryPage {
     try {
       const libs = await MoviePilotRepository.shared().fetchMediaServerLibraries();
       if (generation !== this.queryGeneration) { return; }
-      this.libraries = libs;
+      this.libraries = libs.filter((lib: MpMediaServerLibrary) => MoviePilotRepository.allowsMediaType(lib.type) && (this.musicEnabled || lib.serverType !== 'navidrome'));
       if (this.initialLibraryId.length > 0) {
-        const found = libs.findIndex((l: MpMediaServerLibrary) => l.id === this.initialLibraryId &&
+        const found = this.libraries.findIndex((l: MpMediaServerLibrary) => l.id === this.initialLibraryId &&
           (this.initialServerName.length === 0 || l.serverName === this.initialServerName));
         this.activeIdx = found >= 0 ? found : 0;
       }
@@ -1799,35 +1998,96 @@ export struct HarmonyMediaServerLibraryPage {
 /** 鸿蒙「分类探索」二级片库页（统一大胶囊自动滚动页签 + 多维筛选 + 音乐专辑视图）。 */
 @Component
 export struct HarmonyExplorePage {
+  @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
   @Prop @Watch('onInitialSourceChanged') initialSource: string = 'tmdb_movies';
   @State private activeSource: string = 'tmdb_movies';
   @State private activeSort: string = 'popularity.desc';
+  @State private activeGenre: string = '';
+  @State private activeLanguage: string = '';
+  @State private activeDoubanSort: string = 'U';
+  @State private activeDoubanTag: string = '';
+  @State private activeBangumiSort: string = 'rank';
+  @State private activeBangumiCat: string = '';
+  @State private activeBangumiYear: string = '';
   @State private activeMusicFeed: string = 'douban';
+  @State private currentPage: number = 1;
+  @State private hasMore: boolean = true;
+  @State private loadingMore: boolean = false;
   @State private items: MpMediaItem[] = [];
   @State private albums: MpMusicAlbum[] = [];
   @State private loading: boolean = true;
   @State private showMusicAlbumSheet: boolean = false;
   @State private selectedMusicAlbum: MpMusicAlbum | null = null;
   @State private musicSheetTrigger: number = 0;
+  private readonly bangumiYears: ExploreFilterOption[] = buildBangumiYears();
   onBack: () => void = () => {};
   onOpenMedia: (item: MpMediaItem) => void = () => {};
   onPlayMedia: (req: HarmonyPlaybackRequest) => void = () => {};
+
+  /** 响应音乐总开关，撤销保留页面中的音乐内容与操作。 */
+  private onMusicPolicyChanged(): void {
+    if (!this.musicEnabled) {
+      if (this.activeSource === 'music') { this.activeSource = 'tmdb_movies'; }
+      this.albums = [];
+      this.showMusicAlbumSheet = false;
+      this.fetchCurrent();
+    }
+  }
 
   aboutToAppear(): void {
     if (this.initialSource.length > 0) {
       this.activeSource = this.initialSource;
     }
+    this.resetSortForSource(this.activeSource);
     this.fetchCurrent();
   }
 
   onInitialSourceChanged(): void {
     if (this.initialSource.length > 0 && this.initialSource !== this.activeSource) {
       this.activeSource = this.initialSource;
+      this.resetFiltersForSource(this.activeSource);
       this.fetchCurrent();
     }
+  }
+
+  private resetSortForSource(src: string): void {
+    if (src === 'tmdb_tvs' && this.activeSort === 'release_date.desc') {
+      this.activeSort = 'first_air_date.desc';
+    } else if (src === 'tmdb_movies' && this.activeSort === 'first_air_date.desc') {
+      this.activeSort = 'release_date.desc';
+    }
+  }
+
+  private resetFiltersForSource(src: string): void {
+    this.activeGenre = '';
+    this.activeLanguage = '';
+    this.activeDoubanTag = '';
+    this.activeBangumiCat = '';
+    this.activeBangumiYear = '';
+    if (src === 'tmdb_tvs') {
+      this.activeSort = 'popularity.desc';
+    } else if (src === 'tmdb_movies') {
+      this.activeSort = 'popularity.desc';
+    } else if (src === 'douban_movies' || src === 'douban_tvs') {
+      this.activeDoubanSort = 'U';
+    } else if (src === 'bangumi') {
+      this.activeBangumiSort = 'rank';
+    }
+  }
+
+  private buildExploreFilters(): MpExploreFilterOptions {
+    return {
+      genreId: this.activeGenre,
+      language: this.activeLanguage,
+      tags: this.activeDoubanTag,
+      doubanSort: this.activeDoubanSort,
+      bangumiSort: this.activeBangumiSort,
+      bangumiCat: this.activeBangumiCat,
+      bangumiYear: this.activeBangumiYear
+    };
   }
 
   private activeSourceIndex(): number {
@@ -1858,28 +2118,113 @@ export struct HarmonyExplorePage {
 
   private async fetchCurrent(): Promise<void> {
     this.loading = true;
+    this.currentPage = 1;
+    this.hasMore = true;
     const repo = MoviePilotRepository.shared();
+    if (!this.musicEnabled && this.activeSource === 'music') { this.activeSource = 'tmdb_movies'; }
     try {
       if (this.isPluginRecommendMode()) {
         this.items = await repo.fetchRecommendByApiPath(this.pluginRecommendApiPath(), 1);
-      } else if (this.activeSource === 'music') {
+      } else if (this.musicEnabled && this.activeSource === 'music') {
         this.albums = await repo.fetchMusicFeed(this.activeMusicFeed, 1);
       } else {
-        this.items = await repo.fetchExplore(this.activeSource, this.activeSort, 1);
+        this.items = await repo.fetchExplore(this.activeSource, this.activeSort, 1, this.buildExploreFilters());
       }
+      this.hasMore = this.activeSource === 'music' ? this.albums.length >= 10 : this.items.length >= 10;
     } catch {
       this.items = [];
       this.albums = [];
+      this.hasMore = false;
     }
     this.loading = false;
+  }
+
+  private async loadNextPage(): Promise<void> {
+    if (this.loading || this.loadingMore || !this.hasMore) { return; }
+    this.loadingMore = true;
+    const nextPage = this.currentPage + 1;
+    const repo = MoviePilotRepository.shared();
+    try {
+      if (this.isPluginRecommendMode()) {
+        const more = await repo.fetchRecommendByApiPath(this.pluginRecommendApiPath(), nextPage);
+        this.appendDedupMedia(more, nextPage);
+      } else if (this.musicEnabled && this.activeSource === 'music') {
+        const moreAlbums = await repo.fetchMusicFeed(this.activeMusicFeed, nextPage);
+        if (moreAlbums.length === 0) {
+          this.hasMore = false;
+        } else {
+          const seen = new Set<string>(this.albums.map((a: MpMusicAlbum) => a.id));
+          const merged: MpMusicAlbum[] = this.albums.slice();
+          for (let i = 0; i < moreAlbums.length; i++) {
+            if (!seen.has(moreAlbums[i].id)) {
+              seen.add(moreAlbums[i].id);
+              merged.push(moreAlbums[i]);
+            }
+          }
+          this.albums = merged;
+          this.currentPage = nextPage;
+          this.hasMore = moreAlbums.length >= 10;
+        }
+      } else {
+        const more = await repo.fetchExplore(this.activeSource, this.activeSort, nextPage, this.buildExploreFilters());
+        this.appendDedupMedia(more, nextPage);
+      }
+    } catch {
+      this.hasMore = false;
+    }
+    this.loadingMore = false;
+  }
+
+  private appendDedupMedia(more: MpMediaItem[], nextPage: number): void {
+    if (more.length === 0) {
+      this.hasMore = false;
+      return;
+    }
+    const seen = new Set<string>(this.items.map((it: MpMediaItem) => it.id));
+    const merged: MpMediaItem[] = this.items.slice();
+    let added = 0;
+    for (let i = 0; i < more.length; i++) {
+      if (!seen.has(more[i].id)) {
+        seen.add(more[i].id);
+        merged.push(more[i]);
+        added += 1;
+      }
+    }
+    this.items = merged;
+    this.currentPage = nextPage;
+    this.hasMore = added > 0 && more.length >= 10;
   }
 
   private gridColumnsTemplate(): string {
     return HarmonyAdaptiveLayout.posterGridTemplate(this.windowWidthVp);
   }
 
+  @Builder
+  private filterStripBuilder(options: ExploreFilterOption[], selectedValue: string, onSelect: (v: string) => void) {
+    Scroll() {
+      Row({ space: 8 }) {
+        ForEach(options, (opt: ExploreFilterOption) => {
+          NativeAdaptivePill({
+            title: opt.label,
+            selected: selectedValue === opt.value,
+            onTap: () => {
+              if (selectedValue !== opt.value) {
+                onSelect(opt.value);
+                this.fetchCurrent();
+              }
+            }
+          })
+        }, (opt: ExploreFilterOption) => `${opt.value}_${opt.label}`)
+      }
+      .padding({ left: 16, right: 16 })
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .width('100%')
+  }
+
   build() {
-    Column({ space: 10 }) {
+    Column({ space: 8 }) {
       NativeBackHeader({
         title: this.isPluginRecommendMode() ? this.pluginRecommendTitle() : '分类探索',
         onBack: () => this.onBack()
@@ -1888,7 +2233,7 @@ export struct HarmonyExplorePage {
       if (!this.isPluginRecommendMode()) {
         Scroll() {
           Row({ space: 8 }) {
-            ForEach(EXPLORE_SOURCES, (s: ExploreSourceDef) => {
+            ForEach(EXPLORE_SOURCES.filter((s: ExploreSourceDef) => this.musicEnabled || s.key !== 'music'), (s: ExploreSourceDef) => {
               HarmonyEntityLogoPill({
                 kind: 'media_source',
                 value: s.key === 'music' ? 'musicbrainz' : s.key,
@@ -1896,8 +2241,11 @@ export struct HarmonyExplorePage {
                 selected: this.activeSource === s.key,
                 logoSize: 16,
                 onTap: () => {
-                  this.activeSource = s.key;
-                  this.fetchCurrent();
+                  if (this.activeSource !== s.key) {
+                    this.activeSource = s.key;
+                    this.resetFiltersForSource(s.key);
+                    this.fetchCurrent();
+                  }
                 }
               })
             }, (s: ExploreSourceDef) => s.key)
@@ -1927,26 +2275,30 @@ export struct HarmonyExplorePage {
         }
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
-      } else if (this.activeSource.startsWith('tmdb')) {
-        Row({ space: 8 }) {
-          NativeAdaptivePill({
-            title: '热门',
-            selected: this.activeSort === 'popularity.desc',
-            onTap: () => { this.activeSort = 'popularity.desc'; this.fetchCurrent(); }
-          })
-          NativeAdaptivePill({
-            title: '高分',
-            selected: this.activeSort === 'vote_average.desc',
-            onTap: () => { this.activeSort = 'vote_average.desc'; this.fetchCurrent(); }
-          })
-          NativeAdaptivePill({
-            title: '最新上映',
-            selected: this.activeSort === 'release_date.desc',
-            onTap: () => { this.activeSort = 'release_date.desc'; this.fetchCurrent(); }
-          })
-        }
         .width('100%')
-        .padding({ left: 16 })
+      } else if (this.activeSource === 'tmdb_movies') {
+        Column({ space: 8 }) {
+          this.filterStripBuilder(TMDB_MOVIE_SORTS, this.activeSort, (v: string) => { this.activeSort = v; })
+          this.filterStripBuilder(TMDB_MOVIE_GENRES, this.activeGenre, (v: string) => { this.activeGenre = v; })
+          this.filterStripBuilder(TMDB_LANGUAGES, this.activeLanguage, (v: string) => { this.activeLanguage = v; })
+        }.width('100%')
+      } else if (this.activeSource === 'tmdb_tvs') {
+        Column({ space: 8 }) {
+          this.filterStripBuilder(TMDB_TV_SORTS, this.activeSort, (v: string) => { this.activeSort = v; })
+          this.filterStripBuilder(TMDB_TV_GENRES, this.activeGenre, (v: string) => { this.activeGenre = v; })
+          this.filterStripBuilder(TMDB_LANGUAGES, this.activeLanguage, (v: string) => { this.activeLanguage = v; })
+        }.width('100%')
+      } else if (this.activeSource === 'douban_movies' || this.activeSource === 'douban_tvs') {
+        Column({ space: 8 }) {
+          this.filterStripBuilder(DOUBAN_SORTS, this.activeDoubanSort, (v: string) => { this.activeDoubanSort = v; })
+          this.filterStripBuilder(DOUBAN_TAGS, this.activeDoubanTag, (v: string) => { this.activeDoubanTag = v; })
+        }.width('100%')
+      } else if (this.activeSource === 'bangumi') {
+        Column({ space: 8 }) {
+          this.filterStripBuilder(BANGUMI_SORTS, this.activeBangumiSort, (v: string) => { this.activeBangumiSort = v; })
+          this.filterStripBuilder(BANGUMI_CATS, this.activeBangumiCat, (v: string) => { this.activeBangumiCat = v; })
+          this.filterStripBuilder(this.bangumiYears, this.activeBangumiYear, (v: string) => { this.activeBangumiYear = v; })
+        }.width('100%')
       }
 
       if (this.loading) {
@@ -1961,7 +2313,7 @@ export struct HarmonyExplorePage {
             bottomPadding: 44
           })
         }
-      } else if (this.activeSource === 'music') {
+      } else if (this.musicEnabled && this.activeSource === 'music') {
         if (this.albums.length === 0) {
           Column({ space: 8 }) {
             SymbolGlyph($r('sys.symbol.music')).fontSize(36).fontColor([mpSecondaryText(this.isDark)])
@@ -2044,6 +2396,9 @@ export struct HarmonyExplorePage {
         .padding({ left: 16, right: 16, bottom: 44 })
         .scrollBar(BarState.Off)
         .layoutWeight(1)
+        .onReachEnd(() => {
+          this.loadNextPage();
+        })
       }
 
       MusicAlbumArtistSheetHost({
@@ -2065,6 +2420,7 @@ export struct HarmonyExplorePage {
  */
 @Component
 export struct HarmonyGlobalSearchPage {
+  @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
@@ -2089,6 +2445,16 @@ export struct HarmonyGlobalSearchPage {
   onOpenMedia: (item: MpMediaItem) => void = () => {};
   onOpenPerson: (person: MpCastMember) => void = () => {};
   onPlayMedia: (req: HarmonyPlaybackRequest) => void = () => {};
+
+  /** 响应音乐总开关，撤销保留页面中的音乐内容与操作。 */
+  private onMusicPolicyChanged(): void {
+    if (!this.musicEnabled) {
+      if (this.scopeIndex === 3) { this.scopeIndex = 0; }
+      if (this.libraryTypeFilter === '音乐') { this.libraryTypeFilter = '全部'; }
+      this.results = this.results.filter((item: MpMediaItem) => MoviePilotRepository.allowsMediaType(item.type));
+      this.showMusicAlbumSheet = false;
+    }
+  }
 
   aboutToAppear(): void {
     this.loadSearchSources();
@@ -2124,7 +2490,7 @@ export struct HarmonyGlobalSearchPage {
 
   private availableSourcesForCurrentKind(): MpMediaSearchSource[] {
     const kind = this.currentKindKey();
-    return this.mediaSources.filter((s: MpMediaSearchSource) => this.sourceSupportsKind(s, kind));
+    return this.mediaSources.filter((s: MpMediaSearchSource) => this.sourceSupportsKind(s, kind) && MoviePilotRepository.allowsMediaSource(s.id));
   }
 
   private selectedSourcesForCurrentKind(): string[] {
@@ -2174,7 +2540,7 @@ export struct HarmonyGlobalSearchPage {
   @Builder
   private libraryTypePopupBuilder() {
     Column({ space: 2 }) {
-      ForEach(['全部', '电影', '电视剧', '音乐'], (opt: string) => {
+      ForEach(['全部', '电影', '电视剧', '音乐'].filter((t: string) => this.musicEnabled || MoviePilotRepository.allowsMediaType(t)), (opt: string) => {
         Row({ space: 8 }) {
           Text(opt)
             .fontSize(13.5)
@@ -2266,6 +2632,7 @@ export struct HarmonyGlobalSearchPage {
           }
         }
         .constraintSize({ maxHeight: 260 })
+        .align(Alignment.Top)
         .scrollBar(BarState.Off)
 
         if (this.selectedSourcesForCurrentKind().length > 0) {
@@ -2387,8 +2754,9 @@ export struct HarmonyGlobalSearchPage {
     try {
       const kind = this.currentKindKey();
       const sources = kind === 'library' ? [] : this.selectedSourcesForCurrentKind();
-      const libTypes = (kind === 'library' && this.libraryTypeFilter !== '全部') ? [this.libraryTypeFilter] : [];
-      this.results = await MoviePilotRepository.shared().searchMedia(q, kind, '', sources, libTypes);
+      if (!this.musicEnabled && kind === 'music') { this.scopeIndex = 0; this.results = []; return; }
+      const libTypes = kind === 'library' ? (this.libraryTypeFilter !== '全部' ? [this.libraryTypeFilter] : (this.musicEnabled ? [] : ['电影', '电视剧'])) : [];
+      this.results = (await MoviePilotRepository.shared().searchMedia(q, kind, '', sources, libTypes)).filter((it: MpMediaItem) => MoviePilotRepository.allowsMediaType(it.type));
     } catch {
       this.results = [];
     }
@@ -2404,11 +2772,11 @@ export struct HarmonyGlobalSearchPage {
       NativeBackHeader({ title: '全局搜索', onBack: () => this.onBack() })
 
       HarmonyPillTabBar({
-        tabs: SEARCH_SCOPES,
-        selectedIndex: this.scopeIndex,
+        tabs: SEARCH_SCOPES.filter((t: string) => this.musicEnabled || t !== '音乐'),
+        selectedIndex: !this.musicEnabled && this.scopeIndex > 3 ? this.scopeIndex - 1 : this.scopeIndex,
         scrollable: true,
         onSelect: (idx: number) => {
-          this.scopeIndex = idx;
+          this.scopeIndex = !this.musicEnabled && idx >= 3 ? idx + 1 : idx;
           if (this.query.trim().length > 0) {
             this.runSearch();
           }
@@ -2423,7 +2791,7 @@ export struct HarmonyGlobalSearchPage {
                 .fontSize(18)
                 .fontColor([mpSecondaryText(this.isDark)])
                 .margin({ left: 8 })
-              TextInput({ placeholder: '搜索电影、剧集、媒体库、人物或音乐…', text: this.query })
+              TextInput({ placeholder: '搜索媒体、媒体库、人物或合集…', text: this.query })
                 .layoutWeight(1)
                 .fontColor(mpPrimaryText(this.isDark))
                 .placeholderColor(mpSecondaryText(this.isDark))
@@ -2594,7 +2962,7 @@ export struct HarmonyGlobalSearchPage {
           }
           .width('100%')
 
-          Text('切换上方分类胶囊可精准检索媒体库、演职员、音乐与合集')
+          Text('切换上方分类胶囊可精准检索各类内容')
             .fontSize(12)
             .fontColor(mpSecondaryText(this.isDark))
             .width('100%')

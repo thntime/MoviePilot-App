@@ -45,8 +45,42 @@ export {
   NativeRcpTransport,
   NativeHttpResponse,
   SseEventChunk,
+  NativeSsePostRequest,
   ByteRangeFetchResult
 } from './src/main/ets/network/NativeRcpTransport';
+
+// 规范会话与生命周期由实际聊天页面共享消费，消息仅有一份可写状态。
+export {
+  AgentConversationCodec,
+  AgentConversationTool,
+  AgentConversationSegment,
+  AgentConversationAttachment,
+  AgentConversationChoiceButton,
+  AgentConversationChoice,
+  AgentConversationSelection,
+  AgentConversationMessage,
+  AgentConversationHistory,
+  AgentConversationValidatedEvent
+} from './src/main/ets/api/AgentConversationModel';
+export {
+  AgentConversationAdapter,
+  AgentConversationRunContext,
+  AgentConversationHistoryContext,
+  AgentConversationApplyResult,
+  AgentConversationProtectedDelivery
+} from './src/main/ets/api/AgentConversationAdapter';
+export {
+  AgentConversationCallbacks,
+  AgentConversationOriginID,
+  AgentConversationCallbackTransaction,
+  AgentConversationCallbackData,
+  AgentConversationCallbackReceipt,
+  AgentConversationCallbackOutcome
+} from './src/main/ets/api/AgentConversationCallbacks';
+export {
+  AgentConversationController,
+  AgentConversationService
+} from './src/main/ets/api/AgentConversationController';
 
 export {
   NativeHuksStore,
@@ -62,6 +96,7 @@ export {
 
 export {
   MoviePilotRepository,
+  AGENT_ATTACHMENT_MAX_BYTES,
   MpLoginResult,
   MpUsageReportingConfig,
   MpMediaItem,
@@ -82,8 +117,40 @@ export {
   MpWorkflowActionDef,
   MpWorkflowShareItem,
   MpAuthorizationItem,
+  MpAuthorizationChannel,
+  MpAuthorizationSnapshot,
+  MpAuthorizationBatchTarget,
+  MpAuthorizationBatchResult,
   MpAuthorizationCode,
+  MpApiError,
+  isMpConflictError,
+  MpAdminStorageConfig,
+  isStorageConfigured,
+  adminStorageReference,
+  MpStorageCatalogOption,
+  MpStorageInstancePayload,
+  MpStorageManageResult,
+  MpStorageUsage,
+  MpChannelConnectionInfo,
+  MpNotificationSendTime,
+  MpNotificationRule,
+  MpNotificationRoute,
+  MpInteractionMatch,
+  MpAdmissionRule,
+  MpInteractionPolicy,
+  MpChannelPlatformCapabilities,
+  MpChannelSettings,
+  MpNotificationRuleAccount,
+  MpChannelConnectionForm,
+  MpChannelConnectionEditPayload,
+  MpChannelConnectionReferences,
+  MpNotificationRouteEditPayload,
+  MpInteractionPolicyEditPayload,
+  MpChannelCredentialRotateResult,
+  MpChannelManageResult,
+  MpNotificationSwitchItem,
   MpSubscribeItem,
+  MpSubscribeOption,
   MpSiteItem,
   MpResourceItem,
   MpNetdiskPreviewFile,
@@ -92,6 +159,8 @@ export {
   MpStorageFile,
   MpStorageActionResult,
   MpStorageRecognizeResult,
+  MpStorageNameRecommendation,
+  MpExploreFilterOptions,
   MpTransferHistoryItem,
   MpWorkflowItem,
   MpPluginItem,
@@ -103,17 +172,22 @@ export {
   MpMediaServerLibrary,
   MpMediaServerBrowsePage,
   MpSubscribeCreateOptions,
+  defaultSubscribeConfigKey,
+  isEnabledSubscribeFlag,
+  shouldShowEditDialogFromSettingPayload,
   mediaSubscriptionIsComplete,
   mediaServerLibraryItemType,
   MpSubscribeShareItem,
   MpPersonDetail,
   MpSchedulerItem,
   MpSimpleSettingItem,
+  MpSiteUserDataRecord,
   MpMusicAlbum,
   MpMusicTrackItem,
   MpMusicAlbumDetail,
   MpMusicArtistDetail,
   MpServiceConfig,
+  downloaderOptions, validDownloaderMapping, MpDownloaderOptions, MpDownloaderMapping,
   MpDirectoryConfig,
   MpStorageConfig,
   storageReference,
@@ -182,9 +256,36 @@ export {
   MpMediaServerEpisode,
   MpMediaRatingBadge,
   MpMediaServerDetail,
+  MpMediaServerPart,
+  multipartDetailItemId,
+  playableMediaParts,
   formatByteSize,
   formatSpeed
 } from './src/main/ets/api/MoviePilotRepository';
+
+export {
+  HarmonyPermissionCategory,
+  HarmonyPermissionStatus,
+  HarmonyPermissionState,
+  HarmonyPermissionsSnapshot,
+  HarmonyPermissionRequirement,
+  harmonyPermissionsUnknown,
+  harmonyPermissionsLoading,
+  parseHarmonyPermissions,
+  harmonyPermissionAllows,
+  harmonyRouteRequirement,
+  harmonyRouteDeniedReason
+} from './src/main/ets/api/HarmonyPermissions';
+
+export { SubscribeAirSchedule, SubscribeAirSnapshot, SubscribeAirProjection } from './src/main/ets/api/SubscribeAirSchedule';
+
+export {
+  NativeWidgetSessionEnvelope,
+  NativeWidgetReadGuard,
+  NATIVE_WIDGET_SNAPSHOT_TTL_MS,
+  nativeWidgetScopeForIdentity,
+  nativeWidgetSessionEnvelope
+} from './src/main/ets/api/NativeWidgetSession';
 
 export {
   HarmonyUsageReporter
@@ -198,3 +299,5 @@ export {
 
 export { NativePasskeyAuthenticator } from './src/main/ets/api/NativePasskeyAuthenticator';
 export { NativePasskeyProtocol, NativePasskeyInfo, NativePasskeyAvailability } from './src/main/ets/api/NativePasskeyProtocol';
+
+export { userChannels, userCategories, userFeatures } from './src/main/ets/api/UserFormOptions';

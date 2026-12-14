@@ -538,7 +538,9 @@ struct NativeDiscoverPage: View {
                   height: heroHeight, originX: carouselOriginX,
                   isCompactLandscape: isCompactLandscape)
               }
-              LazyVStack(alignment: .leading, spacing: 26) {
+              // 发现页纵向仅包含有限个模块（横向滚动栏已各自使用 LazyHStack），
+              // 直接使用 VStack 避免 iPad 宽屏下嵌套于 VStack+ScrollView 内的 LazyVStack 触发无限布局循环。
+              VStack(alignment: .leading, spacing: 26) {
                 if isPreview, content.featuredItems.isEmpty {
                   previewMarker.padding(.horizontal, horizontalMargin)
                 }
@@ -602,12 +604,13 @@ struct NativeDiscoverPage: View {
     .accessibilityIdentifier("native-discover-page")
   }
 
-  /// 按用户持久化的模块顺序渲染发现区块，先过滤出非空项避免 LazyVStack 产生空占位节点。
+  /// 按用户持久化的模块顺序渲染发现区块，先过滤出非空项避免产生空占位节点。
   @ViewBuilder
   private func orderedSections(
     populatedRails: [NativeDiscoverRail], hasLibrary: Bool
   ) -> some View {
-    let railsByID = Dictionary(uniqueKeysWithValues: populatedRails.map { ($0.id, $0) })
+    let railsByID = Dictionary(
+      populatedRails.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     let activeModules = content.moduleOrder.filter { module in
       switch module {
       case .continueWatching: !content.continueWatching.isEmpty
@@ -1368,7 +1371,11 @@ struct NativeDiscoverPage: View {
             }
             if row.count < perRow {
               ForEach(0..<(perRow - row.count), id: \.self) { _ in
-                Color.clear.frame(maxWidth: .infinity)
+                // 固定占位高度，避免未约束垂直尺寸的 Color.clear 在 LazyVStack 中引发 iPad 宽屏无限布局循环。
+                Color.clear
+                  .frame(maxWidth: .infinity, minHeight: 1, maxHeight: 1)
+                  .allowsHitTesting(false)
+                  .accessibilityHidden(true)
               }
             }
           }

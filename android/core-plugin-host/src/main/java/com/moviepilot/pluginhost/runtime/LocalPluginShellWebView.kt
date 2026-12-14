@@ -9,12 +9,10 @@ import android.net.Uri
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.FileProvider
-import java.io.File
-import java.util.UUID
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -116,6 +114,8 @@ fun LocalPluginShellWebView(
     pluginId: String,
     session: VuePluginSessionPayload,
     surface: VuePluginSurface = VuePluginSurface.DataPage,
+    mountProps: JsonObject = JsonObject(emptyMap()),
+    dashboardActive: Boolean = true,
     chromeController: VuePluginChromeController? = null,
     pluginHasPage: Boolean = false,
     onFallbackToLegacy: () -> Unit,
@@ -138,9 +138,6 @@ fun LocalPluginShellWebView(
 
     // Activity 作用域原生能力回调（权限申请、相册/相机/文件选取、设备认证、屏幕常亮、DeepLink 路由与播放）
     val pendingPermissionCb = remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
-    val pendingSinglePickCb = remember { mutableStateOf<((List<Uri>) -> Unit)?>(null) }
-    val pendingMultiPickCb = remember { mutableStateOf<((List<Uri>) -> Unit)?>(null) }
-    val pendingCameraCb = remember { mutableStateOf<Pair<Uri, (List<Uri>) -> Unit>?>(null) }
     val pendingAuthCb = remember { mutableStateOf<((Boolean, String) -> Unit)?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -148,74 +145,42 @@ fun LocalPluginShellWebView(
         pendingPermissionCb.value = null
         cb?.invoke(granted)
     }
-    val openSingleDocLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val cb = pendingSinglePickCb.value
-        pendingSinglePickCb.value = null
-        cb?.invoke(if (uri != null) listOf(uri) else emptyList())
-    }
-    val openMultiDocLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        val cb = pendingMultiPickCb.value
-        pendingMultiPickCb.value = null
-        cb?.invoke(uris)
-    }
-    val takePictureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
-        val pending = pendingCameraCb.value
-        pendingCameraCb.value = null
-        if (pending != null) {
-            pending.second(if (saved) listOf(pending.first) else emptyList())
-        }
-    }
     val authLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val cb = pendingAuthCb.value
         pendingAuthCb.value = null
         cb?.invoke(result.resultCode == Activity.RESULT_OK, "deviceCredential")
     }
 
+    val pickerLauncher = remember(context) { AndroidPluginPickerLauncher(context, { context.findHostActivity() as? ComponentActivity }) }
+    val scannerLauncher = remember(context) { AndroidPluginScannerLauncher(context, { context.findHostActivity() as? ComponentActivity }) }
     val activityHost = remember(context) {
         object : AndroidPluginActivityHost {
+            /** 不覆盖尚未返回的系统权限回调；失败由调用方按未获授权处理。 */
             override fun requestPermission(permission: String, onResult: (Boolean) -> Unit) {
+                if (pendingPermissionCb.value != null) throw IllegalStateException("已有系统权限请求正在使用")
                 pendingPermissionCb.value = onResult
-                permissionLauncher.launch(permission)
-            }
-
-            override fun pickMedia(mediaType: String, multiple: Boolean, fromCamera: Boolean, onResult: (List<Uri>) -> Unit) {
-                if (fromCamera) {
-                    runCatching {
-                        val dir = File(context.cacheDir, "plugin_camera").apply { mkdirs() }
-                        val photo = File(dir, "cam_${UUID.randomUUID()}.jpg")
-                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photo)
-                        pendingCameraCb.value = uri to onResult
-                        takePictureLauncher.launch(uri)
-                    }.onFailure {
-                        onResult(emptyList())
-                    }
-                    return
-                }
-                val mimeTypes = when (mediaType) {
-                    "video" -> arrayOf("video/*")
-                    "any" -> arrayOf("image/*", "video/*")
-                    else -> arrayOf("image/*")
-                }
-                if (multiple) {
-                    pendingMultiPickCb.value = onResult
-                    openMultiDocLauncher.launch(mimeTypes)
-                } else {
-                    pendingSinglePickCb.value = onResult
-                    openSingleDocLauncher.launch(mimeTypes)
+                try { permissionLauncher.launch(permission) } catch (error: Exception) {
+                    pendingPermissionCb.value = null
+                    onResult(false)
                 }
             }
 
-            override fun pickFile(accept: List<String>, multiple: Boolean, onResult: (List<Uri>) -> Unit) {
-                val mimes = accept.filter { it.contains("/") }.ifEmpty { listOf("*/*") }.toTypedArray()
-                if (multiple) {
-                    pendingMultiPickCb.value = onResult
-                    openMultiDocLauncher.launch(mimes)
-                } else {
-                    pendingSinglePickCb.value = onResult
-                    openSingleDocLauncher.launch(mimes)
-                }
-            }
+            /** 媒体与文件都交由请求级 registry 驱动，避免共享回调槽被复用覆盖。 */
+            override fun pickMedia(owner: Any, options: AndroidPluginPickerOptions, onResult: (AndroidPluginPickerOutcome) -> Unit) = pickerLauncher.pick(owner, options, onResult)
 
+            /** 过滤语义已规范化，HTML 与 SDK 使用同一套忙碌与回调隔离。 */
+            override fun pickFile(owner: Any, options: AndroidPluginPickerOptions, onResult: (AndroidPluginPickerOutcome) -> Unit) = pickerLauncher.pick(owner, options, onResult)
+
+            /** 系统交互归属撤销后，旧 registry 回调不再可投递。 */
+            override fun cancelPicker(owner: Any) = pickerLauncher.cancel(owner)
+
+            /** 应用内相机和随包 decoder 由独立 owner 协调，不复用选择器 callback。 */
+            override fun scanCode(owner: Any, options: AndroidPluginScanOptions, onResult: (AndroidPluginScanOutcome) -> Unit) = scannerLauncher.start(owner, options, onResult)
+
+            /** 先撤销请求，再由实际相机 CLOSED 与界面移除共同释放租约。 */
+            override fun cancelScan(owner: Any) = scannerLauncher.cancel(owner)
+
+            /** 仅改变当前前台 Activity 窗口的常亮标志。 */
             override fun setKeepAwake(enabled: Boolean) {
                 val act = context.findHostActivity() ?: return
                 if (enabled) {
@@ -225,6 +190,7 @@ fun LocalPluginShellWebView(
                 }
             }
 
+            /** 深链限定本应用处理，不从扫码结果隐式调用。 */
             override fun openDeepLink(deepLink: String) {
                 runCatching {
                     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)).apply {
@@ -236,6 +202,7 @@ fun LocalPluginShellWebView(
             }
 
             @Suppress("DEPRECATION")
+            /** 系统设备凭据交互独立于扫码和媒体选择器。 */
             override fun authenticate(reason: String, onResult: (Boolean, String) -> Unit) {
                 val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                 val intent = km?.createConfirmDeviceCredentialIntent("身份验证", reason)
@@ -307,7 +274,7 @@ fun LocalPluginShellWebView(
     }
 
     // 挂载远程插件
-    LaunchedEffect(pluginId, surface, session.serverUrl, session.authToken, reloadNonce) {
+    LaunchedEffect(pluginId, surface, session.serverUrl, session.authToken, mountProps, reloadNonce) {
         isMounted = false
         errorMessage = null
         chromeController?.isReady = false
@@ -365,6 +332,7 @@ fun LocalPluginShellWebView(
                         pluginName = snap.pluginName,
                         surface = surface,
                         pluginHasPage = pluginHasPage,
+                        mountProps = mountProps,
                         serverUrl = session.serverUrl,
                         slot = slot,
                         snapshot = snap,
@@ -422,7 +390,13 @@ fun LocalPluginShellWebView(
         }
 
         // 若该插件正处于最小化胶囊保活状态，零重载直接恢复原 WebView 实例
-        val resumed = AndroidPluginCapsuleManager.consumeMatchingSession(pluginId, session.serverUrl)
+        val resumed = AndroidPluginCapsuleManager.consumeMatchingSession(
+            pluginId = pluginId,
+            serverUrl = session.serverUrl,
+            surface = surface,
+            pluginHasPage = pluginHasPage,
+            mountProps = mountProps,
+        )
         if (resumed != null) {
             val slot = resumed.slot
             slot.interceptor.updateSession(session)
@@ -465,6 +439,7 @@ fun LocalPluginShellWebView(
             pluginHasPage = pluginHasPage,
             session = session,
             visualTokens = visualTokens,
+            mountProps = mountProps,
         )
         slot.whenShellReady {
             slot.bridge.sendToWeb("plugin.mount", payload = mountPayload)
@@ -473,6 +448,8 @@ fun LocalPluginShellWebView(
 
     DisposableEffect(Unit) {
         onDispose {
+            pickerLauncher.dispose()
+            scannerLauncher.dispose()
             pendingBackFallback.value?.let { backHandler.removeCallbacks(it) }
             pendingBackFallback.value = null
             chromeController?.invokeActionHandler = null
@@ -606,6 +583,8 @@ fun LocalPluginShellWebView(
         }
     }
 
+    scannerLauncher.presentation?.let { AndroidPluginScannerSheet(it, scannerLauncher) }
+
     standaloneConfirm?.let { conf ->
         AlertDialog(
             onDismissRequest = {
@@ -638,6 +617,7 @@ fun LocalPluginShellWebView(
     }
 }
 
+/** 从 Compose 上下文包装链中解析当前 Activity，不保留过期窗口。 */
 private tailrec fun Context.findHostActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findHostActivity()
@@ -726,9 +706,11 @@ private fun buildMountPayload(
     pluginHasPage: Boolean,
     session: VuePluginSessionPayload,
     visualTokens: AndroidPluginVisualTokens,
+    mountProps: JsonObject,
 ): JsonObject {
     val surfaceName = when (surface) {
         VuePluginSurface.DataPage -> "dataPage"
+        VuePluginSurface.Dashboard -> "dashboard"
         VuePluginSurface.Config -> "config"
         is VuePluginSurface.AppPage -> "appPage"
     }
@@ -740,6 +722,7 @@ private fun buildMountPayload(
         if (!descriptor.version.isNullOrBlank()) put("pluginVersion", descriptor.version)
         put("remoteEntryUrl", virtualEntryUrl)
         put("surface", surfaceName)
+        if (mountProps.isNotEmpty()) put("props", mountProps)
         if (surface is VuePluginSurface.AppPage) put("navKey", surface.navKey)
         put("showSwitch", pluginHasPage)
         put("locale", "zh-CN")

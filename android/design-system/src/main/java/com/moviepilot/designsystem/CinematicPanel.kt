@@ -201,6 +201,8 @@ fun CinematicGlassCapsule(
 fun NativeGlassSheet(
     onDismissRequest: () -> Unit,
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    contentWindowInsets: WindowInsets = WindowInsets(0, 0, 0, 0),
+    applyImePadding: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
@@ -232,17 +234,22 @@ fun NativeGlassSheet(
             }
         },
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = maxSheetBodyHeight)
-                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
-                .navigationBarsPadding()
-                .imePadding(),
-            content = content,
-        )
+        androidx.compose.runtime.CompositionLocalProvider(LocalInsideSheet provides true) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxSheetBodyHeight)
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                    .navigationBarsPadding()
+                    .then(if (applyImePadding) Modifier.imePadding() else Modifier),
+                content = content,
+            )
+        }
     }
 }
+
+/** 标记当前子树是否位于底部模态弹窗（`NativeGlassSheet`）内部，便于分组表单卡片自动提升一层色阶。 */
+val LocalInsideSheet = androidx.compose.runtime.compositionLocalOf { false }
 
 /**
  * 顶部状态栏渐进模糊与安全区柔化罩：

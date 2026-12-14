@@ -14,6 +14,10 @@ Android 播放设置与使用限制见 [外部播放器说明](docs/android-exte
 
 三端原生通行密钥的实例配置、旧凭据迁移、正式签名与域名部署要求见 [原生通行密钥说明](docs/design/passkey-authentication.md)。
 
+订阅卡片显示电影上映日期或当前首个缺集的播出日期：即将上线带倒计时、今天突出显示、已过日期弱化、无日期显示待定。长按卡片可搜索、查看文件或媒体详情、编辑规则、暂停/恢复及取消订阅；下拉刷新会重新查询排期。
+
+媒体服务器详情返回 `parts` 时，三端可在详情页选段起播，并按顺序自动连播；切换版本会读取该版本自己的分卷。播放器按同一作品累计显示进度和总时长，支持跨段拖动，续播与服务端进度仍按各段保存。旧后端未返回分卷或分卷查询不可用时，沿用单文件播放；分卷时长未知时显示当前段时间。以上能力适用于 App 内置播放器，外部播放器按其自身能力处理。
+
 ## 仓库目录结构
 
 ```text
@@ -53,8 +57,12 @@ MoviePilot-App/
 ### 1. SSOT 同步与 Rust 共享内核
 
 ```zsh
-# 同步版本号、Design Tokens、多语言与共享资产并校验零漂移
+# 使用项目虚拟环境；共享机器合同校验另需以下依赖
+python3 -m pip install -r tools/requirements.txt
+
+# 同步版本号、Design Tokens、多语言、共享资产与测试夹具并校验零漂移
 python3 tools/sync-all.py && python3 tools/sync-all.py --check
+python3 tools/check-contracts.py
 python3 -m unittest discover -s tools/tests
 
 # Rust 代码格式化、Clippy 静态检查与黄金夹具单元测试
@@ -75,6 +83,8 @@ bash tools/ios/build-ipa.sh "$(cat VERSION)" artifacts
 ```
 
 ### 3. Android（Jetpack Compose + Rust UniFFI）
+
+在「设置 → 通知与个性化」中可开启默认关闭的「锁屏后台保活」。登录且通知同步开启时，服务以常驻通知尽力维持后台 30 秒轮询；关闭保活或退出登录后停止。Android 15+ 的 dataSync 后台运行受每 24 小时累计 6 小时配额限制，且不能绕过 Doze、强停或厂商后台限制；未开启或服务停止时由 WorkManager 低频兜底。
 
 ```zsh
 # 一键交叉编译 Rust 内核、运行单测并构建校验 Release APK

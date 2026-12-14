@@ -40,6 +40,8 @@ private struct MediaServerLibrarySummary: Decodable, Identifiable, Hashable, Sen
 /// 原生媒体服务器浏览页：与探索页视觉语言一致，支持多服务器/媒体库切换、关键词搜索、排序、风格/年份/观看状态筛选及分页网格。
 @MainActor
 struct NativeMediaServerLibraryPage: View {
+  @Environment(\.dismiss) private var dismiss
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   let session: NativeSession
   let initialServer: String
   let initialServerType: String?
@@ -114,7 +116,7 @@ struct NativeMediaServerLibraryPage: View {
       _servers = State(initialValue: cachedClients)
     }
     if let cachedLibs: [MediaServerLibrarySummary] = NativePageDataCache.shared.get(
-      "mediaserver|libraries|\(server)", session: session)
+      "mediaserver|sync-libraries|\(server)", session: session)
     {
       _libraries = State(initialValue: cachedLibs)
     }
@@ -180,6 +182,15 @@ struct NativeMediaServerLibraryPage: View {
       searchDebounceTask?.cancel()
       committedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
       Task { await reloadItems() }
+    }
+    .onChange(of: policyStore.isMusicEnabled) { enabled in
+      if !enabled {
+        queryGeneration = UUID()
+        items = []
+        servers = servers.filter { $0.type?.lowercased() != "navidrome" }
+        libraries = libraries.filter { policyStore.policy.allowsMediaType($0.type) }
+        if isMusicLibrary { dismiss() } else { Task { await reloadItems() } }
+      }
     }
     .onChange(of: searchText) { newValue in
       searchDebounceTask?.cancel()
@@ -702,7 +713,7 @@ struct NativeMediaServerLibraryPage: View {
         endpoint, as: [MediaServerClientSummary].self, requiring: .init(category: .discovery)
       ).value
     {
-      servers = list
+      servers = list.filter { policyStore.isMusicEnabled || $0.type?.lowercased() != "navidrome" }
       NativePageDataCache.shared.set(list, for: "mediaserver|clients", session: session)
       if !list.contains(where: { $0.name == activeServer }),
         let matched =
@@ -717,9 +728,9 @@ struct NativeMediaServerLibraryPage: View {
           activeServerType = matched.type
         }
         if let cachedLibs: [MediaServerLibrarySummary] = NativePageDataCache.shared.get(
-          "mediaserver|libraries|\(matched.name)", session: session)
+          "mediaserver|sync-libraries|\(matched.name)", session: session)
         {
-          libraries = cachedLibs
+          libraries = cachedLibs.filter { policyStore.policy.allowsMediaType($0.type) }
         }
         serverNormalized = true
       }
@@ -732,34 +743,45 @@ struct NativeMediaServerLibraryPage: View {
     }
   }
 
+  /// 加载当前服务器同步范围内的媒体库，关闭音乐时避免访问 Navidrome。
   private func loadLibrariesForActiveServer(selectFirstIfMissing: Bool) async {
-    let cacheKey = "mediaserver|libraries|\(activeServer)"
+    await policyStore.ensureLoaded()
+    guard policyStore.isMusicEnabled || activeServerType?.lowercased() != "navidrome" else {
+      libraries = []
+      return
+    }
+    let cacheKey = "mediaserver|sync-libraries|\(activeServer)"
     if libraries.isEmpty,
       let cached: [MediaServerLibrarySummary] = NativePageDataCache.shared.get(
         cacheKey, session: session)
     {
-      libraries = cached
+      libraries = cached.filter { policyStore.policy.allowsMediaType($0.type) }
     }
     guard
       let endpoint = try? APIEndpoint(
         path: ["mediaserver", "library"],
-        query: [URLQueryItem(name: "server", value: activeServer)],
+        query: [
+          URLQueryItem(name: "server", value: activeServer),
+          URLQueryItem(name: "hidden", value: "true"),
+        ],
         responseContract: .payload
       ),
       let list = try? await session.request(
         endpoint, as: [MediaServerLibrarySummary].self, requiring: .init(category: .discovery)
       ).value
     else { return }
-    libraries = list
+    libraries = list.filter { policyStore.policy.allowsMediaType($0.type) }
     NativePageDataCache.shared.set(list, for: cacheKey, session: session)
-    if selectFirstIfMissing, activeLibraryID == nil, let first = list.first {
+    if selectFirstIfMissing, activeLibraryID == nil, let first = libraries.first {
       activeLibraryID = first.libraryID
       activeLibraryName = first.displayName
       activeLibraryType = first.type
     }
   }
 
+  /// 音乐关闭后不再拉取已退出媒体库的筛选项。
   private func loadFilters() async {
+    guard policyStore.isMusicEnabled || !isMusicLibrary else { return }
     var query = [URLQueryItem(name: "server", value: activeServer)]
     if let activeLibraryID, !activeLibraryID.isEmpty {
       query.append(URLQueryItem(name: "library_id", value: activeLibraryID))
@@ -773,7 +795,14 @@ struct NativeMediaServerLibraryPage: View {
     filterOptions = options
   }
 
+  /// 音乐库策略不允许时清理保留结果，不再发起浏览请求。
   private func reloadItems() async {
+    await policyStore.ensureLoaded()
+    guard policyStore.isMusicEnabled || !isMusicLibrary else {
+      items = []
+      isLoading = false
+      return
+    }
     let gen = UUID()
     queryGeneration = gen
     isLoading = true
@@ -794,7 +823,9 @@ struct NativeMediaServerLibraryPage: View {
     }
   }
 
+  /// 分页前复核音乐策略，避免关闭后的触底任务继续执行。
   private func loadNextPage() async {
+    guard policyStore.isMusicEnabled || !isMusicLibrary else { return }
     guard !isLoadingMore, hasMore else { return }
     let gen = queryGeneration
     isLoadingMore = true

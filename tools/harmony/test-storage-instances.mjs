@@ -61,7 +61,8 @@ const compiledRepo = compile(repoSource)
 function repository() {
   const exports = {}
   const rust = { detectPlayableMediaKind: () => 'video', buildV3EndpointUrl: (base, parts) => `${base}/${parts.join('/')}` }
-  vm.runInNewContext(compiledRepo, { exports, Date: { now: () => 1700000000000 }, require: module => {
+  const storage = new Map();
+  vm.runInNewContext(compiledRepo, { exports, AppStorage: { get: key => storage.get(key), setOrCreate: (key, value) => storage.set(key, value) }, Date: { now: () => 1700000000000 }, require: module => {
     if (module === '@kit.ArkTS') return { JSON: {
       BigIntMode: { PARSE_AS_BIGINT: 1 },
       parse(raw, reviver, options) { assert.equal(reviver, undefined); assert.equal(options.bigIntMode, 1); return parseNative(raw) },
@@ -72,7 +73,7 @@ function repository() {
   } })
   const repo = Object.create(exports.MoviePilotRepository.prototype)
   repo.storagePlaybackSequence = 0
-  return { repo, api: exports }
+  return { repo, api: exports, storage }
 }
 
 /** 提取实际完整方法；声明式 ArkUI Builder 交给 HAP 构建校验。 */
@@ -97,23 +98,25 @@ function pageHarness(source, className, names, globals, withFields = false) {
   return new exports[className]()
 }
 
-const libraryMethods = ['playStorageFileItem', 'aboutToAppear', 'aboutToDisappear', 'syncBackInterceptFlag',
+const libraryMethods = ['matchesDirectoryName', 'sortedFiles', 'resolveExtLower', 'selectedFiles', 'fileSelectionKey',
+  'onMusicPolicyChanged', 'playStorageFileItem', 'aboutToAppear', 'aboutToDisappear', 'syncBackInterceptFlag',
   'onExternalNavUpReq', 'navigateUpDirectory', 'applyInitialFileRequest', 'onInitialFileRequestChanged',
   'onInitialModeChanged', 'initAndLoad', 'loadData', 'acceptsFileResponse', 'switchStorage', 'enterDirectory',
   'storageTitle', 'storageProvider', 'buildManualPayload', 'openManualTransfer', 'openManualTransferSession', 'ownsTransfer',
-  'closeManualTransfer', 'setTransferTarget', 'availableTransferModes', 'availableTransferDirectories', 'runManualTransfer',
-  'stopTransferWatch']
+  'closeManualTransfer', 'setTransferTarget', 'availableTransferModes', 'availableTransferDirectories', 'runManualTransfer']
 
 /** 使用真实文件页状态和方法，网络回执与容器回调由用例控制。 */
-function library(repo) {
-  const { api } = repository()
+function library(repo, musicEnabled = true) {
+  const { api, storage } = repository()
+  storage.set(api.MoviePilotRepository.KEY_MUSIC_ENABLE, musicEnabled)
   const page = pageHarness(librarySource, 'HarmonyLibraryPage', libraryMethods, {
-    ...api, MoviePilotRepository: { shared: () => repo }, HarmonyAppearanceStore: {}, AppStorage: { setOrCreate() {} },
+    ...api, MoviePilotRepository: { shared: () => repo, allowsMediaType: api.MoviePilotRepository.allowsMediaType, allowsMediaSource: api.MoviePilotRepository.allowsMediaSource }, HarmonyAppearanceStore: {}, AppStorage: { setOrCreate() {} },
     TRANSFER_MODES: [['', '自动'], ['link', '硬链接'], ['softlink', '软链接'], ['reflink', '写时复制'], ['copy', '复制']],
     RustCoreBridge: { detectPlayableMediaKind: () => 'video', isStrmPath: value => value.endsWith('.strm') },
     formatByteSize: String, buildPlaybackRequestFromStreamInfo: stream => stream,
   }, true)
   page.pageActive = true
+  page.musicEnabled = musicEnabled
   return page
 }
 
@@ -148,6 +151,28 @@ test('公开实例选项保留顺序、大小写、动态类型；旧 type-only/
   assert.equal(api.storageAllowsLinks(catalog, home, work), false)
   repo.get = async () => ({ status: 403, body: '{}' })
   assert.equal((await repo.fetchStorages()).length, 0)
+})
+
+test('完整目录匹配首屏外名称、整名通配符、类型叠加和清空恢复，进入子目录清空条件', async () => {
+  const page = library({ fetchStorageFiles: async () => [] })
+  const tail = { ...file(home, 'file', '/tail'), name: 'Z[剧]1.MKV' }
+  page.files = Array.from({ length: 205 }, (_, i) => ({ ...file(), name: 'part-' + i })).concat([tail])
+  page.fileQuery = '[剧]'
+  assert.equal(page.sortedFiles()[0], tail)
+  page.fileQuery = 'z**[剧]?.mkv'
+  assert.equal(page.sortedFiles().length, 1)
+  page.fileFilterId = 'dirs'
+  assert.equal(page.sortedFiles().length, 0)
+  page.fileFilterId = 'all'
+  page.fileQuery = '[剧]?.mkv'
+  assert.equal(page.sortedFiles().length, 0)
+  page.fileQuery = ''
+  assert.equal(page.sortedFiles().length, 206)
+  page.storageOptionsReady = true
+  page.fileQuery = 'part'
+  page.enterDirectory(file())
+  assert.equal(page.fileQuery, '')
+  await tick()
 })
 
 test('文件列表和子目录/整理请求保留完整远端 FileItem，仅覆盖已固定实例，整数不舍入', async () => {
@@ -437,10 +462,16 @@ test('原生深链不丢账号与路径，相同参数重入有新代次，普�
   // 容器不是 export struct，直接编译真实两个方法并提供最小路由边界。
   const exports = {}
   vm.runInNewContext(compile(`export class Entry { ${method(entrySource, 'applyDeepLinkJson')}\n${method(entrySource, 'pushRoute')} }`),
-    { exports, HarmonyMediaZoomStore: {} })
+    { exports, HarmonyMediaZoomStore: {}, harmonyRouteDeniedReason: () => '' })
   Object.assign(page, new exports.Entry(), { fileOpenSequence: 0, mediaZoomSeq: 0, routeStack: [], routeZoomKeys: [] })
   page.applyDeepLinkJson = exports.Entry.prototype.applyDeepLinkJson
   page.pushRoute = exports.Entry.prototype.pushRoute
+  // 该用例验证文件深链的账号与路径保留；权限拒绝路径由 R04 专项行为用例直接覆盖。
+  page.deepLinkDeniedReason = () => ''
+  page.permissionRouteName = route => route
+  page.resourceSearchEnable = true
+  page.musicEnabled = true
+  page.permissionState = { status: 'resolved', permissions: { discovery: true, search: true, subscribe: true, manage: true, admin: true } }
   page.applyDeepLinkJson(JSON.stringify({ kind: 'files', storage: work, path: '/same' }))
   const first = JSON.parse(page.fileOpenRequest)
   assert.equal(first.storage, work)
@@ -522,3 +553,25 @@ test('文件页播放切换账号后忽略旧票据；原生公共播放入口�
   await entry.playStorageFileByPath('smb', '/media.mp4', '')
   assert.deepEqual(requests, [home])
 })
+
+/** 真实文件页丢弃已关闭音乐类型的选中身份，并在构造请求时再次校验。 */
+test('关闭音乐时手动整理清理遗留音乐身份，保留所选文件', () => {
+  const page = library({}, false);
+  page.mtMediaType = '音乐';
+  page.mtMediaSource = 'musicbrainz';
+  page.mtMediaId = 'synthetic-album';
+  page.mtMusicType = 'album';
+  page.mtSearchResults = [{ type: '音乐' }];
+  const blocked = JSON.parse(page.buildManualPayload(false));
+  assert.equal(blocked.media_id, undefined);
+  assert.equal(blocked.type_name, undefined);
+  assert.equal(blocked.music_type, undefined);
+  const file = { storage: 'local', path: '/fixture.flac' };
+  page.mtFile = file;
+  page.onMusicPolicyChanged();
+  assert.equal(page.mtMediaType, '');
+  assert.equal(page.mtMediaSource, '');
+  assert.equal(page.mtMediaId, '');
+  assert.equal(page.mtSearchResults.length, 0);
+  assert.equal(page.mtFile, file);
+});

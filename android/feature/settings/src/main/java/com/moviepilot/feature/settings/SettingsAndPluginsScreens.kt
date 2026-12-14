@@ -59,11 +59,11 @@ import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -154,6 +154,9 @@ import com.moviepilot.designsystem.NativeCardListSkeleton
 import com.moviepilot.designsystem.NativeGlassSheet
 import com.moviepilot.designsystem.NativeNetworkEntityLogo
 import com.moviepilot.designsystem.NativeSegmentedControl
+import com.moviepilot.designsystem.NativeSettingsDivider
+import com.moviepilot.designsystem.NativeSettingsItemRow
+import com.moviepilot.designsystem.NativeSettingsToggleRow
 import com.moviepilot.designsystem.NativeSkeletonBlock
 import com.moviepilot.designsystem.PlaybackPreferencesStore
 import com.moviepilot.designsystem.PluginCardAccentColor
@@ -162,6 +165,7 @@ import com.moviepilot.designsystem.PluginIconAccentCache
 import com.moviepilot.designsystem.ProvideSkeletonShimmer
 import com.moviepilot.designsystem.SkeletonCardStyle
 import com.moviepilot.designsystem.SkeletonSurfaceRole
+import com.moviepilot.designsystem.AndroidKeepAlivePreferencesStore
 import com.moviepilot.designsystem.SystemNotificationPreferencesStore
 import com.moviepilot.designsystem.contrastingForeground
 import com.moviepilot.designsystem.pluginCardBannerBackground
@@ -180,8 +184,11 @@ import com.moviepilot.rustbridge.RustCoreBridge
 import com.moviepilot.rustbridge.SessionState
 import com.moviepilot.rustbridge.SystemUpdateStatusDto
 import com.moviepilot.rustcore.PermissionsFfi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -189,7 +196,8 @@ import kotlin.math.roundToInt
  * Android Material 3 设置主中心：
  * 真实存储空间卡、三枚快捷统计磁贴、完整基础与个性设置入口、下拉刷新与顶部状态栏渐进模糊。
  */
-@OptIn(ExperimentalMaterial3Api::class)
+/** MoviePilot 设置中心；退出结果可反馈持久化失败，避免界面宣称已退出而令牌仍留在磁盘。 */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsHubScreen(
     repository: MoviePilotRepository,
@@ -209,7 +217,7 @@ fun SettingsHubScreen(
     onOpenAppearance: () -> Unit,
     onOpenPlugins: () -> Unit,
     onOpenServerUpdate: () -> Unit = {},
-    onLogout: () -> Unit,
+    onLogout: () -> Boolean,
     onSwitchServer: (() -> Unit)? = null,
     onOpenChannelAuth: () -> Unit = {},
     onSendTestNotification: (() -> Boolean)? = null,
@@ -223,6 +231,7 @@ fun SettingsHubScreen(
     val scope = rememberCoroutineScope()
     val playbackPrefs = remember(context) { PlaybackPreferencesStore(context) }
     val systemNotifPrefs = remember(context) { SystemNotificationPreferencesStore(context) }
+    val keepAlivePrefs = remember(context) { AndroidKeepAlivePreferencesStore(context) }
     var osNotifGranted by remember { mutableStateOf(hasAndroidSystemNotificationPermission(context)) }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     androidx.compose.runtime.DisposableEffect(lifecycleOwner, context) {
@@ -278,7 +287,13 @@ fun SettingsHubScreen(
                 val sitesDef = if (allowSites) async { repository.fetchSites().count { it.isActive } } else null
                 val usersDef = async { repository.fetchUsers().size.coerceAtLeast(1) }
                 val serversDef = async { repository.fetchMediaServers().count { it.enabled } }
-                val notifDef = async { repository.fetchNotificationChannels().count { it.enabled } }
+                val notifDef = async {
+                    repository.fetchChannelSettings()
+                        .getOrNull()
+                        ?.connections
+                        ?.count { it.enabled }
+                        ?: repository.fetchNotificationChannels().count { it.enabled }
+                }
                 val authDef = async { runCatching { repository.fetchChannelAuthorizations().size }.getOrDefault(0) }
                 stats = statsDef.await()
                 if (sitesDef != null) {
@@ -315,16 +330,9 @@ fun SettingsHubScreen(
     }
 
     val showInlineShimmer = isLoading && !isRefreshing
-    val updateSnapshot = serverUpdate
-    val serverUpdateSummary = when {
-        updateSnapshot == null -> "检查服务端版本与更新"
-        updateSnapshot.state == "available" -> "${formatServerVersionLabel(updateSnapshot.currentVersion)} · 有可用更新"
-        updateSnapshot.state == "downloading" -> "正在下载更新 ${updateSnapshot.progress}%"
-        updateSnapshot.state == "ready" -> "待安装 · ${formatServerVersionLabel(updateSnapshot.version)}"
-        updateSnapshot.state == "installing" -> "正在安装更新…"
-        updateSnapshot.state == "failed" -> "更新失败 · 点击查看"
-        else -> "${formatServerVersionLabel(updateSnapshot.currentVersion)} · 已是最新"
-    }
+    val serverUpdateSummary = serverUpdate?.let {
+        formatServerUpdateEntrySummary(it, resourceSearchEnabled = resourceSearchEnabled)
+    } ?: "检查服务端版本与更新"
     val usedRatio = if (stats.totalBytes > 0) (stats.usedBytes / stats.totalBytes).toFloat().coerceIn(0.02f, 1f) else 0f
     val freeBytes = (stats.totalBytes - stats.usedBytes).coerceAtLeast(0.0)
 
@@ -451,22 +459,22 @@ fun SettingsHubScreen(
                 // 3. 基础分组列表（非管理员展示本机播放偏好，管理员额外包含媒体服务器管理及个人账号绑定）
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("基础配置", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
+                        Text("基础配置", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
                         CinematicPanel(padding = 0.dp, showsShadow = false) {
                             Column {
                                 if (isAdmin) {
                                     if (resourceSearchEnabled) {
                                         SettingsRow(Icons.Outlined.Search, "订阅与搜索", "站点范围 · 规则组", onOpenSubscribeSearch)
-                                        HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                        NativeSettingsDivider()
                                         SettingsRow(Icons.Outlined.Public, "媒体数据源", "搜索与元数据来源", onOpenMediaSources)
-                                        HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                        NativeSettingsDivider()
                                         SettingsRow(Icons.Outlined.Download, "下载器", "qBittorrent · Transmission · rTorrent", onOpenDownloaders)
-                                        HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                        NativeSettingsDivider()
                                     }
                                     SettingsRow(Icons.Outlined.Dns, "媒体服务器", "$mediaServersCount 个", onOpenMediaServers, isLoadingValue = showInlineShimmer)
-                                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                    NativeSettingsDivider()
                                     SettingsRow(Icons.Outlined.Folder, "整理与目录", "目录映射与刮削", onOpenDirectories)
-                                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                    NativeSettingsDivider()
                                 }
                                 SettingsRow(Icons.Outlined.PlayCircle, "播放偏好", playbackPrefs.summaryText, onOpenPlayback)
                             }
@@ -482,131 +490,109 @@ fun SettingsHubScreen(
                     }
                 }
 
-                if (isAdmin) {
-                    // 3.1 服务器维护：状态由服务端自动检查维护，入口直接展示更新结果
-                    item {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("服务器维护", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
-                            CinematicPanel(padding = 0.dp, showsShadow = false) {
-                                Column {
-                                    SettingsRow(Icons.Rounded.Refresh, "服务器更新", serverUpdateSummary, onOpenServerUpdate)
-                                }
-                            }
-                        }
-                    }
-                }
-
                 // 4. 通知与个性化
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("通知与个性化", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
+                        Text("通知与个性化", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
                         CinematicPanel(padding = 0.dp, showsShadow = false) {
                             Column {
                                 val notifActive = systemNotifPrefs.systemBarNotificationsEnabled && osNotifGranted
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    ) {
-                                        Icon(
-                                            Icons.Outlined.Notifications,
-                                            contentDescription = null,
-                                            tint = colors.accent,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Text("手机通知栏提醒", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                                            Text(
-                                                text = when {
-                                                    notifActive -> "插件通知与 MP 系统消息自动发送到安卓手机通知栏"
-                                                    systemNotifPrefs.systemBarNotificationsEnabled -> "需授予系统通知权限以在手机通知栏接收消息"
-                                                    else -> "已关闭本机状态栏消息提醒"
-                                                },
-                                                color = colors.textMuted,
-                                                fontSize = 12.sp,
-                                            )
+                                NativeSettingsToggleRow(
+                                    icon = Icons.Outlined.NotificationsActive,
+                                    title = "手机通知栏提醒",
+                                    subtitle = when {
+                                        notifActive -> "插件与系统消息自动推送到手机通知栏"
+                                        systemNotifPrefs.systemBarNotificationsEnabled -> "需授予系统通知权限以在手机通知栏接收消息"
+                                        else -> "已关闭本机状态栏消息提醒"
+                                    },
+                                    subtitleMaxLines = 2,
+                                    checked = notifActive,
+                                    onCheckedChange = { wantEnable ->
+                                        if (!wantEnable) {
+                                            systemNotifPrefs.updateEnabled(false)
+                                        } else {
+                                            osNotifGranted = hasAndroidSystemNotificationPermission(context)
+                                            if (osNotifGranted) {
+                                                systemNotifPrefs.updateEnabled(true)
+                                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !systemNotifPrefs.hasPromptedPermission) {
+                                                systemNotifPrefs.updateEnabled(true)
+                                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                            ) {
+                                                systemNotifPrefs.updateEnabled(true)
+                                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            } else {
+                                                openSystemAppNotificationSettings(context)
+                                            }
                                         }
-                                        Switch(
-                                            checked = notifActive,
-                                            onCheckedChange = { wantEnable ->
-                                                if (!wantEnable) {
-                                                    systemNotifPrefs.updateEnabled(false)
-                                                } else {
-                                                    osNotifGranted = hasAndroidSystemNotificationPermission(context)
-                                                    if (osNotifGranted) {
-                                                        systemNotifPrefs.updateEnabled(true)
-                                                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !systemNotifPrefs.hasPromptedPermission) {
-                                                        systemNotifPrefs.updateEnabled(true)
-                                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                                                    ) {
-                                                        systemNotifPrefs.updateEnabled(true)
-                                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                                    } else {
-                                                        openSystemAppNotificationSettings(context)
-                                                    }
-                                                }
-                                            },
-                                            colors = SwitchDefaults.colors(
-                                                checkedThumbColor = colors.primaryButtonFg,
-                                                checkedTrackColor = colors.accent,
-                                            ),
-                                        )
-                                    }
-
-                                    if (notifActive) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().padding(start = 34.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            NativeAdaptivePill(
-                                                title = "插件通知",
-                                                selected = systemNotifPrefs.includePluginNotifications,
-                                                onClick = {
-                                                    systemNotifPrefs.updateIncludePlugin(!systemNotifPrefs.includePluginNotifications)
-                                                },
-                                            )
-                                            NativeAdaptivePill(
-                                                title = "MP 系统通知",
-                                                selected = systemNotifPrefs.includeSystemNotifications,
-                                                onClick = {
-                                                    systemNotifPrefs.updateIncludeSystem(!systemNotifPrefs.includeSystemNotifications)
-                                                },
-                                            )
-                                            if (onSendTestNotification != null) {
-                                                Spacer(Modifier.weight(1f))
-                                                TextButton(
+                                    },
+                                    bottomContent = if (notifActive) {
+                                        {
+                                            FlowRow(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                NativeAdaptivePill(
+                                                    title = "插件通知",
+                                                    selected = systemNotifPrefs.includePluginNotifications,
                                                     onClick = {
-                                                        val ok = onSendTestNotification()
-                                                        scope.launch {
-                                                            snackbar?.showSnackbar(
-                                                                if (ok) "测试通知已发送到手机通知栏" else "请先在系统设置中开启通知权限",
-                                                            )
-                                                        }
+                                                        systemNotifPrefs.updateIncludePlugin(!systemNotifPrefs.includePluginNotifications)
                                                     },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                                ) {
-                                                    Text("测试通知", color = colors.accent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                                )
+                                                NativeAdaptivePill(
+                                                    title = "MP 系统通知",
+                                                    selected = systemNotifPrefs.includeSystemNotifications,
+                                                    onClick = {
+                                                        systemNotifPrefs.updateIncludeSystem(!systemNotifPrefs.includeSystemNotifications)
+                                                    },
+                                                )
+                                                if (onSendTestNotification != null) {
+                                                    NativeAdaptivePill(
+                                                        title = "测试通知",
+                                                        selected = false,
+                                                        onClick = {
+                                                            val ok = onSendTestNotification()
+                                                            scope.launch {
+                                                                snackbar?.showSnackbar(
+                                                                    if (ok) "测试通知已发送到手机通知栏" else "请先在系统设置中开启通知权限",
+                                                                )
+                                                            }
+                                                        },
+                                                    )
                                                 }
                                             }
                                         }
-                                    }
-                                }
-                                HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                    } else {
+                                        null
+                                    },
+                                )
+                                NativeSettingsDivider()
+                                SettingsRow(
+                                    icon = Icons.Outlined.NotificationsActive,
+                                    title = "锁屏后台保活",
+                                    value = if (keepAlivePrefs.backgroundKeepAliveEnabled) "已开启" else "已关闭",
+                                    onClick = {
+                                        keepAlivePrefs.updateEnabled(!keepAlivePrefs.backgroundKeepAliveEnabled)
+                                        scope.launch {
+                                            snackbar?.showSnackbar(
+                                                if (keepAlivePrefs.backgroundKeepAliveEnabled) {
+                                                    "已开启锁屏后台保活：尽力同步消息并显示常驻通知，仍受系统后台限制"
+                                                } else {
+                                                    "已关闭锁屏后台保活"
+                                                },
+                                            )
+                                        }
+                                    },
+                                )
+                                NativeSettingsDivider()
                                 if (isAdmin) {
                                     SettingsRow(Icons.Outlined.Notifications, "服务端通知渠道", "$notificationsCount 个已启用", onOpenNotifications, isLoadingValue = showInlineShimmer)
-                                    HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                    NativeSettingsDivider()
                                 }
                                 SettingsRow(Icons.Outlined.Palette, "外观与主题", appearance.summaryText, onOpenAppearance)
-                                HorizontalDivider(color = colors.divider, modifier = Modifier.padding(start = 52.dp))
+                                NativeSettingsDivider()
                                 SettingsRow(
                                     icon = Icons.Outlined.CleaningServices,
                                     title = "清理 Vue 插件本地缓存",
@@ -622,42 +608,51 @@ fun SettingsHubScreen(
                     }
                 }
 
-                // 5. 账号与版本信息
+                // 5. 客户端版本与更新（独立卡片分组，彻底消除嵌套面板与错位标题）
                 item {
-                    CinematicPanel(padding = 0.dp, showsShadow = false) {
-                        Column {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text("客户端版本", color = colors.textSecondary, fontSize = 14.sp)
-                            }
-                            AppUpdateSettingsPanel(
-                                updateRepository = remember(context) { AppUpdateRepository(context) },
-                                onAutomaticChecksChanged = onAutomaticAppUpdateChecksChanged,
-                            )
-                            HorizontalDivider(color = colors.divider)
-                            SettingsRow(Icons.Outlined.Key, "通行密钥", "管理当前账号的登录密钥", onClick = { showPasskeySettings = true })
-                            if (onSwitchServer != null) {
-                                HorizontalDivider(color = colors.divider)
-                                SettingsRow(
-                                    icon = Icons.Outlined.Dns,
-                                    title = "切换服务",
-                                    value = serverUrl.ifBlank { "选择或连接其他 MoviePilot 实例" },
-                                    onClick = onSwitchServer,
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("客户端版本", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        AppUpdateSettingsPanel(
+                            updateRepository = remember(context) { AppUpdateRepository(context) },
+                            onAutomaticChecksChanged = onAutomaticAppUpdateChecksChanged,
+                        )
+                    }
+                }
+
+                // 6. 服务与账号
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("服务与账号", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        CinematicPanel(padding = 0.dp, showsShadow = false) {
+                            Column {
+                                if (isAdmin) {
+                                    SettingsRow(Icons.Rounded.Refresh, "服务器更新", serverUpdateSummary, onOpenServerUpdate)
+                                    NativeSettingsDivider()
+                                }
+                                SettingsRow(Icons.Outlined.Key, "通行密钥", "管理当前账号的登录密钥", onClick = { showPasskeySettings = true })
+                                if (onSwitchServer != null) {
+                                    NativeSettingsDivider()
+                                    SettingsRow(
+                                        icon = Icons.Outlined.Dns,
+                                        title = "切换服务",
+                                        value = serverUrl.ifBlank { "选择或连接其他 MoviePilot 实例" },
+                                        onClick = onSwitchServer,
+                                    )
+                                }
+                                NativeSettingsDivider()
+                                NativeSettingsItemRow(
+                                    icon = Icons.AutoMirrored.Rounded.Logout,
+                                    title = "退出登录（$userName）",
+                                    iconTint = colors.danger,
+                                    iconContainerColor = colors.danger.copy(alpha = 0.14f),
+                                    titleColor = colors.danger,
+                                    onClick = {
+                                        if (!onLogout()) scope.launch {
+                                            snackbar?.showSnackbar("退出失败，本机登录状态未能安全保存；请重试")
+                                        }
+                                    },
+                                    trailing = {},
                                 )
-                            }
-                            HorizontalDivider(color = colors.divider)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable(onClick = onLogout)
-                                    .padding(horizontal = 16.dp, vertical = 15.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = colors.danger, modifier = Modifier.size(20.dp))
-                                Text("退出登录（$userName）", color = colors.danger, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -708,54 +703,13 @@ private fun SettingsRow(
     onClick: () -> Unit,
     isLoadingValue: Boolean = false,
 ) {
-    val colors = LocalMoviePilotColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(CircleShape)
-                .background(androidx.compose.material3.MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                icon,
-                contentDescription = null,
-                tint = androidx.compose.material3.MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-        Spacer(Modifier.width(14.dp))
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                title,
-                color = colors.textPrimary,
-                style = androidx.compose.material3.MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
-            )
-            if (isLoadingValue) {
-                NativeSkeletonBlock(
-                    cornerRadius = 4.dp,
-                    role = SkeletonSurfaceRole.Bar,
-                    modifier = Modifier.padding(top = 2.dp).size(width = 62.dp, height = 12.dp),
-                )
-            } else if (value.isNotBlank()) {
-                Text(
-                    value,
-                    color = colors.textSecondary,
-                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        Spacer(Modifier.width(6.dp))
-        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(20.dp))
-    }
+    NativeSettingsItemRow(
+        icon = icon,
+        title = title,
+        subtitle = value.takeIf { it.isNotBlank() },
+        isLoadingSubtitle = isLoadingValue,
+        onClick = onClick,
+    )
 }
 
 /**
@@ -1207,15 +1161,20 @@ fun PluginsCenterScreen(
     val snackbar = LocalSnackbarHostState.current
     val pagerState = rememberPagerState(initialPage = if (initialInstalledOnly) 0 else 1, pageCount = { 2 })
 
-    val initialInstalledCache = remember { repository.cachedInstalledPlugins }
-    val initialMarketCache = remember { repository.cachedMarketPlugins }
-    var installedPlugins by remember { mutableStateOf(initialInstalledCache.orEmpty()) }
-    var marketPlugins by remember { mutableStateOf(initialMarketCache.orEmpty()) }
+    val pluginSession by repository.pluginFormSession.collectAsState()
+    val installedListSync by repository.pluginInstalledListSync.collectAsState()
+    val initialInstalledCache = remember(repository, pluginSession) { repository.installedPluginSnapshot(pluginSession) }
+    val initialMarketCache = remember(repository, pluginSession) { repository.cachedMarketPlugins }
+    var marketPlugins by remember(repository, pluginSession) { mutableStateOf(initialMarketCache.orEmpty()) }
     // 尚未取得快照不等于市场为空；失败请求不能清掉恢复的筛选选择。
-    var hasMarketSnapshot by remember { mutableStateOf(initialMarketCache != null) }
-    var isLoadingInstalled by remember { mutableStateOf(initialInstalledCache == null) }
-    var isLoadingMarket by remember { mutableStateOf(initialMarketCache == null) }
-    var isRefreshing by remember { mutableStateOf(false) }
+    var hasMarketSnapshot by remember(repository, pluginSession) { mutableStateOf(initialMarketCache != null) }
+    var marketSnapshotIsFresh by remember(repository, pluginSession) { mutableStateOf(initialMarketCache != null) }
+    var completedUpdateIds by remember(repository, pluginSession) { mutableStateOf<Set<String>>(emptySet()) }
+    var readState by remember(repository, pluginSession) { mutableStateOf(PluginCenterReadState()) }
+    var startedInitialRead by remember(repository, pluginSession) { mutableStateOf(false) }
+    var isLoadingInstalled by remember(repository, pluginSession) { mutableStateOf(initialInstalledCache == null) }
+    var isLoadingMarket by remember(repository, pluginSession) { mutableStateOf(initialMarketCache == null) }
+    var isRefreshing by remember(repository, pluginSession) { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     val facetSession by repository.session.collectAsState()
     val facetScope = (facetSession as? SessionState.Authenticated)?.let {
@@ -1239,43 +1198,60 @@ fun PluginsCenterScreen(
     var pendingResetPlugin by remember { mutableStateOf<PluginItemDto?>(null) }
     var pendingUninstallPlugin by remember { mutableStateOf<PluginItemDto?>(null) }
 
-    fun mergeMarketUpdates(
-        installed: List<PluginItemDto>,
-        freshMarket: List<PluginItemDto>?,
-        fallbackMarket: List<PluginItemDto> = marketPlugins,
-        previousInstalled: List<PluginItemDto> = installedPlugins,
-        completedUpdateIds: Set<String> = emptySet(),
-    ): List<PluginItemDto> =
+    // 只投影仓库已接纳的权威列表。网络返回值不直接写界面，也不把 UI 投影回写为权威缓存。
+    // 因而即使 reloadBoth 的市场请求较慢、列表失败或被新读取取代，也无法回放旧 state。
+    val authoritativeInstalled = installedListSync?.takeIf { it.session == pluginSession }?.snapshot
+        ?: initialInstalledCache.orEmpty()
+    val installedPlugins = remember(authoritativeInstalled, marketPlugins, marketSnapshotIsFresh, completedUpdateIds) {
         com.moviepilot.rustbridge.PluginUpdateReconciler.reconcileInstalledUpdates(
-            installed = installed,
-            freshMarket = freshMarket,
-            fallbackMarket = fallbackMarket,
-            previousInstalled = previousInstalled,
+            installed = authoritativeInstalled,
+            freshMarket = marketPlugins.takeIf { marketSnapshotIsFresh },
+            fallbackMarket = marketPlugins,
             completedUpdateIds = completedUpdateIds,
         )
+    }
+
+    suspend fun readLists(installed: Boolean, market: Boolean, forceRefresh: Boolean) {
+        val expectedSession = pluginSession ?: return
+        if (!repository.isPluginFormSessionCurrent(expectedSession)) return
+        val (next, ticket) = readState.begin(installed, market)
+        readState = next
+        isRefreshing = true
+        if (installed) isLoadingInstalled = true
+        if (market) isLoadingMarket = true
+        try {
+            val loadedMarket = coroutineScope {
+                val installedRead = async {
+                    if (installed) repository.fetchPluginsOrNull(installedOnly = true, forceRefresh = forceRefresh) else null
+                }
+                val marketRead = async {
+                    if (market) repository.fetchPluginsOrNull(installedOnly = false, forceRefresh = forceRefresh) else null
+                }
+                installedRead.await()
+                marketRead.await()
+            }
+            if (!repository.isPluginFormSessionCurrent(expectedSession)) return
+            if (readState.acceptsMarket(ticket)) {
+                marketSnapshotIsFresh = loadedMarket != null
+                if (loadedMarket != null) {
+                    marketPlugins = loadedMarket
+                    hasMarketSnapshot = true
+                    completedUpdateIds = emptySet()
+                }
+            }
+        } finally {
+            // 取消也释放本次票据；旧页面/旧认证代次不能触碰新页面的状态。
+            if (repository.isPluginFormSessionCurrent(expectedSession)) {
+                readState = readState.finish(ticket)
+                isLoadingInstalled = readState.isLoadingInstalled
+                isLoadingMarket = readState.isLoadingMarket
+                isRefreshing = readState.isRefreshing
+            }
+        }
+    }
 
     suspend fun loadTab(installedOnly: Boolean, forceRefresh: Boolean = true) {
-        if (installedOnly) {
-            val loadedInstalled = repository.fetchPluginsOrNull(installedOnly = true, forceRefresh = forceRefresh)
-            if (loadedInstalled != null) {
-                installedPlugins = mergeMarketUpdates(
-                    installed = loadedInstalled,
-                    freshMarket = marketPlugins.takeIf { it.isNotEmpty() },
-                )
-                repository.cachedInstalledPlugins = installedPlugins
-            }
-            isLoadingInstalled = false
-        } else {
-            val loadedMarket = repository.fetchPluginsOrNull(installedOnly = false, forceRefresh = forceRefresh)
-            if (loadedMarket != null) {
-                marketPlugins = loadedMarket
-                hasMarketSnapshot = true
-                installedPlugins = mergeMarketUpdates(installed = installedPlugins, freshMarket = loadedMarket)
-                repository.cachedInstalledPlugins = installedPlugins
-            }
-            isLoadingMarket = false
-        }
-        isRefreshing = false
+        readLists(installed = installedOnly, market = !installedOnly, forceRefresh = forceRefresh)
     }
 
     suspend fun reloadBoth(
@@ -1283,57 +1259,30 @@ fun PluginsCenterScreen(
         updatedPluginId: String? = null,
         updatedSourcePluginId: String = "",
     ) {
-        val completedIds = buildSet {
-            updatedPluginId?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
-            updatedSourcePluginId.trim().takeIf { it.isNotEmpty() }?.let(::add)
-        }
         if (!updatedPluginId.isNullOrBlank()) {
-            installedPlugins = com.moviepilot.rustbridge.PluginUpdateReconciler.markPluginUpdated(
-                items = installedPlugins,
-                pluginId = updatedPluginId,
-                sourcePluginId = updatedSourcePluginId,
-            )
+            completedUpdateIds = completedUpdateIds + buildSet {
+                add(updatedPluginId.trim())
+                updatedSourcePluginId.trim().takeIf { it.isNotEmpty() }?.let(::add)
+            }
             marketPlugins = com.moviepilot.rustbridge.PluginUpdateReconciler.markPluginUpdated(
                 items = marketPlugins,
                 pluginId = updatedPluginId,
                 sourcePluginId = updatedSourcePluginId,
             )
-            repository.cachedInstalledPlugins = installedPlugins
-            repository.cachedMarketPlugins = marketPlugins
         }
-        val previousInstalled = installedPlugins
-        val fallbackMarket = marketPlugins
-        val (loadedInstalled, loadedMarket) = coroutineScope {
-            val instDef = async { repository.fetchPluginsOrNull(installedOnly = true, forceRefresh = forceRefresh) }
-            val mktDef = async { repository.fetchPluginsOrNull(installedOnly = false, forceRefresh = forceRefresh) }
-            instDef.await() to mktDef.await()
-        }
-        if (loadedMarket != null) {
-            marketPlugins = loadedMarket
-            hasMarketSnapshot = true
-        }
-        val nextInstalledBase = loadedInstalled ?: previousInstalled
-        installedPlugins = mergeMarketUpdates(
-            installed = nextInstalledBase,
-            freshMarket = loadedMarket,
-            fallbackMarket = fallbackMarket,
-            previousInstalled = previousInstalled,
-            completedUpdateIds = completedIds,
-        )
-        repository.cachedInstalledPlugins = installedPlugins
-        isLoadingInstalled = false
-        isLoadingMarket = false
-        isRefreshing = false
+        readLists(installed = true, market = true, forceRefresh = forceRefresh)
     }
 
-    LaunchedEffect(Unit) {
-        if (initialInstalledCache == null || initialMarketCache == null) {
-            reloadBoth(forceRefresh = false)
-        } else {
-            installedPlugins = mergeMarketUpdates(
-                installed = initialInstalledCache,
-                freshMarket = initialMarketCache.takeIf { it.isNotEmpty() },
-            )
+    LaunchedEffect(repository, pluginSession, installedListSync?.revision ?: 0L) {
+        val currentSession = pluginSession ?: return@LaunchedEffect
+        val sync = repository.pluginInstalledListSync.value?.takeIf { it.session == currentSession }
+        if (!startedInitialRead || sync?.isPending == true) {
+            startedInitialRead = true
+            val needsInstalled = initialInstalledCache == null || sync?.isPending == true
+            val needsMarket = !hasMarketSnapshot
+            if (needsInstalled || needsMarket) {
+                readLists(installed = needsInstalled, market = needsMarket, forceRefresh = sync?.isPending == true)
+            }
         }
     }
 
@@ -1598,6 +1547,10 @@ fun PluginsCenterScreen(
                                 val isInstalling = installingIds[plugin.id] == true
                                 PluginCardItem(
                                     plugin = plugin,
+                                    authorAvatarUrl = repository.resolveImageUrl(
+                                        resolvePluginAuthorAvatarUrl(plugin.authorUrl, plugin.author),
+                                        maxWidth = 64,
+                                    ),
                                     isInstalledContext = pageIdx == 0,
                                     isInstalling = isInstalling,
                                     onCardClick = {
@@ -2092,6 +2045,7 @@ private fun formatPluginAuthorDisplay(raw: String): String {
 @Composable
 private fun PluginCardItem(
     plugin: PluginItemDto,
+    authorAvatarUrl: String?,
     isInstalledContext: Boolean,
     isInstalling: Boolean,
     onCardClick: () -> Unit,
@@ -2282,12 +2236,7 @@ private fun PluginCardItem(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Icon(
-                        Icons.Rounded.AccountCircle,
-                        contentDescription = null,
-                        tint = colors.textMuted,
-                        modifier = Modifier.size(17.dp),
-                    )
+                    PluginAuthorAvatar(imageUrl = authorAvatarUrl)
                     Text(
                         text = formatPluginAuthorDisplay(plugin.author),
                         color = colors.textSecondary,
@@ -2463,30 +2412,73 @@ private fun PluginDetailContent(
     var usingLegacyVueFallback by remember(plugin.id) { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showAdvancedMenu by remember(plugin.id) { mutableStateOf(false) }
-    var hasUnsavedChanges by remember { mutableStateOf(false) }
-    var isSavingConfig by remember { mutableStateOf(false) }
+    var refreshState by remember(plugin.id) { mutableStateOf(PluginDetailRefreshState()) }
+    val hasUnsavedChanges = refreshState.formDirty
+    val isSavingConfig = refreshState.formSaving
     var showDiscardDialog by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
     var showUninstallConfirm by remember { mutableStateOf(false) }
     var showPluginLogSheet by remember { mutableStateOf(false) }
     val vueChrome = remember(plugin.id) { VuePluginChromeController(plugin.name) }
 
-    /** 只加载当前认证代次的表单，保留未保存草稿与在途提交。 */
-    suspend fun loadPluginResources() {
-        if (!isInstalled) {
-            isLoading = false
-            return
+    /** 请求下一代刷新；由详情自己的生命周期执行，不挂在即将更新的表单协程上。 */
+    fun requestPluginRefresh() {
+        if (isInstalled && formSession != null && repository.isPluginFormSessionCurrent(formSession)) {
+            refreshState = refreshState.request()
         }
-        if (hasUnsavedChanges || isSavingConfig || formSession == null || !repository.isPluginFormSessionCurrent(formSession)) return
-        isLoading = true
-        if (hasDataPage) {
-            pageJson = repository.fetchPluginPageJson(plugin.id, expectedSession = formSession)
-        }
-        formJson = repository.fetchPluginFormJson(plugin.id, expectedSession = formSession)
-        isLoading = false
     }
 
-    LaunchedEffect(plugin.id, isInstalled) { loadPluginResources() }
+    /** 现有文档静默更新，避免用骨架屏卸载草稿、焦点和正在发布成功回执的表单。 */
+    val pageTicket = refreshState.pageTicket
+    val formTicket = refreshState.formTicket
+    LaunchedEffect(isInstalled, formSession, pageTicket) {
+        val ticket = pageTicket ?: return@LaunchedEffect
+        val session = formSession ?: return@LaunchedEffect
+        if (!isInstalled || !repository.isPluginFormSessionCurrent(session)) return@LaunchedEffect
+        val document = try {
+            if (hasDataPage) repository.fetchPluginPageJson(plugin.id, expectedSession = session) else null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
+        currentCoroutineContext().ensureActive()
+        if (repository.isPluginFormSessionCurrent(session) && refreshState.acceptsPage(ticket)) {
+            if (!document.isNullOrBlank()) pageJson = document
+            refreshState = refreshState.completePage(ticket)
+        }
+    }
+    LaunchedEffect(isInstalled, formSession, formTicket) {
+        val ticket = formTicket ?: return@LaunchedEffect
+        val session = formSession ?: return@LaunchedEffect
+        if (!isInstalled || !repository.isPluginFormSessionCurrent(session)) return@LaunchedEffect
+        val document = try {
+            repository.fetchPluginFormJson(plugin.id, expectedSession = session)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
+        currentCoroutineContext().ensureActive()
+        if (repository.isPluginFormSessionCurrent(session) && refreshState.acceptsForm(ticket)) {
+            if (!document.isNullOrBlank()) formJson = document
+            refreshState = refreshState.completeForm(ticket, received = !document.isNullOrBlank())
+        }
+    }
+    LaunchedEffect(isInstalled, refreshState.pageAttempted, refreshState.formAttempted) {
+        if (!isInstalled || (refreshState.pageAttempted > 0 && refreshState.formAttempted > 0)) isLoading = false
+    }
+
+    /** HTTP/业务成功且仍属当前认证代次的动作才使页面失效。 */
+    suspend fun triggerPluginAction(api: String, method: String, params: String?): Pair<Boolean, String> {
+        val result = repository.triggerPluginAction(api, method, params, expectedSession = formSession)
+        currentCoroutineContext().ensureActive()
+        if (result.first) requestPluginRefresh()
+        scope.launch { snackbar?.showSnackbar(result.second) }
+        return result
+    }
 
     LaunchedEffect(vueChrome.shouldDismiss) {
         if (vueChrome.shouldDismiss) {
@@ -2494,8 +2486,14 @@ private fun PluginDetailContent(
         }
     }
 
-    val detectedVuePlugin = remember(plugin.renderMode, pageJson, formJson) {
-        isDetectedFederationVuePlugin(plugin.renderMode, pageJson, formJson)
+    var detectedVuePlugin by remember(plugin.id, plugin.renderMode) {
+        mutableStateOf(isDetectedFederationVuePlugin(plugin.renderMode, null, null))
+    }
+    LaunchedEffect(pageJson, formJson, hasUnsavedChanges, isSavingConfig) {
+        // 数据页可以静默更新，但未保存输入期间不能因 render_mode 变化切走整个原生表单。
+        if (!hasUnsavedChanges && !isSavingConfig) {
+            detectedVuePlugin = isDetectedFederationVuePlugin(plugin.renderMode, pageJson, formJson)
+        }
     }
     val openInVueWebView = isInstalled && (forceVueWebMode || detectedVuePlugin)
     val hideAppTopBar = shouldHideAppPluginTopBar(
@@ -2630,7 +2628,7 @@ private fun PluginDetailContent(
                                         isInstallingOrMutating = false
                                         if (ok) {
                                             hasUpdate = false
-                                            loadPluginResources()
+                                            requestPluginRefresh()
                                         }
                                         snackbar?.showSnackbar(msg)
                                     }
@@ -2671,7 +2669,7 @@ private fun PluginDetailContent(
                                     isInstallingOrMutating = true
                                     val (ok, msg) = repository.reloadPlugin(plugin.id)
                                     isInstallingOrMutating = false
-                                    if (ok) loadPluginResources()
+                                    if (ok) requestPluginRefresh()
                                     snackbar?.showSnackbar(msg)
                                 }
                             },
@@ -2682,12 +2680,12 @@ private fun PluginDetailContent(
                             leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
                             onClick = {
                                 showOverflowMenu = false
-                                scope.launch { loadPluginResources() }
+                                scope.launch { requestPluginRefresh() }
                             },
                         )
                         DropdownMenuItem(
                             text = { Text("重置插件数据") },
-                            enabled = !isSavingConfig,
+                            enabled = !isSavingConfig && !isInstallingOrMutating,
                             leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null) },
                             onClick = {
                                 showOverflowMenu = false
@@ -2837,9 +2835,7 @@ private fun PluginDetailContent(
                                 rawPageJson = raw,
                                 resolveImageUrl = { repository.resolveImageUrl(it) },
                                 onTriggerAction = { api, method, params ->
-                                    val res = repository.triggerPluginAction(api, method, params)
-                                    scope.launch { snackbar?.showSnackbar(res.second) }
-                                    res
+                                    triggerPluginAction(api, method, params)
                                 },
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -2870,7 +2866,7 @@ private fun PluginDetailContent(
                                                 title = "重新加载",
                                                 selected = true,
                                                 icon = Icons.Rounded.Refresh,
-                                                onClick = { scope.launch { loadPluginResources() } },
+                                                onClick = { scope.launch { requestPluginRefresh() } },
                                             )
                                             NativeAdaptivePill(
                                                 title = "网页视图查看",
@@ -2888,16 +2884,19 @@ private fun PluginDetailContent(
                                 pluginName = plugin.name,
                                 documentJson = realFormJson,
                                 vueSession = vueSession,
+                                documentVersion = refreshState.formDocumentVersion,
+                                saveEnabled = !isInstallingOrMutating,
                                 onSaveFullModel = { fullModel ->
-                                    repository.savePluginFormModel(plugin.id, fullModel, expectedSession = formSession)
+                                    // 读取最新宿主状态，防止重组前的旧点击与重置请求交错发送。
+                                    if (isInstallingOrMutating) false
+                                    else repository.savePluginFormModel(plugin.id, fullModel, expectedSession = formSession)
                                 },
                                 onTriggerAction = { api, method, params ->
-                                    val res = repository.triggerPluginAction(api, method, params)
-                                    scope.launch { snackbar?.showSnackbar(res.second) }
-                                    res
+                                    triggerPluginAction(api, method, params)
                                 },
-                                onDirtyChanged = { hasUnsavedChanges = it },
-                                onSavingChanged = { isSavingConfig = it },
+                                onDirtyChanged = { refreshState = refreshState.dirtyChanged(it) },
+                                onSavingChanged = { refreshState = refreshState.savingChanged(it) },
+                                onSaved = { requestPluginRefresh() },
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -2914,7 +2913,7 @@ private fun PluginDetailContent(
             page = page,
             repository = repository,
             onDismiss = { managementPage = null },
-            onChanged = { scope.launch { loadPluginResources() } },
+            onChanged = { scope.launch { requestPluginRefresh() } },
         )
     }
 
@@ -2936,17 +2935,24 @@ private fun PluginDetailContent(
             },
             confirmButton = {
                 TextButton(
+                    enabled = !isSavingConfig && !isInstallingOrMutating,
                     onClick = {
+                        if (isSavingConfig || isInstallingOrMutating) return@TextButton
                         showResetConfirm = false
+                        // 点击时同步占用门控，不等协程调度或下一次重组。
+                        isInstallingOrMutating = true
                         scope.launch {
-                            isInstallingOrMutating = true
-                            val (ok, msg) = repository.resetPlugin(plugin.id)
-                            isInstallingOrMutating = false
-                            if (ok) {
-                                hasUnsavedChanges = false
-                                loadPluginResources()
+                            try {
+                                val (ok, msg) = repository.resetPlugin(plugin.id)
+                                if (ok) {
+                                    // 旧 renderer 即将作废，宿主必须自行释放 saving/dirty。
+                                    formJson = null
+                                    refreshState = refreshState.resetCompleted()
+                                }
+                                snackbar?.showSnackbar(msg)
+                            } finally {
+                                isInstallingOrMutating = false
                             }
-                            snackbar?.showSnackbar(msg)
                         }
                     },
                 ) {
@@ -2974,7 +2980,7 @@ private fun PluginDetailContent(
                             isInstallingOrMutating = false
                             snackbar?.showSnackbar(msg)
                             if (ok) {
-                                hasUnsavedChanges = false
+                                refreshState = refreshState.dirtyChanged(false)
                                 onBack()
                             }
                         }
@@ -3028,7 +3034,7 @@ private fun PluginDetailContent(
             confirmButton = {
                 TextButton(onClick = {
                     showDiscardDialog = false
-                    hasUnsavedChanges = false
+                    refreshState = refreshState.dirtyChanged(false)
                     onBack()
                 }) {
                     Text("放弃修改", color = colors.danger)

@@ -203,6 +203,73 @@ final class NativeV2EntryTests: XCTestCase {
       XCTAssertEqual(app.webViews.count, 0)
       return
     }
+    if environment["MOVIEPILOT_NATIVE_V2_LIVE_SCOPE"] == "subscribe_files" {
+      tap(tabButton("订阅", app: app), app: app)
+      let subScroll = app.scrollViews["native-subscriptions-scroll"]
+      XCTAssertTrue(subScroll.waitForExistence(timeout: 15))
+      try await Task.sleep(nanoseconds: 2_000_000_000)
+      let queries = (environment["MOVIEPILOT_NATIVE_V2_LIVE_SUBSCRIBE_QUERIES"] ?? "")
+        .split(separator: "|")
+        .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      let targets = queries.isEmpty ? [""] : queries
+      for (index, query) in targets.enumerated() {
+        if !query.isEmpty {
+          let searchField = app.textFields["native-subscriptions-search"]
+          if !searchField.exists {
+            subScroll.swipeDown()
+            try await Task.sleep(nanoseconds: 700_000_000)
+          }
+          XCTAssertTrue(searchField.waitForExistence(timeout: 8))
+          tap(searchField, app: app)
+          if let existing = searchField.value as? String, !existing.isEmpty,
+            existing != "搜索订阅名称"
+          {
+            let clearBtn = searchField.buttons.firstMatch
+            if clearBtn.exists {
+              clearBtn.tap()
+            } else {
+              searchField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 32))
+            }
+          }
+          searchField.typeText(query + "\n")
+          dismissKeyboard(app)
+          try await Task.sleep(nanoseconds: 1_200_000_000)
+        }
+        let firstCard = app.descendants(matching: .any).matching(
+          NSPredicate(format: "identifier BEGINSWITH 'native-subscribe-card-'")
+        ).firstMatch
+        XCTAssertTrue(firstCard.waitForExistence(timeout: 12))
+        tap(firstCard, app: app)
+        let filesScroll = app.scrollViews["native-subscribe-files-scroll"]
+        XCTAssertTrue(filesScroll.waitForExistence(timeout: 15))
+        try await Task.sleep(nanoseconds: 3_000_000_000)
+        capture("native-v2-live-subfiles-\(index)-top")
+
+        let libBtn = app.buttons["native-subscribe-files-mode-library"]
+        if libBtn.waitForExistence(timeout: 4), !libBtn.label.contains("(0)") {
+          tap(libBtn, app: app)
+          try await Task.sleep(nanoseconds: 1_000_000_000)
+          capture("native-v2-live-subfiles-\(index)-library")
+          let dlBtn = app.buttons["native-subscribe-files-mode-download"]
+          if dlBtn.exists {
+            tap(dlBtn, app: app)
+            try await Task.sleep(nanoseconds: 600_000_000)
+          }
+        }
+
+        filesScroll.swipeUp()
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        capture("native-v2-live-subfiles-\(index)-scrolled")
+
+        let closeBtn = app.buttons["native-subscribe-files-close"]
+        XCTAssertTrue(closeBtn.waitForExistence(timeout: 6))
+        tap(closeBtn, app: app)
+        try await Task.sleep(nanoseconds: 800_000_000)
+      }
+      XCTAssertEqual(app.webViews.count, 0)
+      return
+    }
     if environment["MOVIEPILOT_NATIVE_V2_LIVE_SCOPE"] == "subscriptions" {
       tap(tabButton("订阅", app: app), app: app)
       let subScroll = app.scrollViews["native-subscriptions-scroll"]
@@ -421,11 +488,14 @@ final class NativeV2EntryTests: XCTestCase {
       XCTAssertTrue(app.scrollViews["native-subscriptions-scroll"].waitForExistence(timeout: 15))
       try await Task.sleep(nanoseconds: 2_500_000_000)
       capture("native-v2-live-subscriptions")
-      let inlineEditRuleBtn = app.buttons.matching(
-        NSPredicate(format: "identifier BEGINSWITH 'native-subscribe-edit-'")
+      let subscriptionCard = app.descendants(matching: .any).matching(
+        NSPredicate(format: "identifier BEGINSWITH 'native-subscribe-card-'")
       ).firstMatch
-      if inlineEditRuleBtn.waitForExistence(timeout: 5) {
-        tap(inlineEditRuleBtn, app: app)
+      if subscriptionCard.waitForExistence(timeout: 5) {
+        subscriptionCard.press(forDuration: 1.0)
+        let editRule = app.buttons["编辑订阅规则"]
+        XCTAssertTrue(editRule.waitForExistence(timeout: 5))
+        editRule.tap()
         if app.scrollViews["native-subscribe-editor-scroll"].waitForExistence(timeout: 10) {
           try await Task.sleep(nanoseconds: 1_000_000_000)
           capture("native-v2-live-subscribe-editor")
@@ -743,9 +813,21 @@ final class NativeV2EntryTests: XCTestCase {
     let firstResult = app.buttons.matching(
       NSPredicate(format: "identifier BEGINSWITH 'native-media-search-result-'")
     ).firstMatch
+    // 专项验收必须实际进入搜索详情；不能把无结果或详情未加载的条件分支视为通过。
+    if environment["MOVIEPILOT_NATIVE_V2_LIVE_SCOPE"] == "search" {
+      XCTAssertTrue(firstResult.waitForExistence(timeout: 30), "真实服务必须提供可进入详情的搜索结果")
+    }
     if firstResult.waitForExistence(timeout: 8) {
+      let resultIdentifier = firstResult.identifier
       tap(firstResult, app: app)
-      if app.staticTexts["native-media-detail-title"].waitForExistence(timeout: 15) {
+      // 真实媒体可用图片 Logo 呈现标题，和无 Logo 的合成夹具共用同一语义标识。
+      let detailTitle = app.descendants(matching: .any)["native-media-detail-title"].firstMatch
+      if environment["MOVIEPILOT_NATIVE_V2_LIVE_SCOPE"] == "search" {
+        XCTAssertTrue(
+          detailTitle.waitForExistence(timeout: 30),
+          "必须打开真实搜索详情后再验收返回")
+      }
+      if detailTitle.waitForExistence(timeout: 15) {
         try await Task.sleep(nanoseconds: 1_500_000_000)
         capture("native-v2-live-tv-detail")
         let tvScroll = app.scrollViews["native-media-detail-scroll"]
@@ -754,10 +836,96 @@ final class NativeV2EntryTests: XCTestCase {
           try await Task.sleep(nanoseconds: 900_000_000)
           capture("native-v2-live-tv-seasons")
         }
+        let back = app.navigationBars.buttons.firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        tap(back, app: app)
+        XCTAssertTrue(app.scrollViews["native-media-search-scroll"].waitForExistence(timeout: 8))
+        XCTAssertEqual(query.value as? String, "超感神探")
+        XCTAssertTrue(app.buttons[resultIdentifier].waitForExistence(timeout: 8))
+        capture("native-v2-live-search-return")
       }
     }
     XCTAssertEqual(app.webViews.count, 0)
     // 退出后内存身份销毁，测试脚本会清理含登录活动的原始结果包。
+  }
+
+  /// 在真实后台只读验收后台服务卡片：验证停留、离页、后台与恢复时刷新版本的变化。
+  func testLiveBackendDashboardRefreshesWhileVisible() async throws {
+    continueAfterFailure = false
+    let input = try await readLiveBackendInput()
+    let backend = try XCTUnwrap(URLComponents(string: input.backendURL))
+    XCTAssertEqual(backend.scheme, "http")
+    XCTAssertEqual(backend.host, "127.0.0.1")
+    XCTAssertEqual(backend.port, 3001)
+    let app = XCUIApplication()
+    defer { app.terminate() }
+    app.launchEnvironment["MOVIEPILOT_DASHBOARD_REFRESH_PROBE"] = "1"
+    app.launchArguments = arguments + ["-moviepilot.instance.selected.v1", ""]
+    app.launch()
+    let address = app.textFields["native-v2-address"]
+    XCTAssertTrue(address.waitForExistence(timeout: 15))
+    tap(address, app: app)
+    let clear = app.buttons["native-v2-clear-address"]
+    if clear.exists { clear.tap() }
+    address.typeText(input.backendURL + "\n")
+    let username = app.textFields["native-v2-username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 15))
+    tap(username, app: app)
+    username.typeText(input.username + "\n")
+    app.secureTextFields["native-v2-password"].typeText(input.password + "\n")
+    dismissKeyboard(app)
+    if app.switches["native-v2-remember-session"].value as? String == "1" {
+      toggle("native-v2-remember-session", to: false, app: app)
+    }
+    tap(app.buttons["native-v2-login"], app: app)
+    XCTAssertTrue(tabButton("我的", app: app).waitForExistence(timeout: 25))
+    dismissSystemPasswordSavePrompt(app)
+    tap(tabButton("我的", app: app), app: app)
+    let card = app.descendants(matching: .any)["native-dashboard-services"].firstMatch
+    reveal(card, app: app)
+    XCTAssertTrue(card.waitForExistence(timeout: 20))
+    let initialVersion = try liveDashboardRefreshVersion(card)
+    let periodicVersion = try await waitForLiveDashboardRefresh(after: initialVersion, card: card)
+    XCTAssertGreaterThan(periodicVersion, initialVersion)
+
+    tap(tabButton("发现", app: app), app: app)
+    try await Task.sleep(nanoseconds: 12_000_000_000)
+    tap(tabButton("我的", app: app), app: app)
+    let tabReturnVersion = try await waitForLiveDashboardRefresh(after: periodicVersion, card: card)
+    XCTAssertGreaterThan(tabReturnVersion, periodicVersion)
+
+    XCUIDevice.shared.press(.home)
+    let background = XCTNSPredicateExpectation(
+      predicate: NSPredicate(
+        format: "state == %d OR state == %d",
+        XCUIApplication.State.runningBackground.rawValue,
+        XCUIApplication.State.runningBackgroundSuspended.rawValue), object: app)
+    XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 8), .completed)
+    try await Task.sleep(nanoseconds: 12_000_000_000)
+    app.activate()
+    let foregroundVersion = try await waitForLiveDashboardRefresh(
+      after: tabReturnVersion, card: card)
+    XCTAssertGreaterThan(foregroundVersion, tabReturnVersion)
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 读取原生后台服务卡片最近一次成功刷新版本，不读取或保存任何真实服务名称与内容。
+  private func liveDashboardRefreshVersion(_ card: XCUIElement) throws -> Int {
+    let raw = try XCTUnwrap(card.value as? String)
+    return try XCTUnwrap(Int(raw))
+  }
+
+  /// 等待真实后台的下一次成功服务刷新，并返回卡片暴露的只增版本。
+  private func waitForLiveDashboardRefresh(after previous: Int, card: XCUIElement) async throws
+    -> Int
+  {
+    for _ in 0..<72 {
+      try await Task.sleep(nanoseconds: 250_000_000)
+      let current = try liveDashboardRefreshVersion(card)
+      if current > previous { return current }
+    }
+    XCTFail("等待真实后台服务列表刷新超时。")
+    return previous
   }
 
   /// 只存在于测试运行器内存中的输入，不保存主 Token、真实资料或服务端响应正文。
@@ -766,6 +934,218 @@ final class NativeV2EntryTests: XCTestCase {
     let password: String
     let nextPageIdentities: [String]
     let backendURL: String
+    let workflowID: Int?
+    let agentSessionID: String?
+    let agentMessageID: String?
+    let recognitionDirectory: String?
+    let recognitionFileName: String?
+    let recognitionTitle: String?
+    let recognitionSeasonEpisode: String?
+  }
+
+  /// 真实文件识别只读取脚本创建的隔离文件，实际标题由同一后端预检结果提供。
+  func testLiveBackendFileRecognitionDisplaysMedia() async throws {
+    continueAfterFailure = false
+    var input: LiveBackendInput? = try await readLiveBackendInput()
+    let backend = try XCTUnwrap(URLComponents(string: try XCTUnwrap(input?.backendURL)))
+    XCTAssertEqual(backend.scheme, "http")
+    XCTAssertEqual(backend.host, "127.0.0.1")
+    XCTAssertEqual(backend.port, 3001)
+    let directory = try XCTUnwrap(input?.recognitionDirectory)
+    let fileName = try XCTUnwrap(input?.recognitionFileName)
+    let title = try XCTUnwrap(input?.recognitionTitle)
+    let seasonEpisode = input?.recognitionSeasonEpisode ?? "S01E08"
+    XCTAssertTrue(directory.hasPrefix("/Volumes/DISK/TmpBuild/moviepilot-u01-file-recognition/"))
+    XCTAssertFalse(title.isEmpty)
+    let app = XCUIApplication()
+    defer {
+      input = nil
+      app.terminate()
+    }
+    app.launchArguments = arguments + ["-moviepilot.instance.selected.v1", ""]
+    app.launch()
+    let address = app.textFields["native-v2-address"]
+    XCTAssertTrue(address.waitForExistence(timeout: 15))
+    tap(address, app: app)
+    let clear = app.buttons["native-v2-clear-address"]
+    if clear.exists { clear.tap() }
+    address.typeText(try XCTUnwrap(input?.backendURL) + "\n")
+    let username = app.textFields["native-v2-username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 15))
+    tap(username, app: app)
+    username.typeText(try XCTUnwrap(input?.username) + "\n")
+    app.secureTextFields["native-v2-password"].typeText(try XCTUnwrap(input?.password) + "\n")
+    input = nil
+    dismissKeyboard(app)
+    if app.switches["native-v2-remember-session"].value as? String == "1" {
+      toggle("native-v2-remember-session", to: false, app: app)
+    }
+    tap(app.buttons["native-v2-login"], app: app)
+    XCTAssertTrue(tabButton("发现", app: app).waitForExistence(timeout: 30))
+    dismissSystemPasswordSavePrompt(app)
+    openLiveFileRecognitionDirectory(app, directory: directory)
+    openFileRecognition(app, fileName: fileName)
+    XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 30))
+    XCTAssertTrue(app.staticTexts[seasonEpisode].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.staticTexts["未识别到媒体信息，请检查文件命名或稍后重试。"].exists)
+    XCTAssertEqual(app.webViews.count, 0)
+    capture("native-file-recognition-live-result")
+  }
+
+  /// 从真实文件管理入口逐级进入外置隔离目录，先揭示惰性列表项再等待，不经深链冷重连。
+  private func openLiveFileRecognitionDirectory(_ app: XCUIApplication, directory: String) {
+    openOverflowItem("native-workspace-files", app: app)
+    XCTAssertTrue(app.scrollViews["native-files-scroll"].waitForExistence(timeout: 15))
+    tap(app.buttons["native-files-sort-menu"], app: app)
+    tap(app.buttons["修改时间（最新优先）"], app: app)
+    for segment in directory.split(separator: "/") {
+      let clean = segment.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.prefix(
+        24)
+      let identifier = clean.isEmpty ? "item" : String(String.UnicodeScalarView(clean))
+      let row = app.buttons["native-file-open-\(identifier)"]
+      reveal(row, app: app)
+      XCTAssertTrue(row.waitForExistence(timeout: 15))
+      tap(row, app: app)
+    }
+  }
+
+  /// 只编辑本次脚本创建的暂停手动工作流，脚本负责复读版本与图并删除临时记录。
+  func testLiveBackendWorkflowBasicEdit() async throws {
+    continueAfterFailure = false
+    let input = try await readLiveBackendInput()
+    let backend = try XCTUnwrap(URLComponents(string: input.backendURL))
+    XCTAssertEqual(backend.scheme, "http")
+    XCTAssertEqual(backend.host, "127.0.0.1")
+    let workflowID = try XCTUnwrap(input.workflowID)
+    let app = XCUIApplication()
+    defer { app.terminate() }
+    app.launchArguments = arguments + ["-moviepilot.instance.selected.v1", ""]
+    app.launch()
+    let address = app.textFields["native-v2-address"]
+    XCTAssertTrue(address.waitForExistence(timeout: 15))
+    tap(address, app: app)
+    let clear = app.buttons["native-v2-clear-address"]
+    if clear.exists { clear.tap() }
+    address.typeText(input.backendURL + "\n")
+    let username = app.textFields["native-v2-username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 15))
+    tap(username, app: app)
+    username.typeText(input.username + "\n")
+    app.secureTextFields["native-v2-password"].typeText(input.password + "\n")
+    dismissKeyboard(app)
+    if app.switches["native-v2-remember-session"].value as? String == "1" {
+      toggle("native-v2-remember-session", to: false, app: app)
+    }
+    tap(app.buttons["native-v2-login"], app: app)
+    XCTAssertTrue(tabButton("更多", app: app).waitForExistence(timeout: 25))
+    dismissSystemPasswordSavePrompt(app)
+    openOverflowItem("native-workspace-workflows", viaTab: "发现", app: app)
+    let card = app.descendants(matching: .any)["native-workflow-card-\(workflowID)"].firstMatch
+    reveal(card, app: app)
+    XCTAssertTrue(card.waitForExistence(timeout: 15))
+    card.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.3)).press(forDuration: 1.1)
+    tap(app.buttons["编辑工作流"], app: app)
+    let description = app.textFields["native-workflow-editor-description"]
+    XCTAssertTrue(description.waitForExistence(timeout: 20))
+    let loaded = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "enabled == true"), object: description)
+    XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 20), .completed)
+    replacePlainText(description, with: "MoviePilot native workflow edit accepted.", app: app)
+    dismissKeyboard(app)
+    tap(app.buttons["native-workflow-editor-save"], app: app)
+    XCTAssertTrue(
+      app.descendants(matching: .any)["native-workflows-feedback"].firstMatch.waitForExistence(
+        timeout: 20))
+    XCTAssertFalse(app.buttons["native-workflow-editor-save"].exists)
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 用真实服务验收设置读取与明确修改后的保存；运行脚本在内存备份并恢复原配置。
+  func testLiveBackendSettingsLoadAndSave() async throws {
+    continueAfterFailure = false
+    let input = try await readLiveBackendInput()
+    let backend = try XCTUnwrap(URLComponents(string: input.backendURL))
+    XCTAssertEqual(backend.host, "127.0.0.1")
+    let app = XCUIApplication()
+    defer { app.terminate() }
+    app.launchArguments = arguments + ["-moviepilot.instance.selected.v1", ""]
+    app.launch()
+    let address = app.textFields["native-v2-address"]
+    XCTAssertTrue(address.waitForExistence(timeout: 15))
+    tap(address, app: app)
+    let clear = app.buttons["native-v2-clear-address"]
+    if clear.exists { clear.tap() }
+    address.typeText(input.backendURL + "\n")
+    let username = app.textFields["native-v2-username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 15))
+    tap(username, app: app)
+    username.typeText(input.username + "\n")
+    app.secureTextFields["native-v2-password"].typeText(input.password + "\n")
+    dismissKeyboard(app)
+    if app.switches["native-v2-remember-session"].value as? String == "1" {
+      toggle("native-v2-remember-session", to: false, app: app)
+    }
+    tap(app.buttons["native-v2-login"], app: app)
+    XCTAssertTrue(tabButton("更多", app: app).waitForExistence(timeout: 25))
+    dismissSystemPasswordSavePrompt(app)
+    openSettingsHub(app: app)
+
+    let subscription = app.buttons["native-settings-subscribe-search"]
+    if subscription.exists {
+      tap(subscription, app: app)
+      let rss = app.buttons["native-settings-rss-sites"]
+      XCTAssertTrue(rss.waitForExistence(timeout: 25), "真实订阅设置必须完整读取成功")
+      let save = app.buttons["native-settings-subscribe-save"]
+      XCTAssertFalse(save.isEnabled)
+      tap(rss, app: app)
+      let site = app.buttons.matching(
+        NSPredicate(format: "identifier BEGINSWITH %@", "native-settings-site-")
+      ).firstMatch
+      if site.waitForExistence(timeout: 8) {
+        tap(site, app: app)
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(save.waitForExistence(timeout: 10))
+        XCTAssertTrue(save.isEnabled)
+        tap(save, app: app)
+        XCTAssertTrue(app.staticTexts["已保存订阅与搜索设置。"].waitForExistence(timeout: 20))
+        XCTAssertFalse(save.isEnabled)
+        attachLiveSettingsOutcome("订阅站点范围已通过真实页面修改并保存。")
+      } else {
+        app.navigationBars.buttons.firstMatch.tap()
+        attachLiveSettingsOutcome("真实服务没有启用站点，订阅站点保存未执行；继续验收媒体源。")
+      }
+      app.navigationBars.buttons.firstMatch.tap()
+    } else {
+      attachLiveSettingsOutcome("真实服务策略未显示订阅搜索入口；继续验收媒体源。")
+    }
+
+    let mediaSources = app.buttons["native-settings-media-sources"]
+    reveal(mediaSources, app: app)
+    XCTAssertTrue(mediaSources.waitForExistence(timeout: 10))
+    tap(mediaSources, app: app)
+    let candidates = app.buttons.matching(
+      NSPredicate(
+        format: "label BEGINSWITH[c] %@ OR label BEGINSWITH[c] %@ OR label BEGINSWITH[c] %@",
+        "TMDB", "TheMovieDb", "豆瓣"))
+    let choice = candidates.firstMatch
+    XCTAssertTrue(choice.waitForExistence(timeout: 25), "真实媒体源必须完整读取成功")
+    let save = app.buttons["native-settings-media-source-save"]
+    XCTAssertFalse(save.isEnabled)
+    tap(choice, app: app)
+    XCTAssertTrue(save.isEnabled)
+    tap(save, app: app)
+    XCTAssertTrue(app.staticTexts["已保存媒体数据源设置。"].waitForExistence(timeout: 20))
+    XCTAssertFalse(save.isEnabled)
+    XCTAssertEqual(app.webViews.count, 0)
+    attachLiveSettingsOutcome("媒体源已通过真实页面修改并保存；原配置由验收脚本恢复并复读验证。")
+  }
+
+  /// 只记录操作是否执行，不把真实站点名、媒体偏好或账号资料写入附件。
+  private func attachLiveSettingsOutcome(_ text: String) {
+    let attachment = XCTAttachment(string: text)
+    attachment.name = "settings-live-outcome"
+    attachment.lifetime = .keepAlways
+    add(attachment)
   }
 
   /// 用真实 UIKit 导航加载两个原生配置和 Vue 联邦插件，并避免保存用户数据截图。
@@ -958,6 +1338,98 @@ final class NativeV2EntryTests: XCTestCase {
     return try JSONDecoder().decode(LiveBackendInput.self, from: data)
   }
 
+  /// 通过真实登录和历史入口读取已有消息，不发送提问或修改服务端历史。
+  func testLiveBackendAgentHistoryRestoresCanonicalMessages() async throws {
+    continueAfterFailure = false
+    let input = try await readLiveBackendInput()
+    let sessionID = try XCTUnwrap(input.agentSessionID)
+    let messageID = try XCTUnwrap(input.agentMessageID)
+    let app = XCUIApplication()
+    defer { app.terminate() }
+    app.launchArguments =
+      arguments + [
+        "-moviepilot.instance.selected.v1", "", "-nativeV2.showFloatingAssistant", "YES",
+      ]
+    app.launch()
+    let address = app.textFields["native-v2-address"]
+    XCTAssertTrue(address.waitForExistence(timeout: 15))
+    tap(address, app: app)
+    let clear = app.buttons["native-v2-clear-address"]
+    if clear.exists { clear.tap() }
+    address.typeText(input.backendURL + "\n")
+    let username = app.textFields["native-v2-username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 15))
+    tap(username, app: app)
+    username.typeText(input.username + "\n")
+    app.secureTextFields["native-v2-password"].typeText(input.password + "\n")
+    dismissKeyboard(app)
+    if app.switches["native-v2-remember-session"].value as? String == "1" {
+      toggle("native-v2-remember-session", to: false, app: app)
+    }
+    tap(app.buttons["native-v2-login"], app: app)
+    XCTAssertTrue(tabButton("发现", app: app).waitForExistence(timeout: 30))
+    dismissSystemPasswordSavePrompt(app)
+    try await openAgentConversation(app)
+    tap(app.buttons["native-agent-sessions"], app: app)
+    let history = app.buttons["native-agent-session-\(sessionID)"]
+    XCTAssertTrue(history.waitForExistence(timeout: 15))
+    tap(history, app: app)
+    let restored = app.descendants(matching: .any)["native-agent-message-\(messageID)"].firstMatch
+    XCTAssertTrue(restored.waitForExistence(timeout: 20))
+    XCTAssertFalse(app.staticTexts["读取会话记录失败。"].exists)
+    XCTAssertTrue(app.textFields["native-agent-input"].isEnabled)
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 真实服务已有空会话可读为合法空闲；不伪造可见历史，也不发送消息或停止请求。
+  func testLiveBackendAgentEmptyHistoryConfirmsIdle() async throws {
+    continueAfterFailure = false
+    let input = try await readLiveBackendInput()
+    let sessionID = try XCTUnwrap(input.agentSessionID)
+    let app = XCUIApplication()
+    defer { app.terminate() }
+    app.launchArguments =
+      arguments + [
+        "-moviepilot.instance.selected.v1", "", "-nativeV2.showFloatingAssistant", "YES",
+      ]
+    app.launch()
+    let address = app.textFields["native-v2-address"]
+    XCTAssertTrue(address.waitForExistence(timeout: 15))
+    tap(address, app: app)
+    let clear = app.buttons["native-v2-clear-address"]
+    if clear.exists { clear.tap() }
+    address.typeText(input.backendURL + "\n")
+    let username = app.textFields["native-v2-username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 15))
+    tap(username, app: app)
+    username.typeText(input.username + "\n")
+    app.secureTextFields["native-v2-password"].typeText(input.password + "\n")
+    dismissKeyboard(app)
+    if app.switches["native-v2-remember-session"].value as? String == "1" {
+      toggle("native-v2-remember-session", to: false, app: app)
+    }
+    tap(app.buttons["native-v2-login"], app: app)
+    XCTAssertTrue(tabButton("发现", app: app).waitForExistence(timeout: 30))
+    dismissSystemPasswordSavePrompt(app)
+    try await openAgentConversation(app)
+    XCTAssertTrue(app.staticTexts["MoviePilot 智能助手"].waitForExistence(timeout: 20))
+    try await selectAgentFixtureSession(sessionID, app: app)
+    XCTAssertTrue(app.buttons["native-agent-sessions-close"].waitForNonExistence(timeout: 8))
+    // 空历史没有消息节点可作为完成信号，给实际 GET 续体时间并由脚本核对真实只读响应。
+    try await Task.sleep(for: .seconds(2))
+    XCTAssertTrue(app.staticTexts["MoviePilot 智能助手"].exists)
+    XCTAssertFalse(app.staticTexts["读取会话记录失败。"].exists)
+    XCTAssertFalse(app.staticTexts["读取会话列表失败。"].exists)
+    XCTAssertFalse(app.buttons["native-agent-stop"].exists)
+    XCTAssertFalse(app.staticTexts["native-agent-processing-status"].exists)
+    XCTAssertEqual(
+      app.descendants(matching: .any).matching(
+        NSPredicate(format: "identifier BEGINSWITH %@", "native-agent-message-")
+      ).count, 0)
+    XCTAssertTrue(app.textFields["native-agent-input"].isEnabled)
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
   /// 用真实 AgentPets 的舞台与渲染器验证弹窗往返；运行脚本负责恢复原有服务端选择。
   func testLiveAgentPetRestoresAfterDialogs() async throws {
     let input = try await readLiveBackendInput()
@@ -1023,6 +1495,38 @@ final class NativeV2EntryTests: XCTestCase {
     }
   }
 
+  /// 全权限 iPad 登录后与横竖屏冷启动均能构建完整侧栏；配合 1 MB 模拟器主线程栈复现真机导航构建边界。
+  func testIPadLoginAndColdLaunchWithSidebarTabs() async throws {
+    guard UIDevice.current.userInterfaceIdiom == .pad else {
+      throw XCTSkip("仅在 iPad 模拟器验证完整自适应侧栏。")
+    }
+    let app = try await signInToNativeBusiness()
+    defer {
+      XCUIDevice.shared.orientation = .portrait
+      app.terminate()
+    }
+    XCTAssertTrue(app.buttons["native-discover-more-热门电影"].waitForExistence(timeout: 15))
+    for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+      app.terminate()
+      XCUIDevice.shared.orientation = orientation
+      // 移除实例选择器的启动覆盖，让 App 通过持久化的会话完成真实冷启动恢复。
+      app.launchArguments = arguments
+      app.launch()
+      XCTAssertTrue(app.buttons["native-discover-more-热门电影"].waitForExistence(timeout: 15))
+      let mine = sidebarOrTabElement("我的", app: app)
+      XCTAssertTrue(mine.waitForExistence(timeout: 8))
+      mine.tap()
+      XCTAssertTrue(app.scrollViews["native-dashboard-scroll"].waitForExistence(timeout: 12))
+      let discover = sidebarOrTabElement("发现", app: app)
+      XCTAssertTrue(discover.waitForExistence(timeout: 8))
+      discover.tap()
+      XCTAssertTrue(app.buttons["native-discover-more-热门电影"].waitForExistence(timeout: 12))
+      XCTAssertEqual(app.webViews.count, 0)
+    }
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/login/access-token"], 1)
+  }
+
   /// 从发现栏打开全部、加载下一页并进入选中作品；图片只由当前服务代理。
   func testNativeDiscoverLoadsArtworkAndPaginatedDetail() async throws {
     let app = try await signInToNativeBusiness()
@@ -1031,6 +1535,9 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertTrue(more.waitForExistence(timeout: 12))
     try await waitForArtwork("a", minimum: 4)
     captureDiscoverScrollPhases(app, prefix: "native-v2-discover")
+    // iPad 宽屏缓冲区可能已为首页横向栏目预取第二页；单独核验进入网格后的分页请求。
+    let beforeGrid = try await stats()
+    let previousSecondPageCount = beforeGrid["a"]?["discover:tmdb_movies:2"] ?? 0
     tap(more, app: app)
     let added = app.buttons["native-discover-grid-poster-themoviedb|113|电影"]
     for _ in 0..<6 where !added.exists { app.swipeUp() }
@@ -1044,7 +1551,7 @@ final class NativeV2EntryTests: XCTestCase {
     capture("native-v2-discover-detail")
     XCTAssertEqual(app.webViews.count, 0)
     let counts = try await stats()
-    XCTAssertEqual(counts["a"]?["discover:tmdb_movies:2"], 1)
+    XCTAssertEqual((counts["a"]?["discover:tmdb_movies:2"] ?? 0) - previousSecondPageCount, 1)
     XCTAssertEqual(counts["a"]?["GET api/v1/media/113"], 1)
     XCTAssertGreaterThan(counts["a"]?["image-served"] ?? 0, 0)
     XCTAssertNil(counts["a"]?["image-auth-rejected"])
@@ -1103,6 +1610,57 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
+  /// 真实编辑器首轮分类成功限速失败，第二轮只重试限速，预览确认后重新进入核对路径。
+  func testNativeDownloadSettingsPartialRetryAndClassification() async throws {
+    let app = try await signInToNativeBusiness(mode: "task-settings")
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-downloads", app: app)
+    let settings = app.buttons["native-download-settings-" + String(repeating: "a", count: 40)]
+    let save = app.buttons["native-task-save"]
+    let editor = app.scrollViews["native-task-editor"]
+    let upload = app.textFields["native-task-upload_limit"]
+    let category = app.textFields["native-task-category"]
+    XCTAssertTrue(settings.waitForExistence(timeout: 12))
+    tap(settings, app: app)
+    XCTAssertTrue(upload.waitForExistence(timeout: 10))
+    XCTAssertFalse(save.isEnabled)
+    replacePlainText(upload, with: "48", app: app)
+    dismissKeyboard(app)
+    replacePlainText(category, with: "Drama", app: app)
+    dismissKeyboard(app)
+    tap(save, app: app)
+    XCTAssertTrue(app.staticTexts["native-task-feedback"].waitForExistence(timeout: 8))
+    XCTAssertEqual(upload.value as? String, "48")
+    XCTAssertEqual(category.value as? String, "Drama")
+    capture("task-partial-retry")
+    tap(save, app: app)
+    XCTAssertTrue(editor.waitForNonExistence(timeout: 8))
+    tap(settings, app: app)
+    XCTAssertTrue(upload.waitForExistence(timeout: 10))
+    XCTAssertEqual(upload.value as? String, "48")
+    XCTAssertEqual(category.value as? String, "Drama")
+    tap(app.buttons["native-task-preview"], app: app)
+    let execute = app.buttons["native-task-execute"]
+    XCTAssertTrue(execute.waitForExistence(timeout: 8))
+    reveal(execute, app: app)
+    let before = try await stats()
+    XCTAssertNil(before["a"]?["task.execute"])
+    capture("task-source-preview")
+    execute.tap()
+    XCTAssertTrue(editor.waitForNonExistence(timeout: 8))
+    tap(settings, app: app)
+    let path = app.textFields["native-task-save_path"]
+    XCTAssertTrue(path.waitForExistence(timeout: 10))
+    XCTAssertEqual(path.value as? String, "/tv")
+    XCTAssertFalse(save.isEnabled)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["task.patch"], 2)
+    XCTAssertEqual(counts["a"]?["task.preview"], 1)
+    XCTAssertEqual(counts["a"]?["task.execute"], 1)
+    XCTAssertNil(counts["a"]?["task.invalid"])
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
   /// P5.1 / P4.1 / P4.4：验证原生下载启停/确认删除、订阅筛选/暂停/确认删除与追剧日历切周，零 WebView。
   func testNativeDownloadsSubscriptionsAndCalendarFlows() async throws {
     let app = try await signInToNativeBusiness()
@@ -1112,9 +1670,13 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertTrue(app.scrollViews["native-subscriptions-scroll"].waitForExistence(timeout: 10))
     let subTicks = app.descendants(matching: .any)["native-subscribe-ticks-702"].firstMatch
     XCTAssertTrue(subTicks.waitForExistence(timeout: 10))
-    let subToggle = app.buttons["native-subscribe-toggle-702"]
-    XCTAssertTrue(subToggle.waitForExistence(timeout: 10))
-    tap(subToggle, app: app)
+    let tvCard = app.descendants(matching: .any)["native-subscribe-card-702"].firstMatch
+    XCTAssertTrue(tvCard.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-subscribe-toggle-702"].exists)
+    tvCard.press(forDuration: 1.0)
+    let subToggle = app.buttons["暂停订阅"]
+    XCTAssertTrue(subToggle.waitForExistence(timeout: 8))
+    subToggle.tap()
     XCTAssertTrue(
       app.descendants(matching: .any)["native-subscriptions-feedback"].firstMatch
         .waitForExistence(timeout: 8))
@@ -1166,6 +1728,59 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["a"]?["DELETE api/v1/download/abc123def456"], 1)
     XCTAssertGreaterThanOrEqual(counts["a"]?["GET api/v1/subscribe/calendar"] ?? 0, 2)
     XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 验证卡片真实排期、下拉刷新及完整长按菜单，并通过菜单打开规则编辑页。
+  func testNativeSubscriptionAirTimeAndLongPressMenu() async throws {
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    tap(tabButton("订阅", app: app), app: app)
+    let scroll = app.scrollViews["native-subscriptions-scroll"]
+    XCTAssertTrue(scroll.waitForExistence(timeout: 10))
+    let movieTime = app.descendants(matching: .any)["native-subscribe-airtime-701"].firstMatch
+    let tvTime = app.descendants(matching: .any)["native-subscribe-airtime-702"].firstMatch
+    XCTAssertTrue(movieTime.waitForExistence(timeout: 10))
+    XCTAssertTrue(tvTime.waitForExistence(timeout: 10))
+    let loaded = NSPredicate { _, _ in
+      movieTime.label.contains("已上映") && tvTime.label.contains("第10集")
+    }
+    let loadedExpectation = expectation(for: loaded, evaluatedWith: nil)
+    await fulfillment(of: [loadedExpectation], timeout: 15)
+    XCTAssertTrue(tvTime.label.contains("3天后"))
+    for kind in ["toggle", "edit", "files"] {
+      XCTAssertFalse(app.buttons["native-subscribe-\(kind)-702"].exists)
+    }
+    capture("native-subscribe-airtime-passed-upcoming")
+    let beforeRefresh = try await stats()
+    // 明确从正文内部慢拉并停留，避免系统快捷 swipe 在短列表上只产生轻微回弹。
+    let pullStart = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.35))
+    let pullEnd = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.85))
+    pullStart.press(
+      forDuration: 0.05, thenDragTo: pullEnd, withVelocity: .slow, thenHoldForDuration: 0.5)
+    let previousTVCount = beforeRefresh["a"]?["GET api/v1/tmdb/111/1"] ?? 0
+    let previousMovieCount = beforeRefresh["a"]?["GET api/v1/media/101"] ?? 0
+    let deadline = Date().addingTimeInterval(12)
+    var counts = try await stats()
+    while ((counts["a"]?["GET api/v1/tmdb/111/1"] ?? 0) <= previousTVCount
+      || (counts["a"]?["GET api/v1/media/101"] ?? 0) <= previousMovieCount)
+      && Date() < deadline
+    {
+      try await Task.sleep(for: .milliseconds(300))
+      counts = try await stats()
+    }
+    XCTAssertGreaterThan(counts["a"]?["GET api/v1/tmdb/111/1"] ?? 0, previousTVCount)
+    XCTAssertGreaterThan(counts["a"]?["GET api/v1/media/101"] ?? 0, previousMovieCount)
+    let card = app.descendants(matching: .any)["native-subscribe-card-702"].firstMatch
+    card.press(forDuration: 1.0)
+    for title in ["立即搜索", "文件详情", "媒体详情", "编辑订阅规则", "暂停订阅", "取消订阅"] {
+      XCTAssertTrue(app.buttons[title].waitForExistence(timeout: 5), title)
+    }
+    capture("native-subscribe-airtime-menu")
+    app.buttons["编辑订阅规则"].tap()
+    XCTAssertTrue(app.scrollViews["native-subscribe-editor-scroll"].waitForExistence(timeout: 10))
+    let finalCounts = try await stats()
+    XCTAssertEqual(finalCounts["unexpected"], [:])
+    XCTAssertEqual(app.webViews.count, 0)
   }
 
   /// 验证订阅页默认隐藏搜索框与筛选按钮，向下拉后同时展开搜索框及右侧筛选菜单。
@@ -1413,6 +2028,12 @@ final class NativeV2EntryTests: XCTestCase {
     let add = app.buttons["native-sysmod-directory-add"]
     XCTAssertTrue(add.waitForExistence(timeout: 10))
     tap(add, app: app)
+    let createDirectory = app.buttons["新增目录"]
+    XCTAssertTrue(createDirectory.waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["新增存储"].exists)
+    // 菜单已在前台，滚动底层目录页会关闭菜单。
+    XCTAssertTrue(createDirectory.isHittable)
+    createDirectory.tap()
     let name = app.textFields["例如：电影主目录"]
     XCTAssertTrue(name.waitForExistence(timeout: 8))
     tap(name, app: app)
@@ -1433,6 +2054,74 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertTrue(app.staticTexts["Storage instances directory"].waitForExistence(timeout: 10))
     let counts = try await stats()
     XCTAssertEqual(counts["a"]?["DIRECTORY account-SMB-A|account-SMB-a|copy"], 1)
+    XCTAssertEqual(counts["unexpected"], [:])
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 正式统一信封必须经真实文件菜单展示媒体名与当前季集，不能静默变成未识别。
+  func testNativeFileRecognitionDisplaysEnvelopeMedia() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "file-recognition")
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-files", viaTab: "发现", app: app)
+    openFileRecognition(app, fileName: "sample.mkv")
+    XCTAssertTrue(app.staticTexts["合成识别剧集"].waitForExistence(timeout: 15))
+    XCTAssertTrue(app.staticTexts["S01E08"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["2160p"].exists)
+    XCTAssertFalse(app.staticTexts["未识别到媒体信息，请检查文件命名或稍后重试。"].exists)
+    capture("native-file-recognition-envelope-success")
+    try await assertFileRecognitionRequest(app)
+  }
+
+  /// 合法空 Context 保持明确未识别反馈，不伪造文件名为识别成功的媒体标题。
+  func testNativeFileRecognitionEmptyContextShowsNoMatch() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "file-recognition-empty")
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-files", viaTab: "发现", app: app)
+    openFileRecognition(app, fileName: "sample.mkv")
+    XCTAssertTrue(
+      app.staticTexts["未识别到媒体信息，请检查文件命名或稍后重试。"].waitForExistence(timeout: 15))
+    XCTAssertFalse(app.staticTexts["合成识别剧集"].exists)
+    capture("native-file-recognition-empty")
+    try await assertFileRecognitionRequest(app)
+  }
+
+  /// HTTP 200 的业务拒绝必须展示脱敏失败提示，与合法未匹配结果区分。
+  func testNativeFileRecognitionBusinessFailureShowsFailure() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "file-recognition-rejected")
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-files", viaTab: "发现", app: app)
+    openFileRecognition(app, fileName: "sample.mkv")
+    let failure = app.staticTexts.matching(
+      NSPredicate(format: "label CONTAINS %@", "识别失败：")
+    ).firstMatch
+    XCTAssertTrue(failure.waitForExistence(timeout: 15))
+    XCTAssertFalse(app.staticTexts["未识别到媒体信息，请检查文件命名或稍后重试。"].exists)
+    XCTAssertFalse(app.staticTexts["合成识别剧集"].exists)
+    capture("native-file-recognition-business-failure")
+    try await assertFileRecognitionRequest(app)
+  }
+
+  /// 通过该行原生更多操作菜单触发识别，保持单文件路径且不触发播放。
+  private func openFileRecognition(_ app: XCUIApplication, fileName: String) {
+    XCTAssertTrue(app.scrollViews["native-files-scroll"].waitForExistence(timeout: 15))
+    let scalars = fileName.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.prefix(
+      24)
+    let identifier = String(String.UnicodeScalarView(scalars))
+    let row = app.buttons["native-file-open-\(identifier)"]
+    XCTAssertTrue(row.waitForExistence(timeout: 15))
+    reveal(row, app: app)
+    tap(app.buttons["native-file-actions-\(identifier)"], app: app)
+    tap(app.buttons["识别"], app: app)
+    XCTAssertTrue(app.navigationBars["识别媒体信息"].waitForExistence(timeout: 15))
+  }
+
+  /// 单次点击只读取一次后端识别，不发生前端兜底或其它意外请求。
+  private func assertFileRecognitionRequest(_ app: XCUIApplication) async throws {
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["GET api/v1/media/recognize_file"], 1)
     XCTAssertEqual(counts["unexpected"], [:])
     XCTAssertEqual(app.webViews.count, 0)
   }
@@ -1573,9 +2262,39 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(saved["email"] as? String, "edited@example.test")
     XCTAssertEqual(saved["is_otp"] as? Bool, true)
     XCTAssertEqual(saved["avatar"] as? String, "synthetic-avatar")
-    XCTAssertEqual((saved["settings"] as? [String: String])?["theme"], "dark")
+    let settings = try XCTUnwrap(saved["settings"] as? [String: Any])
+    XCTAssertEqual(settings["theme"] as? String, "dark")
+    XCTAssertEqual(settings["telegram_userid"] as? Int, 123)
     let permissions = saved["permissions"] as? [String: Any]
-    XCTAssertEqual((permissions?["features"] as? [String: Bool])?["plugin.demo.main"], false)
+    XCTAssertEqual(permissions?["features"] as? [String: Bool], ["plugin.demo.main": false])
+    XCTAssertTrue(member.waitForExistence(timeout: 10))
+    tap(member, app: app)
+    XCTAssertTrue(email.waitForExistence(timeout: 10))
+    XCTAssertEqual(email.value as? String, "edited@example.test")
+    capture("native-users-profile")
+    let nickname = app.textFields["native-user-profile-nickname"]
+    reveal(nickname, app: app)
+    tap(nickname, app: app)
+    nickname.typeText("Nickname")
+    dismissKeyboard(app)
+    let feature = app.switches["native-user-feature-subscribe.tv"]
+    reveal(feature, app: app)
+    XCTAssertTrue(feature.isHittable)
+    XCTAssertFalse(app.keyboards.firstMatch.exists)
+    capture("native-users-permissions")
+    feature.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+    tap(app.buttons["native-user-editor-save"], app: app)
+    XCTAssertTrue(member.waitForExistence(timeout: 10))
+    let (updated, _) = try await URLSession.shared.data(for: request)
+    let response = try XCTUnwrap(JSONSerialization.jsonObject(with: updated) as? [String: Any])
+    let rows = try XCTUnwrap(response["data"] as? [[String: Any]])
+    let edited = try XCTUnwrap(rows.first { $0["id"] as? Int == 20 })
+    let profile = try XCTUnwrap(edited["settings"] as? [String: Any])
+    XCTAssertEqual(profile["nickname"] as? String, "Nickname")
+    XCTAssertEqual(profile["telegram_userid"] as? Int, 123)
+    let roles = try XCTUnwrap(edited["permissions"] as? [String: Any])
+    XCTAssertEqual(
+      roles["features"] as? [String: Bool], ["plugin.demo.main": false, "subscribe.tv": false])
   }
 
   /// P3.2b：验证多来源片库探索筛选切换与发现页模块编排开关持久化，零 WebView。
@@ -1679,9 +2398,89 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
-  /// P3.5：验证原生音乐探索、专辑曲目详情、音乐订阅与艺术家详情跳转，零 WebView。
+  /// 冷启动读取音乐关闭策略后仍显示影视推荐，只隐藏音乐入口且不发起音乐请求。
+  func testNativeMusicDisabledHidesDiscoverySearchAndSettings() async throws {
+    let app = try await signInToNativeBusiness(mode: "music-disabled")
+    defer { app.terminate() }
+
+    tap(tabButton("发现", app: app), app: app)
+    XCTAssertTrue(app.buttons["native-discover-more-热门电影"].waitForExistence(timeout: 15))
+    XCTAssertTrue(app.buttons["native-discover-more-热门剧集"].waitForExistence(timeout: 10))
+    try await waitForArtwork("a", minimum: 4)
+    capture("native-v2-music-disabled-discovery")
+    let movieCategory = app.buttons["native-discover-category-tmdb_movies"]
+    reveal(movieCategory, app: app)
+    XCTAssertTrue(movieCategory.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-discover-category-music"].exists)
+
+    tap(tabButton("搜索", app: app), app: app)
+    XCTAssertTrue(app.textFields["native-media-search-query"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-media-search-kind-music"].exists)
+
+    openOverflowItem("native-workspace-subscriptions", app: app)
+    tap(app.buttons["native-subscriptions-default-rules"], app: app)
+    XCTAssertTrue(app.buttons["电影默认订阅规则"].waitForExistence(timeout: 6))
+    XCTAssertFalse(app.buttons["音乐默认订阅规则"].exists)
+    app.buttons["电影默认订阅规则"].tap()
+    tap(app.buttons["native-subscribe-editor-cancel"], app: app)
+
+    openSettingsHub(app: app)
+    let subscribeSettings = app.buttons["native-settings-subscribe-search"]
+    reveal(subscribeSettings, app: app)
+    XCTAssertTrue(subscribeSettings.waitForExistence(timeout: 10))
+    tap(subscribeSettings, app: app)
+    let movieRule = app.buttons["native-settings-default-rule-movie"]
+    reveal(movieRule, app: app)
+    XCTAssertTrue(movieRule.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-settings-default-rule-music"].exists)
+    capture("native-v2-music-disabled-settings")
+
+    let counts = try await stats()
+    let musicRequests = counts["a", default: [:]].filter { key, _ in
+      key.contains("api/v1/music/") || key.contains("api/v1/recommend/music_")
+    }
+    XCTAssertTrue(musicRequests.isEmpty)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 已加载音乐后从后台刷新关闭策略，影视发现取得新数据且可进入全部海报网格。
+  func testNativeMusicDisabledAfterRefreshKeepsMovieDiscovery() async throws {
+    let app = try await signInToNativeBusiness(mode: "music-ready")
+    defer { app.terminate() }
+    let movies = app.buttons["native-discover-more-热门电影"]
+    XCTAssertTrue(movies.waitForExistence(timeout: 15))
+    let before = try await stats()
+    XCUIDevice.shared.press(.home)
+    try await configure("a", mode: "music-disabled-refreshed")
+    app.activate()
+    XCTAssertTrue(tabButton("发现", app: app).waitForExistence(timeout: 10))
+    XCTAssertTrue(movies.waitForExistence(timeout: 15))
+    let refreshedMovie = app.buttons["native-discover-poster-themoviedb|121|电影"]
+    reveal(refreshedMovie, app: app)
+    XCTAssertTrue(refreshedMovie.waitForExistence(timeout: 15))
+    let movieCategory = app.buttons["native-discover-category-tmdb_movies"]
+    reveal(movieCategory, app: app)
+    XCTAssertTrue(movieCategory.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-discover-category-music"].exists)
+    capture("native-v2-music-disabled-refreshed-discovery")
+    reveal(movies, app: app)
+    tap(movies, app: app)
+    XCTAssertTrue(
+      app.buttons["native-discover-grid-poster-themoviedb|121|电影"].waitForExistence(timeout: 10))
+    let counts = try await stats()
+    XCTAssertGreaterThan(
+      counts["a"]?["GET api/v1/system/global/user"] ?? 0,
+      before["a"]?["GET api/v1/system/global/user"] ?? 0)
+    XCTAssertGreaterThan(
+      counts["a"]?["discover:tmdb_movies:1"] ?? 0,
+      before["a"]?["discover:tmdb_movies:1"] ?? 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 缺省音乐策略保持开启，并通过统一探索页验证专辑曲目、订阅与艺术家详情，零 WebView。
   func testNativeMusicDiscoveryAlbumArtistAndSubscribe() async throws {
-    let app = try await signInToNativeBusiness()
+    let app = try await signInToNativeBusiness(mode: "music-ready")
     defer { app.terminate() }
 
     tap(tabButton("发现", app: app), app: app)
@@ -1689,7 +2488,7 @@ final class NativeV2EntryTests: XCTestCase {
     reveal(musicCategory, app: app)
     XCTAssertTrue(musicCategory.waitForExistence(timeout: 10))
     tap(musicCategory, app: app)
-    XCTAssertTrue(app.scrollViews["native-music-scroll"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.scrollViews["native-explore-scroll"].waitForExistence(timeout: 10))
 
     let chartTab = app.buttons["native-music-feed-热门专辑"]
     XCTAssertTrue(chartTab.waitForExistence(timeout: 10))
@@ -1715,7 +2514,8 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(app.webViews.count, 0)
 
     let counts = try await stats()
-    XCTAssertEqual(counts["a"]?["GET api/v1/recommend/music_douban"], 1)
+    // 发现推荐和统一探索页分别加载豆瓣榜单；详情、榜单切换及订阅写入仍要求单次请求。
+    XCTAssertGreaterThan(counts["a"]?["GET api/v1/recommend/music_douban"] ?? 0, 0)
     XCTAssertEqual(counts["a"]?["GET api/v1/music/explore"], 1)
     XCTAssertEqual(counts["a"]?["GET api/v1/music/album/alb-201"], 1)
     XCTAssertEqual(counts["a"]?["POST api/v1/subscribe/"], 1)
@@ -1955,34 +2755,59 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertTrue(app.navigationBars["更换助手形象"].waitForExistence(timeout: 8))
   }
 
+  /// 新会话首帧前中断，未确认消息保持可见，显式重读后仅按提交回执收口。
+  func testNativeAgentNewHistoryReceipt() async throws {
+    try await verifyHistoryRecovery(newSession: true)
+  }
+
+  /// 已有会话断流只读查询，服务端明确提交后才以完整答复替换流式片段。
+  func testNativeAgentExistingHistoryReceipt() async throws {
+    try await verifyHistoryRecovery(newSession: false)
+  }
+
+  /// 通过页面输入和真实回环 HTTP 验证协商、会话身份与无重放约束。
+  private func verifyHistoryRecovery(newSession: Bool) async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(
+      mode: newSession ? "agent-v2-new" : "agent-v2-existing")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    if newSession {
+      XCTAssertTrue(app.staticTexts["MoviePilot 智能助手"].waitForExistence(timeout: 10))
+    } else {
+      XCTAssertTrue(app.staticTexts["已检索 TMDB 评分"].waitForExistence(timeout: 10))
+    }
+    try await sendAgentFixtureText("history-test", app: app)
+    if newSession {
+      let reload = app.buttons["native-agent-reload-history"]
+      XCTAssertTrue(reload.waitForExistence(timeout: 12))
+      XCTAssertTrue(app.staticTexts["history-test"].exists)
+      let first = try await stats()
+      XCTAssertEqual(first["a"]?["agent-history-queries"], 1)
+      tap(reload, app: app)
+    }
+    XCTAssertTrue(app.staticTexts["版本回执已确认"].waitForExistence(timeout: 15))
+    XCTAssertFalse(app.staticTexts["断流前的正文"].exists)
+    XCTAssertEqual(
+      app.staticTexts.matching(NSPredicate(format: "label == %@", "history-test")).count, 1)
+    XCTAssertFalse(app.buttons["native-agent-reload-history"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["GET api/v1/message/agent/history-capabilities"], 1)
+    XCTAssertEqual(
+      counts["a"]?["POST api/v1/message/agent/sessions/prepare"] ?? 0, newSession ? 1 : 0)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertEqual(counts["a"]?["agent-history-queries"], 2)
+    XCTAssertTrue(
+      counts["a"]?.keys.filter { $0.hasPrefix("PUT api/v1/message/agent/") }.isEmpty == true)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
   /// P6.5：验证原生智能助手 SSE 流式回复解析、工具调用摘要与历史会话读取，零 WebView。
   func testNativeAgentChatStreamAndSessionHistory() async throws {
     let app = try await signInToNativeBusiness()
     defer { app.terminate() }
 
-    let mascotBtn = app.buttons["native-agent-floating-mascot"]
-    XCTAssertTrue(mascotBtn.waitForExistence(timeout: 8))
-    // 冷启动模拟器首次登录后，系统密码保存远端视图服务可能延迟数秒弹出并遮挡浮动助手按钮；轮询期间即时关闭该系统提示。
-    let mascotDeadline = Date().addingTimeInterval(20)
-    while Date() < mascotDeadline {
-      _ = dismissSystemPasswordSavePromptIfPresent(app)
-      if mascotBtn.exists && mascotBtn.isHittable {
-        break
-      }
-      try await Task.sleep(nanoseconds: 400_000_000)
-    }
-    _ = dismissSystemPasswordSavePromptIfPresent(app)
-    XCTAssertTrue(mascotBtn.isHittable, "浮动智能助手按钮被遮挡或不可点击")
-    mascotBtn.tap()
-    if !app.scrollViews["native-agent-scroll"].waitForExistence(timeout: 5) {
-      if dismissSystemPasswordSavePromptIfPresent(app), mascotBtn.waitForExistence(timeout: 5) {
-        mascotBtn.tap()
-      }
-    }
-    guard app.scrollViews["native-agent-scroll"].waitForExistence(timeout: 10) else {
-      XCTFail("智能助手对话面板未能在点击浮动入口后弹出")
-      return
-    }
+    try await openAgentConversation(app)
 
     let input = app.textFields["native-agent-input"]
     XCTAssertTrue(input.waitForExistence(timeout: 10))
@@ -2008,6 +2833,1271 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
     XCTAssertEqual(counts["a"]?["GET api/v1/message/agent/sessions/sess-1"], beforeOpen + 1)
     XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 历史替换必须更新指定旧卡片，当前回复仍继续；客户端不能整段回写与后台落库竞争。
+  func testNativeAgentHistoricalReplacementKeepsCurrentReply() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-message-replacement")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+
+    tap(app.buttons["native-agent-sessions"], app: app)
+    let history = app.buttons["native-agent-session-sess-1"]
+    XCTAssertTrue(history.waitForExistence(timeout: 10))
+    tap(history, app: app)
+    XCTAssertTrue(app.staticTexts["已检索 TMDB 评分"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["旧附件.txt"].exists)
+
+    let input = app.textFields["native-agent-input"]
+    tap(input, app: app)
+    input.typeText("更新历史卡片")
+    tap(app.buttons["native-agent-send"], app: app)
+    XCTAssertTrue(app.staticTexts["当前回复保留"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["已更新的合成选择"].exists)
+    XCTAssertFalse(app.staticTexts["已检索 TMDB 评分"].exists)
+    XCTAssertFalse(app.staticTexts["旧附件.txt"].exists)
+    XCTAssertFalse(app.staticTexts["推荐观看《合成电影 101》，评分 8.4。"].exists)
+
+    // 实时断言完成后才重读，不能由后端历史掩盖客户端错误的 message_update 路由。
+    tap(app.buttons["native-agent-sessions"], app: app)
+    XCTAssertTrue(history.waitForExistence(timeout: 10))
+    tap(history, app: app)
+    XCTAssertTrue(app.staticTexts["当前回复保留"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["已更新的合成选择"].exists)
+    XCTAssertFalse(app.staticTexts["已检索 TMDB 评分"].exists)
+    XCTAssertEqual(app.webViews.count, 0)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertFalse((counts["a"] ?? [:]).keys.contains { $0.hasPrefix("PUT api/v1/message/agent/") })
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 启动目录读取期间新建会话，迟到目录只能更新列表，不能再打开原历史。
+  func testNativeAgentNewConversationRejectsLateBootstrap() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-bootstrap-delayed")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await waitForAgentFixtureCount("agent-bootstrap-delayed-waiting")
+    let newConversation = app.buttons["native-agent-new"]
+    XCTAssertTrue(newConversation.waitForExistence(timeout: 5))
+    tap(newConversation, app: app)
+    try await configure("a", mode: "ready")
+    try await waitForAgentFixtureCount("agent-bootstrap-delayed-released")
+    XCTAssertTrue(app.staticTexts["MoviePilot 智能助手"].waitForExistence(timeout: 8))
+    // 放行目录后给生产 Store 完成 MainActor 续体；没有请求详情是拒绝迟到恢复的直接证据。
+    try await Task.sleep(for: .seconds(1))
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["GET api/v1/message/agent/sessions/sess-1"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["agent-bootstrap-delayed-timeout"] ?? 0, 0)
+    XCTAssertFalse(app.staticTexts["已检索 TMDB 评分"].exists)
+    XCTAssertFalse(app.staticTexts["推荐观看《合成电影 101》，评分 8.4。"].exists)
+    XCTAssertTrue(app.textFields["native-agent-input"].isEnabled)
+    XCTAssertEqual(app.webViews.count, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// HTTP200 的业务拒绝沿用真实 APIEnvelope 拦截，不选中卡片，也不发送后续流。
+  func testNativeAgentCallbackBusinessFailureDoesNotContinue() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-callback-rejected")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    tap(choice, app: app)
+    try await waitForAgentFixtureCount("POST api/v1/message/agent/callback")
+    XCTAssertTrue(app.staticTexts["提交选择项失败，请稍后重试。"].waitForExistence(timeout: 8))
+    XCTAssertTrue(choice.exists)
+    XCTAssertFalse(app.staticTexts["已选择：合成选项"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 畸形 already_selected 不能降为 false 后执行，也不能把卡片标为已选择。
+  func testNativeAgentMalformedCallbackDoesNotSelectOrContinue() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-callback-malformed")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    tap(choice, app: app)
+    try await waitForAgentFixtureCount("POST api/v1/message/agent/callback")
+    XCTAssertTrue(app.staticTexts["提交选择项失败，请稍后重试。"].waitForExistence(timeout: 8))
+    XCTAssertTrue(choice.exists)
+    XCTAssertFalse(app.staticTexts["已选择：合成选项"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 快速双击返回未领取的成功回执，实际 Store 仍只提交一次并以 false echo 与完整选择续发。
+  func testNativeAgentCallbackDoubleTapContinuesOnceWithCompletePayload() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-callback-success")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    choice.doubleTap()
+    XCTAssertTrue(app.staticTexts["已选择：合成选项"].waitForExistence(timeout: 8))
+    XCTAssertTrue(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已收到「合成后续命令」"))
+        .firstMatch.waitForExistence(timeout: 10))
+    try await waitForAgentFixtureCount("agent-followup-selection-complete")
+    // 选择被消费后没有第二个按钮可点击，给已排队的双击任务机会返回再核对网络次数。
+    try await Task.sleep(for: .milliseconds(300))
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/callback"], 1)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    for key in [
+      "agent-followup-echo-false", "agent-followup-original-m2",
+      "agent-followup-session-sess-1", "agent-followup-selection-complete",
+    ] {
+      XCTAssertEqual(counts["a"]?[key], 1)
+    }
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 首帧前断开，原卡片去除按钮后仍可主动核对未领取选择。
+  func testNativeAgentInterruptedChoiceResumesOnce() async throws {
+    try await verifyInterruptedChoice(claimed: false)
+  }
+
+  /// 已领取的执行只恢复记录，不能第二次提交同一命令。
+  func testNativeAgentClaimedChoiceDoesNotResume() async throws {
+    try await verifyInterruptedChoice(claimed: true)
+  }
+
+  /// 通过实际选择按钮和复查入口核对两次回调与每次续流的完整载荷。
+  private func verifyInterruptedChoice(claimed: Bool) async throws {
+    let app = try await signInToNativeBusiness(
+      mode: claimed ? "agent-callback-claimed" : "agent-callback-resume")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    choice.tap()
+    let recovery = app.buttons["native-agent-recover-agent-choice-fixture"]
+    XCTAssertTrue(recovery.waitForExistence(timeout: 10))
+    XCTAssertTrue(recovery.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+    XCTAssertTrue(app.staticTexts["已选择：合成选项"].exists)
+    let initial = try await stats()
+    XCTAssertEqual(initial["a"]?["POST api/v1/message/agent/callback"], 1)
+    XCTAssertEqual(initial["a"]?["POST api/v1/message/agent/stream"], 1)
+    recovery.doubleTap()
+    try await waitForAgentFixtureCount("agent-rechecked")
+    XCTAssertTrue(recovery.waitForNonExistence(timeout: 8))
+    if !claimed {
+      XCTAssertTrue(
+        app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已收到「合成后续命令」"))
+          .firstMatch.waitForExistence(timeout: 10))
+    }
+    try await Task.sleep(for: .milliseconds(300))
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/callback"], 2)
+    XCTAssertEqual(counts["a"]?["agent-rechecked"], 1)
+    for key in [
+      "POST api/v1/message/agent/stream", "agent-followup-selection-complete",
+      "agent-followup-echo-false", "agent-followup-original-m2", "agent-followup-session-sess-1",
+    ] {
+      XCTAssertEqual(counts["a"]?[key], claimed ? 1 : 2)
+    }
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 传统回调保留回执返回的原聊天字段；不代表当前页面已从真实历史取得该来源。
+  func testNativeAgentTraditionalCallbackKeepsOriginalChat() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-callback-traditional")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    tap(choice, app: app)
+    try await waitForAgentFixtureCount("agent-followup-original-chat")
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/callback"], 1)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertEqual(counts["a"]?["agent-followup-original-chat"], 1)
+    XCTAssertEqual(counts["a"]?["agent-followup-original-m2"], 1)
+    XCTAssertEqual(counts["a"]?["agent-followup-echo-false"], 1)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 传统回执的明确 null 清除旧标题和来源；真实续发必须原样保留选择 null，双击只消费一次。
+  func testNativeAgentTraditionalCallbackNullClearsOldCardAndContinuesOnce() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-callback-traditional-null")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    XCTAssertTrue(app.staticTexts["待清除旧标题"].exists)
+    XCTAssertTrue(app.staticTexts["待清除旧提示"].exists)
+    choice.doubleTap()
+    XCTAssertTrue(app.staticTexts["已选择：合成选项"].waitForExistence(timeout: 8))
+    try await waitForAgentFixtureCount("agent-followup-selection-null-exact")
+    XCTAssertTrue(app.staticTexts["待清除旧标题"].waitForNonExistence(timeout: 5))
+    XCTAssertFalse(app.staticTexts["待清除旧提示"].exists)
+    XCTAssertFalse(choice.exists)
+    XCTAssertTrue(
+      app.staticTexts.matching(
+        NSPredicate(format: "label CONTAINS %@", "已收到「CALLBACK:synthetic-traditional」")
+      )
+      .firstMatch.waitForExistence(timeout: 8))
+    // 给已排队的双击回调机会返回；精确 null 计数来自真实 POST 载荷，未由夹具补齐。
+    try await Task.sleep(for: .milliseconds(300))
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/callback"], 1)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    for key in [
+      "agent-followup-original-message-null", "agent-followup-original-chat-null",
+      "agent-followup-selection-null-exact", "agent-followup-echo-false",
+      "agent-followup-session-sess-1",
+    ] {
+      XCTAssertEqual(counts["a"]?[key], 1)
+    }
+    XCTAssertEqual(app.webViews.count, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 回调等待期间新建会话，放行旧成功回执不能选中新卡片或发起旧会话续流。
+  func testNativeAgentLateCallbackCannotWriteNewConversation() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-callback-delayed")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    tap(choice, app: app)
+    try await waitForAgentFixtureCount("agent-callback-waiting")
+    tap(app.buttons["native-agent-new"], app: app)
+    XCTAssertTrue(app.staticTexts["MoviePilot 智能助手"].waitForExistence(timeout: 8))
+    try await releaseAgentFixturePhase("callback")
+    try await waitForAgentFixtureCount("agent-callback-released")
+    try await Task.sleep(for: .milliseconds(500))
+    XCTAssertFalse(app.staticTexts["已选择：合成选项"].exists)
+    XCTAssertFalse(app.staticTexts["合成选择卡"].exists)
+    XCTAssertTrue(app.staticTexts["MoviePilot 智能助手"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["agent-callback-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 同会话刷新历史不撤销在途选择事务；迟到合法回执仍产生唯一续发。
+  func testNativeAgentSameSessionRefreshRetainsPendingCallback() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-callback-delayed")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    tap(choice, app: app)
+    try await waitForAgentFixtureCount("agent-callback-waiting")
+    let before = try await stats()["a"]?["GET api/v1/message/agent/sessions/sess-1"] ?? 0
+    tap(app.buttons["native-agent-sessions"], app: app)
+    let history = app.buttons["native-agent-session-sess-1"]
+    XCTAssertTrue(history.waitForExistence(timeout: 8))
+    tap(history, app: app)
+    try await waitForAgentFixtureValue(
+      "GET api/v1/message/agent/sessions/sess-1", equals: before + 1)
+    XCTAssertTrue(choice.waitForExistence(timeout: 8))
+    try await releaseAgentFixturePhase("callback")
+    XCTAssertTrue(app.staticTexts["已选择：合成选项"].waitForExistence(timeout: 8))
+    try await waitForAgentFixtureCount("agent-followup-selection-complete")
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/callback"], 1)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertEqual(counts["a"]?["agent-followup-echo-false"], 1)
+    XCTAssertEqual(counts["a"]?["agent-callback-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 显式停止把运行工具收为取消并保留既有终态，旧连接放行的尾帧不能再推进消息。
+  func testNativeAgentStopClosesRunningToolsAndRejectsLateTail() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-steering-fallback")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("开始任务", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    let pending = app.descendants(matching: .any)["native-agent-tool-tool-pending-running"]
+    let finished = app.descendants(matching: .any)["native-agent-tool-tool-finished-done"]
+    XCTAssertTrue(pending.waitForExistence(timeout: 8))
+    XCTAssertTrue(finished.exists)
+    tap(app.buttons["native-agent-stop"], app: app)
+    try await waitForAgentFixtureCount("POST api/v1/message/agent/sessions/sess-1/stop")
+    XCTAssertTrue(
+      app.descendants(matching: .any)["native-agent-tool-tool-pending-cancelled"]
+        .waitForExistence(timeout: 8))
+    XCTAssertTrue(finished.exists)
+    XCTAssertFalse(pending.exists)
+    XCTAssertFalse(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-controlled-tail-attempted")
+    try await Task.sleep(for: .milliseconds(500))
+    XCTAssertFalse(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "主流后段")).firstMatch.exists)
+    XCTAssertTrue(app.staticTexts["主流前段"].exists)
+    XCTAssertTrue(finished.exists)
+    XCTAssertFalse(pending.exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertEqual(counts["a"]?["agent-main-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 没有 message/content 的外来 done 不能提前关闭当前请求或把运行工具改成错误。
+  func testNativeAgentForeignDoneWithoutBodyKeepsCurrentRequestOpen() async throws {
+    try await verifyNativeAgentForeignTerminal(mode: "agent-foreign-done")
+  }
+
+  /// 外来 error 只触发明确恢复提示，当前主流仍能接收自己的后续正文和终态。
+  func testNativeAgentForeignErrorKeepsCurrentRequestOpen() async throws {
+    try await verifyNativeAgentForeignTerminal(mode: "agent-foreign-error")
+  }
+
+  /// 外来终态已被实际 Store 消费后观察 Stop 和工具，再由网络屏障放行自有尾帧。
+  private func verifyNativeAgentForeignTerminal(mode: String) async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: mode)
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证外来终态", app: app)
+    try await waitForAgentFixtureCount("agent-foreign-terminal-sent")
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    XCTAssertTrue(
+      app.staticTexts["会话消息已变化，请重新打开会话记录。"].waitForExistence(timeout: 8))
+    let running = app.descendants(matching: .any)["native-agent-tool-tool-foreign-pending-running"]
+    XCTAssertTrue(running.waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    XCTAssertTrue(app.staticTexts["主流前段"].exists)
+    XCTAssertFalse(app.staticTexts["不应显示的外来错误"].exists)
+    XCTAssertFalse(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "自有终态前的后段")).firstMatch
+        .exists)
+
+    try await releaseAgentFixturePhase("main")
+    XCTAssertTrue(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "自有终态前的后段"))
+        .firstMatch.waitForExistence(timeout: 8))
+    XCTAssertTrue(
+      app.descendants(matching: .any)["native-agent-tool-tool-foreign-pending-done"]
+        .waitForExistence(timeout: 8))
+    XCTAssertFalse(running.exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["不应显示的外来错误"].exists)
+    XCTAssertTrue(
+      app.descendants(matching: .any)["native-agent-message-assistant-server-1"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertEqual(counts["a"]?["agent-foreign-terminal-sent"], 1)
+    XCTAssertEqual(counts["a"]?["agent-main-released"], 1)
+    XCTAssertEqual(counts["a"]?["agent-main-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/sessions/sess-1/stop"] ?? 0, 0)
+    XCTAssertEqual(app.webViews.count, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 已知事件的嵌套字段错误只报告失败，保留旧正文；不允许半插入用户、continuation 或继续处理尾帧。
+  func testNativeAgentMalformedKnownEventDoesNotPartiallyChangeTimeline() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-malformed-event")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证畸形事件", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    XCTAssertTrue(app.staticTexts["主流前段"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-controlled-tail-attempted")
+    XCTAssertTrue(
+      app.staticTexts["会话消息读取失败，请重新打开会话记录。"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.staticTexts["主流前段"].exists)
+    XCTAssertFalse(app.staticTexts["不应插入的用户"].exists)
+    XCTAssertFalse(app.staticTexts["不应接收的尾帧"].exists)
+    XCTAssertFalse(
+      app.descendants(matching: .any)["native-agent-message-malformed-user"].exists)
+    XCTAssertFalse(
+      app.descendants(matching: .any)["native-agent-message-malformed-continuation"].exists)
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("processing-done")
+    try await releaseAgentFixturePhase("processing-check")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    XCTAssertEqual(app.webViews.count, 0)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertEqual(counts["a"]?["agent-main-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 实际 HTTP ACK 必须读到 queued/done，主流保持打开；applied 后只保留一条本地追问并创建 continuation。
+  func testNativeAgentSteeringAckKeepsMainAndMergesAppliedUser() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-steering-ack")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("开始任务", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    XCTAssertTrue(app.staticTexts["主流前段"].waitForExistence(timeout: 8))
+    try await sendAgentFixtureText("实时补充", app: app)
+    try await waitForAgentFixtureValue("POST api/v1/message/agent/stream", equals: 2)
+    XCTAssertTrue(
+      app.staticTexts["已将追问补充传达给正在执行的智能助手。"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForExistence(timeout: 8))
+    XCTAssertFalse(
+      app.descendants(matching: .any)["native-agent-message-assistant-server-2"].exists)
+    try await releaseAgentFixturePhase("main")
+    XCTAssertTrue(app.staticTexts["主流后段"].waitForExistence(timeout: 8))
+    XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "实时补充")).count, 1)
+    XCTAssertTrue(app.descendants(matching: .any)["native-agent-message-user-steering"].exists)
+    XCTAssertTrue(
+      app.descendants(matching: .any)["native-agent-message-assistant-continuation"].exists)
+    XCTAssertFalse(app.buttons["native-agent-stop"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["agent-main-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 初始详情 false 不能成为 SSE 意外 EOF 后后台任务已结束的依据。
+  func testNativeAgentInitialFalseEOFConfirmsBackgroundProcessing() async throws {
+    try await verifyAgentProcessingRecovery(mode: "agent-processing-false-eof")
+  }
+
+  /// 初始详情 true 的未完成流断开后保留正文，持续确认到服务端明确结束。
+  func testNativeAgentInitialTrueEOFConfirmsBackgroundProcessing() async throws {
+    try await verifyAgentProcessingRecovery(mode: "agent-processing-true-eof")
+  }
+
+  /// 初始 false 的畸形事件只能报告读取失败，不能把后台处理状态置为完成。
+  func testNativeAgentInitialFalseMalformedConfirmsBackgroundProcessing() async throws {
+    try await verifyAgentProcessingRecovery(mode: "agent-processing-false-malformed")
+  }
+
+  /// 初始 true 的畸形事件保留原始错误反馈，并由权威详情结束后台占用。
+  func testNativeAgentInitialTrueMalformedConfirmsBackgroundProcessing() async throws {
+    try await verifyAgentProcessingRecovery(mode: "agent-processing-true-malformed")
+  }
+
+  /// 正常 false 历史后的真实运输失败仍需查询后台，不能只清本地忙碌。
+  func testNativeAgentInitialFalseNetworkFailureConfirmsBackgroundProcessing() async throws {
+    try await verifyAgentProcessingRecovery(mode: "agent-processing-false-network")
+  }
+
+  /// 后台已知 true 的运输失败保留 last known，重试详情直到权威完成。
+  func testNativeAgentInitialTrueNetworkFailureConfirmsBackgroundProcessing() async throws {
+    try await verifyAgentProcessingRecovery(mode: "agent-processing-true-network")
+  }
+
+  /// 真实 Store 与 HTTP 屏障区分未知、仍在运行、权威完成，期间不重放业务动作。
+  private func verifyAgentProcessingRecovery(mode: String) async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: mode)
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证后台状态恢复", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].waitForExistence(timeout: 8))
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-recovery-read")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    let status = app.staticTexts["native-agent-processing-status"]
+    XCTAssertTrue(status.waitForExistence(timeout: 8))
+    XCTAssertEqual(status.label, "正在确认后台任务状态。")
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+    if mode.hasSuffix("-network") {
+      // URLSession 的本地化运输错误因运行时而异；原反馈必须独立保留，不能被 quiet 状态覆盖。
+      let feedback = app.staticTexts["native-agent-feedback"]
+      XCTAssertTrue(feedback.exists)
+      XCTAssertEqual(feedback.label, "智能助手服务暂不可用，请检查大模型配置或网络连接。")
+      XCTAssertFalse(app.staticTexts["智能助手连接中断，请重新打开会话记录。"].exists)
+      XCTAssertFalse(app.staticTexts["会话消息读取失败，请重新打开会话记录。"].exists)
+    } else {
+      let failure =
+        mode.hasSuffix("-malformed")
+        ? "会话消息读取失败，请重新打开会话记录。" : "智能助手连接中断，请重新打开会话记录。"
+      XCTAssertTrue(app.staticTexts[failure].exists)
+    }
+    try await releaseAgentFixturePhase("processing-check")
+    let running = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label == %@", "后台任务仍在运行。"), object: status)
+    XCTAssertEqual(XCTWaiter.wait(for: [running], timeout: 8), .completed)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+    try await releaseAgentFixturePhase("processing-done")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 12))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    XCTAssertFalse(status.exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertGreaterThanOrEqual(counts["a"]?["agent-processing-recovery-read"] ?? 0, 2)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/sessions/sess-1/stop"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["PUT api/v1/message/agent/sessions/sess-1/display"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["agent-main-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["agent-processing-check-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// HTTP 错误不能被当成后台已结束，恢复查询仍须重试到合法权威。
+  func testNativeAgentProcessingHTTPFailureRetries() async throws {
+    try await verifyAgentProcessingQueryFailure(kind: "http")
+  }
+
+  /// HTTP 200 业务拒绝保留后台未知，不得以空 data 解除忙碌。
+  func testNativeAgentProcessingBusinessFailureRetries() async throws {
+    try await verifyAgentProcessingQueryFailure(kind: "business")
+  }
+
+  /// 详情 JSON 截断必须显示确认失败并重试，不能补造 false。
+  func testNativeAgentProcessingInvalidJSONRetries() async throws {
+    try await verifyAgentProcessingQueryFailure(kind: "json")
+  }
+
+  /// 字符串 processing 不符合 Bool 合同，必须等待后续合法详情。
+  func testNativeAgentProcessingInvalidDTORetries() async throws {
+    try await verifyAgentProcessingQueryFailure(kind: "dto")
+  }
+
+  /// 独立屏障让失败反馈可观察，再由第二次真实 GET 给出 true 和最终 false。
+  private func verifyAgentProcessingQueryFailure(kind: String) async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof-bad-\(kind)")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证确认失败重试", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await releaseAgentFixturePhase("processing-check")
+    try await waitForAgentFixtureCount("agent-processing-retry-waiting")
+    let status = app.staticTexts["native-agent-processing-status"]
+    XCTAssertEqual(status.label, "后台任务状态确认失败，正在重试。")
+    XCTAssertTrue(app.staticTexts["智能助手连接中断，请重新打开会话记录。"].exists)
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    capture("native-agent-processing-query-failed-\(kind)")
+    try await releaseAgentFixturePhase("processing-retry")
+    let running = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label == %@", "后台任务仍在运行。"), object: status)
+    XCTAssertEqual(XCTWaiter.wait(for: [running], timeout: 8), .completed)
+    try await releaseAgentFixturePhase("processing-done")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 12))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    XCTAssertFalse(status.exists)
+    let counts = try await stats()
+    XCTAssertGreaterThanOrEqual(counts["a"]?["agent-processing-recovery-read"] ?? 0, 3)
+    try await assertAgentProcessingReadOnlyEffects(counts, streams: 1, stops: 0)
+  }
+
+  /// 停止 HTTP 失败保留原任务状态，并自动确认真正的后台结果。
+  func testNativeAgentStopFailureConfirmsBackgroundProcessing() async throws {
+    try await verifyAgentProcessingStop(outcome: "failed")
+  }
+
+  /// 坏 stopped DTO 不能当停止成功，必须显示失败并重新确认。
+  func testNativeAgentStopMalformedReceiptConfirmsBackgroundProcessing() async throws {
+    try await verifyAgentProcessingStop(outcome: "malformed")
+  }
+
+  /// stopped=false 不含最终历史；必须等详情 GET 确认并同步已完成消息后才能解除忙碌。
+  func testNativeAgentStopFalseReceiptShowsNoRunningTask() async throws {
+    try await verifyAgentProcessingStop(outcome: "false")
+  }
+
+  /// 合法 stopped=true 显示明确停止反馈，额外 metadata 不影响解码。
+  func testNativeAgentStopTrueReceiptShowsStoppedTask() async throws {
+    try await verifyAgentProcessingStop(outcome: "true")
+  }
+
+  /// 停止回执扣住时仍是忙碌；只有合法回执或新的详情权威能够解除。
+  private func verifyAgentProcessingStop(outcome: String) async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-true-stop-\(outcome)")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证停止回执", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].waitForExistence(timeout: 8))
+    tap(app.buttons["native-agent-stop"], app: app)
+    try await waitForAgentFixtureCount("agent-processing-stop-waiting")
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("main")
+    try await releaseAgentFixturePhase("processing-stop")
+    if outcome == "failed" || outcome == "malformed" {
+      XCTAssertTrue(app.staticTexts["停止后台任务失败，正在确认任务状态。"].waitForExistence(timeout: 8))
+      try await waitForAgentFixtureCount("agent-processing-check-waiting")
+      XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+      XCTAssertEqual(app.staticTexts["native-agent-processing-status"].label, "正在确认后台任务状态。")
+      XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+      try await releaseAgentFixturePhase("processing-done")
+      try await releaseAgentFixturePhase("processing-check")
+      XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 10))
+    } else {
+      if outcome == "true" {
+        XCTAssertTrue(app.staticTexts["已停止后台任务。"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+      } else {
+        XCTAssertTrue(
+          app.staticTexts["当前没有可停止的后台任务，正在确认最新会话记录。"]
+            .waitForExistence(timeout: 8))
+        try await waitForAgentFixtureCount("agent-processing-check-waiting")
+        XCTAssertEqual(app.staticTexts["native-agent-processing-status"].label, "正在确认后台任务状态。")
+        XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+        XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+        // stop=false 不作最终内容回执；只有真实详情给出 processing=false 才提交完成历史。
+        try await releaseAgentFixturePhase("processing-done")
+        try await releaseAgentFixturePhase("processing-check")
+        XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 10))
+      }
+    }
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["native-agent-processing-status"].exists)
+    let counts = try await stats()
+    if outcome == "true" {
+      XCTAssertEqual(counts["a"]?["agent-processing-recovery-read"] ?? 0, 0)
+    } else if outcome == "false" {
+      XCTAssertEqual(counts["a"]?["agent-processing-recovery-read"], 1)
+    }
+    try await assertAgentProcessingReadOnlyEffects(counts, streams: 1, stops: 1)
+  }
+
+  /// 旧 A 停止成功不能跨 A→B→A 代次清除新 A 后台待确认状态。
+  func testNativeAgentLateStopTrueRequiresFreshAuthority() async throws {
+    try await verifyAgentLateStop(outcome: "true")
+  }
+
+  /// 旧 A 的无任务回执也不能成为新 A 的后台状态权威。
+  func testNativeAgentLateStopFalseRequiresFreshAuthority() async throws {
+    try await verifyAgentLateStop(outcome: "false")
+  }
+
+  /// 旧 A 的停止失败不把旧错误反馈写入新 A，仍需独立确认。
+  func testNativeAgentLateStopFailureRequiresFreshAuthority() async throws {
+    try await verifyAgentLateStop(outcome: "failed")
+  }
+
+  /// 会话切回后先读 true，再放旧停止回执；新 quiet GET 才能证明最终完成。
+  private func verifyAgentLateStop(outcome: String) async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-true-stop-late-\(outcome)")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证迟到停止", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    tap(app.buttons["native-agent-stop"], app: app)
+    try await waitForAgentFixtureCount("agent-processing-stop-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await selectAgentFixtureSession("sess-2", app: app)
+    try await selectAgentFixtureSession("sess-1", app: app)
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await releaseAgentFixturePhase("processing-check")
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForExistence(timeout: 8))
+    let before = try await stats()["a"]?["agent-processing-recovery-read"] ?? 0
+    try await releaseAgentFixturePhase("processing-stop")
+    for _ in 0..<60 {
+      if try await stats()["a"]?["agent-processing-recovery-read"] ?? 0 > before { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    let after = try await stats()["a"]?["agent-processing-recovery-read"] ?? 0
+    XCTAssertGreaterThan(after, before)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    XCTAssertFalse(app.staticTexts["已停止后台任务。"].exists)
+    XCTAssertFalse(app.staticTexts["当前没有可停止的后台任务。"].exists)
+    XCTAssertFalse(app.staticTexts["停止后台任务失败，正在确认任务状态。"].exists)
+    try await releaseAgentFixturePhase("processing-done")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 12))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    try await assertAgentProcessingReadOnlyEffects(stats(), streams: 1, stops: 1)
+  }
+
+  /// 离页暂停 quiet 查询，重新展示同一 Store 才恢复，并采用最终权威历史。
+  func testNativeAgentProcessingPausesWhileDismissedAndResumes() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证离页恢复", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await releaseAgentFixturePhase("processing-check")
+    let status = app.staticTexts["native-agent-processing-status"]
+    let running = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label == %@", "后台任务仍在运行。"), object: status)
+    XCTAssertEqual(XCTWaiter.wait(for: [running], timeout: 8), .completed)
+    tap(app.buttons["native-agent-sheet-close"], app: app)
+    XCTAssertTrue(app.scrollViews["native-agent-scroll"].waitForNonExistence(timeout: 8))
+    let before = try await stats()["a"]?["agent-processing-recovery-read"] ?? 0
+    try await Task.sleep(for: .milliseconds(2300))
+    let dismissedCounts = try await stats()
+    XCTAssertEqual(dismissedCounts["a"]?["agent-processing-recovery-read"] ?? 0, before)
+    try await releaseAgentFixturePhase("processing-done")
+    try await openAgentConversation(app)
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    let counts = try await stats()
+    XCTAssertGreaterThan(counts["a"]?["agent-processing-recovery-read"] ?? 0, before)
+    try await assertAgentProcessingReadOnlyEffects(counts, streams: 1, stops: 0)
+  }
+
+  /// 等待间隔内快速关闭并重展多次，取消旧等待任务的 finally 不能永久阻止新查询。
+  func testNativeAgentProcessingRapidReopenKeepsPolling() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证快速重展轮询", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await releaseAgentFixturePhase("processing-check")
+    for _ in 0..<3 {
+      let status = app.staticTexts["native-agent-processing-status"]
+      let running = XCTNSPredicateExpectation(
+        predicate: NSPredicate(format: "label == %@", "后台任务仍在运行。"), object: status)
+      XCTAssertEqual(XCTWaiter.wait(for: [running], timeout: 8), .completed)
+      let before = try await stats()["a"]?["agent-processing-recovery-read"] ?? 0
+      tap(app.buttons["native-agent-sheet-close"], app: app)
+      try await openAgentConversation(app)
+      for _ in 0..<60 {
+        if try await stats()["a"]?["agent-processing-recovery-read"] ?? 0 > before { break }
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      let after = try await stats()["a"]?["agent-processing-recovery-read"] ?? 0
+      XCTAssertGreaterThan(after, before)
+      XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    }
+    try await releaseAgentFixturePhase("processing-done")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 12))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    try await assertAgentProcessingReadOnlyEffects(stats(), streams: 1, stops: 0)
+  }
+
+  /// 旧 quiet GET 跨新主流完成后迟到，必须由内容代次拒绝，再读新权威。
+  func testNativeAgentStaleProcessingGETCannotReplaceNewReply() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof-stale")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("产生旧状态读取", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await sendAgentFixtureText("新的主请求", app: app)
+    XCTAssertTrue(app.staticTexts["新的请求已完成"].waitForExistence(timeout: 8))
+    try await releaseAgentFixturePhase("processing-check")
+    try await waitForAgentFixtureCount("agent-processing-retry-waiting")
+    XCTAssertTrue(app.staticTexts["新的请求已完成"].exists)
+    XCTAssertFalse(app.staticTexts["过期状态快照不能覆盖新回复"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("processing-retry")
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["新的请求已完成"].exists)
+    XCTAssertFalse(app.staticTexts["过期状态快照不能覆盖新回复"].exists)
+    try await assertAgentProcessingReadOnlyEffects(stats(), streams: 2, stops: 0)
+  }
+
+  /// 从实际目录按钮切换会话，不直接构造 Store 私有代次。
+  private func selectAgentFixtureSession(_ session: String, app: XCUIApplication) async throws {
+    tap(app.buttons["native-agent-sessions"], app: app)
+    let entry = app.buttons["native-agent-session-\(session)"]
+    XCTAssertTrue(entry.waitForExistence(timeout: 8))
+    tap(entry, app: app)
+  }
+
+  /// canonical 详情携带 client_session_id 证明时，仍须拦住该客户端会话尚在途的停止。
+  func testNativeAgentCanonicalAliasCannotBypassPendingStop() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-true-stop-alias")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证已证明别名停止", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    tap(app.buttons["native-agent-stop"], app: app)
+    try await waitForAgentFixtureCount("agent-processing-stop-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await selectAgentFixtureSession("sess-2", app: app)
+    try await selectAgentFixtureSession("sess-canonical", app: app)
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await releaseAgentFixturePhase("processing-check")
+    try await sendAgentFixtureText("停止期间禁止经别名发送", app: app)
+    XCTAssertTrue(app.staticTexts["正在停止后台任务，请稍后发送。"].waitForExistence(timeout: 8))
+    let pending = try await stats()
+    XCTAssertEqual(pending["a"]?["POST api/v1/message/agent/stream"], 1)
+    let input = app.textFields["native-agent-input"]
+    XCTAssertEqual(input.value as? String, "停止期间禁止经别名发送")
+    // 清空被正确拒绝而保留的草稿后，主输入控件才显示停止/发送切换的真实状态。
+    replacePlainText(input, with: "", app: app)
+    dismissKeyboard(app)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("processing-stop")
+    try await releaseAgentFixturePhase("processing-done")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 12))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    let counts = try await stats()
+    try await assertAgentProcessingReadOnlyEffects(counts, streams: 1, stops: 1)
+  }
+
+  /// 回调提交期间旧 quiet GET 不得替换选择或续流正文，续流结束后再读独立权威。
+  func testNativeAgentProcessingGETCannotReplacePendingCallback() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof-callback")
+    defer { app.terminate() }
+    let choice = try await openAgentFixtureChoice(app)
+    try await sendAgentFixtureText("验证后台查询与选择并发", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    reveal(choice, app: app)
+    tap(choice, app: app)
+    try await waitForAgentFixtureCount("agent-callback-waiting")
+    try await releaseAgentFixturePhase("processing-check")
+    try await waitForAgentFixtureCount("agent-processing-check-released")
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+    XCTAssertFalse(app.staticTexts["已选择：合成选项"].exists)
+    let pending = try await stats()
+    XCTAssertEqual(pending["a"]?["agent-processing-recovery-read"], 1)
+    try await releaseAgentFixturePhase("callback")
+    try await waitForAgentFixtureCount("agent-followup-selection-complete")
+    try await waitForAgentFixtureCount("agent-processing-retry-waiting")
+    let reply = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已收到「合成后续命令」"))
+      .firstMatch
+    XCTAssertTrue(reply.waitForExistence(timeout: 8))
+    XCTAssertTrue(app.staticTexts["已选择：合成选项"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("processing-retry")
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 10))
+    XCTAssertTrue(reply.exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/callback"], 1)
+    for key in [
+      "agent-followup-echo-false", "agent-followup-original-m2",
+      "agent-followup-session-sess-1", "agent-followup-selection-complete",
+    ] {
+      XCTAssertEqual(counts["a"]?[key], 1, key)
+    }
+    XCTAssertEqual(counts["a"]?["agent-callback-timeout"] ?? 0, 0)
+    try await assertAgentProcessingReadOnlyEffects(counts, streams: 2, stops: 0)
+  }
+
+  /// 手动同会话读取优先于在途 quiet GET；旧 false 不能覆盖较新的 true 历史。
+  func testNativeAgentProcessingGETCannotReplaceManualHistory() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof-manual")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证手动刷新优先", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await selectAgentFixtureSession("sess-1", app: app)
+    try await waitForAgentFixtureCount("agent-processing-retry-waiting")
+    try await releaseAgentFixturePhase("processing-retry")
+    XCTAssertTrue(app.staticTexts["手动读取仍在运行"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("processing-check")
+    try await waitForAgentFixtureCount("agent-processing-final-waiting")
+    XCTAssertTrue(app.staticTexts["手动读取仍在运行"].exists)
+    XCTAssertFalse(app.staticTexts["旧quiet状态快照不能覆盖手动读取"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("processing-final")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["旧quiet状态快照不能覆盖手动读取"].exists)
+    try await assertAgentProcessingReadOnlyEffects(stats(), streams: 1, stops: 0)
+  }
+
+  /// processing=true 的安全非空快照可展示中间结果，仍须等待 false 才解除后台忙碌。
+  func testNativeAgentProcessingTrueHistoryShowsIntermediateResult() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof-nonempty")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证后台中间结果", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await releaseAgentFixturePhase("processing-check")
+    XCTAssertTrue(app.staticTexts["后台已保存的中间结果"].waitForExistence(timeout: 8))
+    XCTAssertEqual(app.staticTexts["native-agent-processing-status"].label, "后台任务仍在运行。")
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    XCTAssertTrue(app.staticTexts["智能助手连接中断，请重新打开会话记录。"].exists)
+    capture("native-agent-processing-intermediate-result")
+    try await releaseAgentFixturePhase("processing-done")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 12))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["native-agent-processing-status"].exists)
+    try await assertAgentProcessingReadOnlyEffects(stats(), streams: 1, stops: 0)
+  }
+
+  /// 真实退出后用同值合成令牌重新登录；取消或迟到返回的旧认证 GET 均不能写入新 Store。
+  func testNativeAgentProcessingGETCannotCrossReauthentication() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof-auth")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("验证重新认证隔离", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    tap(app.buttons["native-agent-sheet-close"], app: app)
+    openSettingsHub(app: app)
+    tap(app.buttons["native-v2-logout"], app: app)
+    let confirm = app.alerts["退出登录"].buttons["退出登录"]
+    XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+    confirm.tap()
+    let username = app.textFields["native-v2-username"]
+    XCTAssertTrue(username.waitForExistence(timeout: 10))
+    replacePlainText(username, with: "native-a", app: app)
+    let password = app.secureTextFields["native-v2-password"]
+    focusTextField(password, app: app)
+    password.typeText("fixture-a123")
+    dismissKeyboard(app)
+    tap(app.buttons["native-v2-login"], app: app)
+    XCTAssertTrue(tabButton("发现", app: app).waitForExistence(timeout: 15))
+    try await openAgentConversation(app)
+    XCTAssertTrue(app.staticTexts["新认证会话独立历史"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("processing-check")
+    try await waitForAgentFixtureCount("agent-processing-check-released")
+    var delivered = 0
+    var disconnected = 0
+    for _ in 0..<100 {
+      let counts = try await stats()["a"] ?? [:]
+      delivered = counts["agent-processing-auth-response-written"] ?? 0
+      disconnected = counts["agent-processing-auth-response-disconnected"] ?? 0
+      if delivered + disconnected > 0 { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    // 登出会使旧 APIClient.invalidateAndCancel；服务端应明确观察到完整响应写出或旧连接撤销。
+    XCTAssertEqual(delivered + disconnected, 1)
+    // 服务端已确认旧响应成功写入仍在途的 socket；给 MainActor 消费一个短调度窗口后检查新认证。
+    try await Task.sleep(for: .milliseconds(500))
+    XCTAssertTrue(app.staticTexts["新认证会话独立历史"].exists)
+    XCTAssertFalse(app.staticTexts["旧认证状态快照不能覆盖新会话"].exists)
+    XCTAssertFalse(app.staticTexts["native-agent-processing-status"].exists)
+    XCTAssertFalse(app.buttons["native-agent-stop"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["agent-processing-auth-login"], 2)
+    XCTAssertEqual(counts["a"]?["agent-processing-recovery-read"], 1)
+    XCTAssertEqual(counts["a"]?["agent-processing-auth-response-written"] ?? 0, delivered)
+    XCTAssertEqual(counts["a"]?["agent-processing-auth-response-disconnected"] ?? 0, disconnected)
+    try await assertAgentProcessingReadOnlyEffects(counts, streams: 1, stops: 0)
+  }
+
+  /// 第一条流断开而另一条流仍开放时不查询历史，第二条流完成后才确认后台状态。
+  func testNativeAgentProcessingWaitsForAllParallelStreams() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof-parallel")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("先发起第一条任务", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await sendAgentFixtureText("再发起并行任务", app: app)
+    try await waitForAgentFixtureCount("agent-parallel-waiting")
+    XCTAssertTrue(app.staticTexts["并行流前段"].waitForExistence(timeout: 8))
+    try await releaseAgentFixturePhase("main")
+    XCTAssertTrue(app.staticTexts["智能助手连接中断，请重新打开会话记录。"].waitForExistence(timeout: 8))
+    let open = try await stats()
+    XCTAssertEqual(open["a"]?["agent-processing-recovery-read"] ?? 0, 0)
+    XCTAssertTrue(app.staticTexts["并行流前段"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("parallel")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    XCTAssertTrue(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "并行流后段"))
+        .firstMatch.waitForExistence(timeout: 8))
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("processing-check")
+    let status = app.staticTexts["native-agent-processing-status"]
+    let running = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "label == %@", "后台任务仍在运行。"), object: status)
+    XCTAssertEqual(XCTWaiter.wait(for: [running], timeout: 8), .completed)
+    try await releaseAgentFixturePhase("processing-done")
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 12))
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+    XCTAssertTrue(app.staticTexts["并行流前段并行流后段"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["agent-parallel-timeout"] ?? 0, 0)
+    try await assertAgentProcessingReadOnlyEffects(counts, streams: 2, stops: 0)
+  }
+
+  /// start 后合法 ACK done 只结束追问，后台恢复需求仍须新的权威 GET。
+  func testNativeAgentProcessingExplicitAckDoneKeepsRecovery() async throws {
+    try await verifyAgentProcessingAck(variant: "explicit-done")
+  }
+
+  /// start 后合法 ACK error 只报告追问失败，不能解除后台恢复需求。
+  func testNativeAgentProcessingExplicitAckErrorKeepsRecovery() async throws {
+    try await verifyAgentProcessingAck(variant: "explicit-error")
+  }
+
+  /// 没有 start 的直接 ACK done 也不能把待确认后台状态清为空闲。
+  func testNativeAgentProcessingDirectAckDoneKeepsRecovery() async throws {
+    try await verifyAgentProcessingAck(variant: "direct-done")
+  }
+
+  /// 没有 start 的直接 ACK error 后仍须确认原后台任务。
+  func testNativeAgentProcessingDirectAckErrorKeepsRecovery() async throws {
+    try await verifyAgentProcessingAck(variant: "direct-error")
+  }
+
+  /// 真实 steering 响应在终态前扣住，旧 GET 被拒绝，终态后新的 false 才能结束恢复。
+  private func verifyAgentProcessingAck(variant: String) async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "agent-processing-false-eof-ack-\(variant)")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("先产生后台恢复需求", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    try await releaseAgentFixturePhase("main")
+    try await waitForAgentFixtureCount("agent-processing-check-waiting")
+    try await sendAgentFixtureText("恢复期间补充要求", app: app)
+    try await waitForAgentFixtureCount("agent-ack-waiting")
+    try await releaseAgentFixturePhase("processing-check")
+    try await waitForAgentFixtureCount("agent-processing-check-released")
+    try await Task.sleep(for: .milliseconds(500))
+    let pending = try await stats()
+    XCTAssertEqual(pending["a"]?["agent-processing-recovery-read"], 1)
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("ack")
+    try await waitForAgentFixtureCount("agent-processing-retry-waiting")
+    XCTAssertEqual(app.staticTexts["native-agent-processing-status"].label, "正在确认后台任务状态。")
+    XCTAssertTrue(app.staticTexts["断流前保留正文"].exists)
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    if variant.hasSuffix("-error") {
+      let error = app.staticTexts.matching(
+        NSPredicate(format: "label CONTAINS %@", "合成补充指令未被接受，后台状态仍需确认。")
+      )
+      .firstMatch
+      XCTAssertTrue(error.waitForExistence(timeout: 5))
+    }
+    try await releaseAgentFixturePhase("processing-retry")
+    XCTAssertTrue(app.staticTexts["后台任务已完成并保存结果"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.buttons["native-agent-stop"].waitForNonExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["native-agent-processing-status"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["agent-ack-terminal-sent"], 1)
+    XCTAssertEqual(counts["a"]?["agent-ack-timeout"] ?? 0, 0)
+    try await assertAgentProcessingReadOnlyEffects(counts, streams: 2, stops: 0)
+  }
+
+  /// 集中断言恢复只读，不重放业务 POST、写 display 或自动停止。
+  private func assertAgentProcessingReadOnlyEffects(
+    _ counts: [String: [String: Int]], streams: Int, stops: Int
+  ) async throws {
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], streams)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/sessions/sess-1/stop"] ?? 0, stops)
+    XCTAssertFalse((counts["a"] ?? [:]).keys.contains { $0.hasPrefix("PUT api/v1/message/agent/") })
+    XCTAssertFalse((counts["a"] ?? [:]).keys.contains { $0.contains("/display") })
+    for key in [
+      "agent-main-timeout", "agent-processing-check-timeout", "agent-processing-stop-timeout",
+      "agent-processing-retry-timeout", "agent-processing-final-timeout",
+    ] {
+      XCTAssertEqual(counts["a"]?[key] ?? 0, 0, key)
+    }
+    XCTAssertEqual(counts["unexpected"], [:])
+    XCTAssertEqual(XCUIApplication().webViews.count, 0)
+  }
+
+  /// 显式 ACK start 和 done 仅结束补充请求，主流仍能应用补充并完成。
+  func testNativeAgentExplicitAckDoneKeepsMainOpen() async throws {
+    try await verifyExplicitAgentAck(mode: "agent-steering-ack-explicit-done")
+  }
+
+  /// 显式 ACK error 准确显示补充失败，不能误报身份恢复或终止主任务。
+  func testNativeAgentExplicitAckErrorKeepsMainOpen() async throws {
+    try await verifyExplicitAgentAck(mode: "agent-steering-ack-explicit-error")
+  }
+
+  /// 首帧直接显式 ACK done 不创建空助手，也不能因缺少 start 拒绝终态。
+  func testNativeAgentDirectExplicitAckDoneKeepsMainOpen() async throws {
+    try await verifyExplicitAgentAck(mode: "agent-steering-ack-direct-done")
+  }
+
+  /// 首帧直接显式 ACK error 只反馈当前补充错误，保持并行主流可继续。
+  func testNativeAgentDirectExplicitAckErrorKeepsMainOpen() async throws {
+    try await verifyExplicitAgentAck(mode: "agent-steering-ack-direct-error")
+  }
+
+  /// 经实际 Store、URLSession 和原生页面验证 ACK 终态及随后主流，保留省略 ID 的独立旧用例。
+  private func verifyExplicitAgentAck(mode: String) async throws {
+    let app = try await signInToNativeBusiness(mode: mode)
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("开始任务", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    XCTAssertTrue(app.staticTexts["主流前段"].waitForExistence(timeout: 8))
+    let sessionsBeforeAck = try await stats()["a"]?["GET api/v1/message/agent/sessions"] ?? 0
+    try await sendAgentFixtureText("实时补充", app: app)
+    try await waitForAgentFixtureCount("agent-ack-terminal-sent")
+    try await waitForAgentFixtureCount("agent-ack-waiting")
+    // ACK 的 HTTP 尾和运输哨兵仍被扣住；只有消费显式终态后的 Store 才会重新读目录。
+    try await waitForAgentFixtureValue(
+      "GET api/v1/message/agent/sessions", equals: sessionsBeforeAck + 1)
+    let held = try await stats()
+    XCTAssertEqual(held["a"]?["agent-ack-released"] ?? 0, 0)
+    XCTAssertEqual(held["a"]?["agent-ack-timeout"] ?? 0, 0)
+    let isError = mode.hasSuffix("-error")
+    if isError {
+      XCTAssertTrue(
+        app.staticTexts["合成补充指令未被接受，主任务继续。"].waitForExistence(timeout: 8))
+    } else if mode == "agent-steering-ack-explicit-done" {
+      XCTAssertTrue(
+        app.staticTexts["已将追问补充传达给正在执行的智能助手。"].waitForExistence(timeout: 8))
+    }
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    XCTAssertFalse(
+      app.descendants(matching: .any)["native-agent-message-assistant-server-2"].exists)
+    try await releaseAgentFixturePhase("ack")
+    try await releaseAgentFixturePhase("main")
+    let tail = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "主流后段"))
+      .firstMatch
+    XCTAssertTrue(tail.waitForExistence(timeout: 8))
+    let stopped = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "exists == false"), object: app.buttons["native-agent-stop"])
+    XCTAssertEqual(XCTWaiter.wait(for: [stopped], timeout: 8), .completed)
+    XCTAssertFalse(app.staticTexts["会话消息已变化，请重新打开会话记录。"].exists)
+    XCTAssertFalse(app.staticTexts["智能助手连接中断，请重新打开会话记录。"].exists)
+    XCTAssertFalse(app.staticTexts["会话消息读取失败，请重新打开会话记录。"].exists)
+    XCTAssertFalse(
+      app.descendants(matching: .any)["native-agent-message-assistant-server-2"].exists)
+    if isError {
+      XCTAssertTrue(app.staticTexts["合成补充指令未被接受，主任务继续。"].exists)
+    }
+    if mode == "agent-steering-ack-explicit-done" {
+      XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "实时补充")).count, 1)
+      XCTAssertTrue(
+        app.descendants(matching: .any)["native-agent-message-assistant-continuation"].exists)
+    }
+    XCTAssertEqual(app.webViews.count, 0)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 2)
+    XCTAssertEqual(counts["a"]?["agent-ack-terminal-sent"], 1)
+    XCTAssertEqual(counts["a"]?["agent-main-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["agent-ack-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/sessions/sess-1/stop"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 服务端未接受排队而返回完整流时，新旧主请求均消费到底，先结束的新请求不取消旧流尾段。
+  func testNativeAgentSteeringFallbackConsumesBothMainStreams() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-steering-fallback")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("开始任务", app: app)
+    try await waitForAgentFixtureCount("agent-main-waiting")
+    XCTAssertTrue(app.staticTexts["主流前段"].waitForExistence(timeout: 8))
+    try await sendAgentFixtureText("实时补充", app: app)
+    XCTAssertTrue(app.staticTexts["回退完整回复"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["native-agent-stop"].exists)
+    try await releaseAgentFixturePhase("main")
+    XCTAssertTrue(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "主流后段"))
+        .firstMatch.waitForExistence(timeout: 8))
+    XCTAssertTrue(app.staticTexts["回退完整回复"].exists)
+    XCTAssertTrue(app.descendants(matching: .any)["native-agent-message-assistant-server-1"].exists)
+    XCTAssertTrue(app.descendants(matching: .any)["native-agent-message-assistant-server-2"].exists)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 2)
+    XCTAssertEqual(counts["a"]?["agent-main-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 敏感交付独立于普通正文，离页清空；关闭期间迟到的敏感帧不重现，普通流仍继续。
+  func testNativeAgentProtectedDeliveryClearsOnDismissalAndRejectsLateSecret() async throws {
+    let app = try await signInToNativeBusiness(mode: "agent-protected")
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+    try await sendAgentFixtureText("查看合成结果", app: app)
+    try await waitForAgentFixtureCount("agent-protected-waiting")
+    XCTAssertTrue(app.staticTexts["合成敏感凭据"].waitForExistence(timeout: 8))
+    XCTAssertTrue(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "普通正文前段普通正文后段"))
+        .firstMatch.exists)
+    XCTAssertFalse(app.buttons["复制"].exists)
+    let close = app.buttons["native-agent-sheet-close"]
+    XCTAssertTrue(close.exists)
+    tap(close, app: app)
+    try await releaseAgentFixturePhase("protected")
+    try await waitForAgentFixtureCount("agent-protected-released")
+    try await openAgentConversation(app)
+    XCTAssertTrue(
+      app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "普通正文尾段"))
+        .firstMatch.waitForExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["合成敏感凭据"].exists)
+    XCTAssertFalse(app.staticTexts["迟到合成敏感凭据"].exists)
+    XCTAssertEqual(
+      app.descendants(matching: .any).matching(
+        NSPredicate(format: "identifier BEGINSWITH %@", "native-agent-protected-")
+      ).count, 0)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/message/agent/stream"], 1)
+    XCTAssertEqual(counts["a"]?["agent-protected-timeout"] ?? 0, 0)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 等待真实历史卡片恢复后返回可点击按钮，避免把未加载的初始消息误当失败。
+  private func openAgentFixtureChoice(_ app: XCUIApplication) async throws -> XCUIElement {
+    try await openAgentConversation(app)
+    let choice = app.buttons.matching(
+      NSPredicate(format: "identifier BEGINSWITH %@", "native-agent-choice-agent-choice-fixture-")
+    ).firstMatch
+    XCTAssertTrue(choice.waitForExistence(timeout: 10))
+    return choice
+  }
+
+  /// 从实际输入控件提交消息，空草稿时的停止按钮不会被当作发送按钮点击。
+  private func sendAgentFixtureText(_ value: String, app: XCUIApplication) async throws {
+    let input = app.textFields["native-agent-input"]
+    XCTAssertTrue(input.waitForExistence(timeout: 8))
+    focusTextField(input, app: app)
+    input.typeText(value)
+    tap(app.buttons["native-agent-send"], app: app)
+    dismissKeyboard(app)
+  }
+
+  /// 控制端只释放单个网络阶段，不改变运行模式或替客户端创建任何消息。
+  private func releaseAgentFixturePhase(_ phase: String) async throws {
+    var request = URLRequest(url: URL(string: base + "__native/agent/release")!)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONSerialization.data(withJSONObject: ["profile": "a", "phase": phase])
+    let (_, response) = try await URLSession.shared.data(for: request)
+    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+  }
+
+  /// 以实际请求次数等待第二条并发流，不依赖固定延时推测任务是否已发出。
+  private func waitForAgentFixtureValue(_ key: String, equals expected: Int) async throws {
+    for _ in 0..<50 {
+      if try await stats()["a"]?[key] ?? 0 == expected { return }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTFail("Agent 夹具计数未达到预期：\(key) = \(expected)")
+  }
+
+  /// 助手休眠后有一部分贴到屏幕外；只点击实际可见热区，不依赖屏幕外的按钮中心。
+  private func openAgentConversation(_ app: XCUIApplication) async throws {
+    let petIDs = [
+      "native-agent-plugin-pet-renderer", "native-agent-plugin-pet-stage",
+      "native-agent-floating-mascot",
+    ]
+    let scroll = app.scrollViews["native-agent-scroll"]
+    for _ in 0..<30 {
+      _ = dismissSystemPasswordSavePromptIfPresent(app)
+      if scroll.exists { return }
+      for id in petIDs {
+        let pet = app.buttons[id]
+        guard pet.exists else { continue }
+        let visible = pet.frame.intersection(app.frame)
+        guard !visible.isNull, visible.width > 4, visible.height > 4 else { continue }
+        if pet.isHittable {
+          pet.tap()
+        } else {
+          app.coordinate(withNormalizedOffset: .zero).withOffset(
+            CGVector(dx: visible.midX - app.frame.minX, dy: visible.midY - app.frame.minY)
+          ).tap()
+        }
+        if scroll.waitForExistence(timeout: 3) { return }
+      }
+      try await Task.sleep(for: .milliseconds(200))
+    }
+    XCTFail("助手入口未能打开对话面板")
+  }
+
+  /// 等待夹具的实际请求屏障，避免依赖主机速度制造启动竞态。
+  private func waitForAgentFixtureCount(_ key: String) async throws {
+    for _ in 0..<50 {
+      if try await stats()["a"]?[key] ?? 0 > 0 { return }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTFail("Agent 夹具请求未到达屏障：\(key)")
   }
 
   /// 从真实首页取图，媒体库主图、封面组、最新入库和继续观看均保留 Cookie 代理要求。
@@ -2105,6 +4195,96 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertGreaterThan(after["a"]?["GET api/v1/mediaserver/browse"] ?? 0, before)
     XCTAssertEqual(after["unexpected"], [:])
     XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 从真实登录和插件页验证图片按钮、富文本、轮播、表格与图片代理，不触发外部服务。
+  func testNativePluginDashboardImages() async throws {
+    let app = try await signInToNativeBusiness(mode: "plugin-images")
+    defer { app.terminate() }
+    openOverflowItem("native-overflow-plugin-market", app: app)
+    let plugin = app.descendants(matching: .any)["native-installed-card-DemoPlugin"].firstMatch
+    XCTAssertTrue(plugin.waitForExistence(timeout: 12))
+    tap(plugin, app: app)
+    let logo = app.descendants(matching: .any)["native-plugin-image-阿里云"].firstMatch
+    XCTAssertTrue(logo.waitForExistence(timeout: 10))
+    XCTAssertEqual(logo.frame.width, 120, accuracy: 1)
+    XCTAssertEqual(logo.frame.height, 33, accuracy: 1)
+    try await assertPluginImagePixels(logo)
+    XCTAssertFalse(app.staticTexts["在新标签页打开插件详情"].exists)
+    let link = app.descendants(matching: .any)["native-plugin-image-链接图片"].firstMatch
+    XCTAssertTrue(link.waitForExistence(timeout: 10))
+    try await assertPluginImagePixels(link)
+    XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "富文本说明")).count, 1)
+    capture("native-plugin-images-buttons-links")
+
+    let first = app.descendants(matching: .any)["native-plugin-image-轮播一"].firstMatch
+    reveal(first, app: app)
+    // SwiftUI 无障碍返回 contain 后的可见图像边界，宽幅 PNG 在 280×80 容器内约高 77 点。
+    XCTAssertEqual(first.frame.width, 280, accuracy: 1)
+    XCTAssertEqual(first.frame.height, min(80, first.frame.width * 33 / 120), accuracy: 1)
+    first.swipeLeft()
+    let second = app.descendants(matching: .any)["native-plugin-image-轮播二"].firstMatch
+    XCTAssertTrue(second.waitForExistence(timeout: 10))
+    XCTAssertEqual(second.frame.width, 280, accuracy: 1)
+    XCTAssertEqual(second.frame.height, min(80, second.frame.width * 33 / 120), accuracy: 1)
+    try await assertPluginImagePixels(second)
+    capture("native-plugin-images-carousel")
+
+    let tableImage = app.descendants(matching: .any)["native-plugin-image-表格图片"].firstMatch
+    reveal(tableImage, app: app)
+    try await assertPluginImagePixels(tableImage)
+    XCTAssertEqual(app.staticTexts["名称"].frame.minX, app.staticTexts["图片行"].frame.minX, accuracy: 1)
+    XCTAssertEqual(app.staticTexts["名称"].frame.minX, app.staticTexts["文字行"].frame.minX, accuracy: 1)
+    let actionImage = app.descendants(matching: .any)["native-plugin-image-动作图片"].firstMatch
+    reveal(actionImage, app: app)
+    let before = try await stats()
+    XCTAssertNil(before["a"]?["GET api/v1/plugin/reset/DemoPlugin"])
+    tap(actionImage, app: app)
+    try await Task.sleep(for: .milliseconds(500))
+    let after = try await stats()
+    XCTAssertEqual(after["a"]?["GET api/v1/plugin/reset/DemoPlugin"], 1)
+    XCTAssertGreaterThan(after["a"]?["image-served"] ?? 0, 0)
+    XCTAssertNil(after["a"]?["image-auth-rejected"])
+    XCTAssertEqual(after["unexpected"], [:])
+    XCTAssertEqual(app.webViews.count, 0)
+    capture("native-plugin-images-table-action")
+  }
+
+  /// 检查实际截图中的橙色与白色条纹，失败占位或透明背景无法通过。
+  private func assertPluginImagePixels(_ element: XCUIElement) async throws {
+    for _ in 0..<30 {
+      let image = element.screenshot().image
+      if let cgImage = image.cgImage {
+        var pixels = [UInt8](repeating: 0, count: 64 * 18 * 4)
+        let found = pixels.withUnsafeMutableBytes { buffer -> Bool in
+          guard
+            let context = CGContext(
+              data: buffer.baseAddress, width: 64, height: 18, bitsPerComponent: 8,
+              bytesPerRow: 64 * 4,
+              space: CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+          else { return false }
+          context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 64, height: 18))
+          let values = buffer.bindMemory(to: UInt8.self)
+          var orange = 0
+          var white = 0
+          for index in stride(from: 0, to: values.count, by: 4) {
+            if values[index] > 220 && values[index + 1] > 60 && values[index + 1] < 170
+              && values[index + 2] < 60
+            {
+              orange += 1
+            }
+            if values[index] > 220 && values[index + 1] > 220 && values[index + 2] > 220 {
+              white += 1
+            }
+          }
+          return orange > 20 && white > 20
+        }
+        if found { return }
+      }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTFail("插件图片未呈现合成 PNG 的实际像素")
   }
 
   /// 从真实插件页读取 GIF/APNG/WebP 像素变化，离开并返回后保持播放且不重复请求。
@@ -2235,17 +4415,94 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
-  /// P5.5：验证纯原生工作流节点画布、添加节点、参数编辑与单次保存，及社区工作流分享复用，零 WebView。
+  /// 基本信息必须先读取完整详情；版本冲突保留草稿，成功补丁不发送图或运行状态。
+  func testNativeWorkflowBasicEditorRequiresDetailAndPreservesConflictDraft() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-workflows", viaTab: "发现", app: app)
+    let card = app.descendants(matching: .any)["native-workflow-card-31"].firstMatch
+    XCTAssertTrue(card.waitForExistence(timeout: 10))
+    try await configure("a", mode: "workflow-incomplete")
+    card.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.3)).press(forDuration: 1.1)
+    tap(app.buttons["编辑工作流"], app: app)
+    let retry = app.buttons["native-workflow-editor-retry"]
+    XCTAssertTrue(retry.waitForExistence(timeout: 10))
+    let save = app.buttons["native-workflow-editor-save"]
+    XCTAssertFalse(save.isEnabled)
+    XCTAssertFalse(app.textFields["native-workflow-editor-description"].isEnabled)
+    let initialWrites = try await workflowWriteSnapshot()
+    XCTAssertTrue(initialWrites.isEmpty)
+    try await configure("a", mode: "workflow-duplicate")
+    tap(retry, app: app)
+    XCTAssertTrue(retry.waitForExistence(timeout: 10))
+    XCTAssertFalse(save.isEnabled)
+    try await configure("a", mode: "ready")
+    tap(retry, app: app)
+    let description = app.textFields["native-workflow-editor-description"]
+    XCTAssertTrue(description.waitForExistence(timeout: 10))
+    let enabled = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "enabled == true"), object: description)
+    XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 10), .completed)
+    replacePlainText(description, with: "合成编辑草稿", app: app)
+    dismissKeyboard(app)
+    try await configure("a", mode: "workflow-conflict")
+    tap(save, app: app)
+    let error = app.descendants(matching: .any)["native-workflow-editor-error"].firstMatch
+    XCTAssertTrue(error.waitForExistence(timeout: 10))
+    XCTAssertTrue(error.label.contains("草稿已保留"))
+    XCTAssertEqual(description.value as? String, "合成编辑草稿")
+    XCTAssertTrue(save.exists)
+    try await configure("a", mode: "ready")
+    tap(save, app: app)
+    try await waitForWorkflowWrites(2)
+    XCTAssertTrue(
+      app.descendants(matching: .any)["native-workflows-feedback"].firstMatch.waitForExistence(
+        timeout: 10))
+    let writes = try await workflowWriteSnapshot()
+    XCTAssertEqual(writes.count, 2)
+    for write in writes {
+      XCTAssertEqual(
+        write["payload_keys"] as? [String], ["description", "expected_definition_revision"])
+      XCTAssertEqual(write["expected_definition_revision"] as? Int, 0)
+    }
+    card.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.3)).press(forDuration: 1.1)
+    tap(app.buttons["编辑工作流"], app: app)
+    XCTAssertTrue(description.waitForExistence(timeout: 10))
+    let reloaded = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "value == %@", "合成编辑草稿"), object: description)
+    XCTAssertEqual(XCTWaiter.wait(for: [reloaded], timeout: 10), .completed)
+    XCTAssertEqual(description.value as? String, "合成编辑草稿")
+  }
+
+  /// 完整详情门禁、CAS 冲突草稿、连续保存版本推进与社区复用均走真实原生页面。
   func testNativeWorkflowCanvasEditSaveAndCommunityFork() async throws {
+    continueAfterFailure = false
     let app = try await signInToNativeBusiness()
     defer { app.terminate() }
 
     openOverflowItem("native-workspace-workflows", viaTab: "发现", app: app)
     XCTAssertTrue(app.scrollViews["native-workflows-scroll"].waitForExistence(timeout: 10))
 
-    let canvasBtn = app.buttons["native-workflow-canvas-31"]
+    let canvasBtn = app.descendants(matching: .any)["native-workflow-card-31"].firstMatch
     XCTAssertTrue(canvasBtn.waitForExistence(timeout: 10))
-    tap(canvasBtn, app: app)
+    try await configure("a", mode: "workflow-incomplete")
+    canvasBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.3)).tap()
+    let detailRetry = app.buttons["native-workflow-canvas-retry"]
+    XCTAssertTrue(detailRetry.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-workflow-canvas-save"].isEnabled)
+    let writesBeforeEditing = try await workflowWriteSnapshot()
+    XCTAssertTrue(writesBeforeEditing.isEmpty)
+    try await configure("a", mode: "workflow-malformed")
+    detailRetry.tap()
+    XCTAssertTrue(detailRetry.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-workflow-canvas-save"].isEnabled)
+    try await configure("a", mode: "workflow-duplicate")
+    detailRetry.tap()
+    XCTAssertTrue(detailRetry.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-workflow-canvas-save"].isEnabled)
+    try await configure("a", mode: "ready")
+    detailRetry.tap()
     XCTAssertTrue(
       app.descendants(matching: .any)["native-workflow-canvas-area"].firstMatch.waitForExistence(
         timeout: 10))
@@ -2267,17 +4524,32 @@ final class NativeV2EntryTests: XCTestCase {
 
     let saveBtn = app.buttons["native-workflow-canvas-save"]
     XCTAssertTrue(saveBtn.waitForExistence(timeout: 8))
+    try await configure("a", mode: "workflow-conflict")
     saveBtn.tap()
     XCTAssertTrue(
       app.descendants(matching: .any)["native-workflow-canvas-feedback"].firstMatch
         .waitForExistence(timeout: 10))
+    XCTAssertTrue(
+      app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "草稿已保留"))
+        .firstMatch.waitForExistence(timeout: 5))
+    try await configure("a", mode: "ready")
+    saveBtn.tap()
+    try await waitForWorkflowWrites(2)
+    XCTAssertTrue(
+      app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "工作流节点与连线已保存"))
+        .firstMatch.waitForExistence(timeout: 10))
+    saveBtn.tap()
+    try await waitForWorkflowWrites(3)
+    XCTAssertTrue(
+      app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "工作流节点与连线已保存"))
+        .firstMatch.waitForExistence(timeout: 10))
     XCTAssertEqual(app.webViews.count, 0)
 
     app.navigationBars.buttons.firstMatch.tap()
-    let sharesTab = app.buttons["native-workflow-mode-社区分享"]
+    let sharesTab = app.buttons["native-workflows-switch-mode"]
     XCTAssertTrue(sharesTab.waitForExistence(timeout: 10))
     tap(sharesTab, app: app)
-    let forkBtn = app.buttons["native-workflow-fork-901"]
+    let forkBtn = app.buttons["native-workflow-share-901"]
     XCTAssertTrue(forkBtn.waitForExistence(timeout: 10))
     tap(forkBtn, app: app)
     let confirmFork = app.alerts["复用工作流"].buttons["确认复用"]
@@ -2289,12 +4561,590 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(app.webViews.count, 0)
 
     let counts = try await stats()
-    XCTAssertEqual(counts["a"]?["GET api/v1/workflow/31"], 1)
-    XCTAssertEqual(counts["a"]?["GET api/v1/workflow/actions"], 1)
-    XCTAssertEqual(counts["a"]?["PUT api/v1/workflow/31"], 1)
+    XCTAssertEqual(counts["a"]?["GET api/v1/workflow/31"], 4)
+    XCTAssertEqual(counts["a"]?["GET api/v1/workflow/actions"], 4)
+    XCTAssertEqual(counts["a"]?["PUT api/v1/workflow/31"], 3)
+    let workflowWrites = try await workflowWriteSnapshot()
+    XCTAssertEqual(
+      workflowWrites.compactMap { $0["expected_definition_revision"] as? Int }, [0, 0, 1])
+    XCTAssertEqual(workflowWrites.map { $0["state_present"] as? Bool }, [false, false, false])
+    XCTAssertEqual(workflowWrites[0]["future_policy"] as? [String: Bool], ["keep": true])
+    XCTAssertEqual(workflowWrites[0]["node_inputs"] as? [String], ["context"])
+    XCTAssertEqual(workflowWrites[0]["node_retry"] as? [String: Int], ["max_attempts": 3])
+    XCTAssertEqual(workflowWrites[0]["node_future"] as? [String: Bool], ["keep": true])
+    XCTAssertEqual(workflowWrites[0]["flow_future"] as? [String: Bool], ["keep": true])
     XCTAssertEqual(counts["a"]?["GET api/v1/workflow/shares"], 1)
     XCTAssertEqual(counts["a"]?["POST api/v1/workflow/fork"], 1)
     XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 选择音乐站点只写音乐配置，常规搜索与订阅保持原值。
+  func testNativeMusicSearchSiteScope() async throws {
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openSettingsHub(app: app)
+    tap(app.buttons["native-settings-subscribe-search"], app: app)
+    tap(app.buttons["native-settings-music-indexer-sites"], app: app)
+    tap(app.buttons["native-settings-site-3"], app: app)
+    app.navigationBars.buttons.firstMatch.tap()
+    tap(app.buttons["native-settings-subscribe-save"], app: app)
+    XCTAssertTrue(app.staticTexts["已保存订阅与搜索设置。"].waitForExistence(timeout: 10))
+    let snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(snapshot.writes.compactMap { $0["key"] as? String }, ["MusicIndexerSites"])
+    XCTAssertEqual(snapshot.values["MusicIndexerSites"] as? [Int], [3])
+  }
+
+  /// 音乐订阅选站只提交订阅键，保留音乐搜索与常规订阅配置。
+  func testNativeMusicSubscriptionSiteScope() async throws {
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openSettingsHub(app: app)
+    tap(app.buttons["native-settings-subscribe-search"], app: app)
+    tap(app.buttons["native-settings-music-rss-sites"], app: app)
+    tap(app.buttons["native-settings-site-3"], app: app)
+    app.navigationBars.buttons.firstMatch.tap()
+    tap(app.buttons["native-settings-subscribe-save"], app: app)
+    XCTAssertTrue(app.staticTexts["已保存订阅与搜索设置。"].waitForExistence(timeout: 10))
+    let snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(snapshot.writes.compactMap { $0["key"] as? String }, ["MusicRssSites"])
+    XCTAssertEqual(snapshot.values["MusicRssSites"] as? [Int], [3])
+  }
+
+  /// 管理员从订阅页打开默认规则，取消草稿后编辑单条，重开验证两条路径相互独立。
+  func testNativeSubscriptionRuleShortcutAndMusicEdit() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "music-subscription")
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-subscriptions", app: app)
+    let rules = app.buttons["native-subscriptions-default-rules"]
+    let format = app.buttons["native-subscribe-editor-audio-format"]
+    let save = app.buttons["native-subscribe-editor-save"]
+    let cancel = app.buttons["native-subscribe-editor-cancel"]
+
+    /// 走顶栏原生菜单，确认三种规则均可选。
+    func openDefaults() {
+      tap(rules, app: app)
+      let music = app.buttons["音乐默认订阅规则"]
+      XCTAssertTrue(music.waitForExistence(timeout: 6))
+      XCTAssertTrue(app.buttons["电影默认订阅规则"].exists)
+      XCTAssertTrue(app.buttons["电视剧默认订阅规则"].exists)
+      music.tap()
+      XCTAssertTrue(format.waitForExistence(timeout: 10))
+      XCTAssertTrue(format.label.contains("CUSTOM"), format.label)
+    }
+
+    /// 从订阅卡片的长按菜单重新读取单条订阅。
+    func openAlbum() {
+      let card = app.descendants(matching: .any)["native-subscribe-card-703"].firstMatch
+      XCTAssertTrue(card.waitForExistence(timeout: 10))
+      card.press(forDuration: 1.0)
+      tap(app.buttons["编辑订阅规则"], app: app)
+      XCTAssertTrue(format.waitForExistence(timeout: 10))
+      XCTAssertFalse(app.buttons["native-subscribe-editor-search-imdb"].exists)
+    }
+
+    openDefaults()
+    tap(format, app: app)
+    tap(app.buttons["APE"], app: app)
+    XCTAssertTrue(save.isEnabled)
+    tap(cancel, app: app)
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    openAlbum()
+    XCTAssertTrue(format.label.contains("WMA"), format.label)
+    tap(format, app: app)
+    tap(app.buttons["PCM"], app: app)
+    tap(save, app: app)
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    openAlbum()
+    XCTAssertTrue(format.label.contains("PCM"), format.label)
+    XCTAssertFalse(save.isEnabled)
+    capture("音乐单条订阅重开")
+    tap(cancel, app: app)
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    openDefaults()
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["PUT api/v1/subscribe/"], 1)
+    let snapshot = try await settingsWriteSnapshot()
+    XCTAssertTrue(snapshot.writes.isEmpty)
+  }
+
+  /// 通过真实菜单选择剧集组、特别篇和类别，并重开验证保存结果与集数保护。
+  func testNativeSubscriptionSeriesRules() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-subscriptions", app: app)
+    let total = app.textFields["native-subscribe-editor-total-episode"]
+    let start = app.textFields["native-subscribe-editor-start-episode"]
+    let group = app.buttons["native-subscribe-editor-episode-group"]
+    let season = app.buttons["native-subscribe-editor-season"]
+    let category = app.buttons["native-subscribe-editor-media-category"]
+    let save = app.buttons["native-subscribe-editor-save"]
+
+    /// 每次都从订阅卡片读取最新详情。
+    func openSeries() {
+      let card = app.descendants(matching: .any)["native-subscribe-card-702"].firstMatch
+      XCTAssertTrue(card.waitForExistence(timeout: 10))
+      card.press(forDuration: 1.0)
+      let edit = app.buttons["编辑订阅规则"]
+      XCTAssertTrue(edit.waitForExistence(timeout: 8))
+      edit.tap()
+      XCTAssertTrue(total.waitForExistence(timeout: 10))
+    }
+
+    /// 原生菜单弹出时直接点选目标，避免滚动关闭菜单。
+    func choose(_ field: XCUIElement, _ label: String) {
+      tap(field, app: app)
+      let button = app.buttons[label]
+      XCTAssertTrue(button.waitForExistence(timeout: 6), label)
+      button.tap()
+    }
+
+    openSeries()
+    replacePlainText(total, with: "1.5", app: app)
+    XCTAssertFalse(save.isEnabled)
+    replacePlainText(total, with: "24", app: app)
+    replacePlainText(start, with: "3", app: app)
+    XCTAssertTrue(save.isEnabled)
+    choose(group, "剧场版与正篇顺序（2 季 · 24 集）")
+    choose(season, "第 0 季（特别篇 / Specials）")
+    choose(category, "国产剧")
+    save.tap()
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    openSeries()
+    XCTAssertEqual(total.value as? String, "24")
+    XCTAssertEqual(start.value as? String, "3")
+    reveal(group, app: app)
+    XCTAssertTrue(group.label.contains("剧场版与正篇顺序"), group.label)
+    XCTAssertTrue(season.label.contains("第 0 季"), season.label)
+    XCTAssertTrue(category.label.contains("国产剧"), category.label)
+    XCTAssertFalse(save.isEnabled)
+    capture("剧集组与特别篇重开")
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["PUT api/v1/subscribe/"], 1)
+    XCTAssertEqual(counts["a"]?["GET api/v1/media/groups/111"], 2)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 在同一张订阅卡片上验证周期输入、明确清空、再次读取和默认规则隔离。
+  func testNativeSubscriptionSearchInterval() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(mode: "music-subscription")
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-subscriptions", app: app)
+    let mode = app.buttons["native-subscribe-editor-interval-mode"]
+    let field = app.textFields["native-subscribe-editor-interval-hours"]
+    let save = app.buttons["native-subscribe-editor-save"]
+
+    /// 从卡片长按进入，检查重新读回的实际表单。
+    func openAlbum() {
+      let card = app.descendants(matching: .any)["native-subscribe-card-703"].firstMatch
+      XCTAssertTrue(card.waitForExistence(timeout: 10))
+      card.press(forDuration: 1.0)
+      tap(app.buttons["编辑订阅规则"], app: app)
+      XCTAssertTrue(mode.waitForExistence(timeout: 10))
+      reveal(mode, app: app)
+    }
+
+    openAlbum()
+    XCTAssertFalse(field.exists)
+    mode.tap()
+    app.buttons["自定义小时数…"].tap()
+    XCTAssertTrue(field.waitForExistence(timeout: 5))
+    XCTAssertEqual(field.value as? String, "24")
+    for raw in ["", "0", "8761", "1.5", "-1", "1", "8760", "7"] {
+      replacePlainText(field, with: raw, app: app)
+      XCTAssertEqual(save.isEnabled, ["1", "8760", "7"].contains(raw), raw)
+    }
+    capture("订阅搜索间隔七小时")
+    save.tap()
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    openAlbum()
+    XCTAssertEqual(field.value as? String, "7")
+    mode.tap()
+    app.buttons["跟随系统设置"].firstMatch.tap()
+    XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    save.tap()
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    openAlbum()
+    XCTAssertFalse(field.exists)
+    XCTAssertFalse(save.isEnabled)
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["PUT api/v1/subscribe/"], 2)
+    let snapshot = try await settingsWriteSnapshot()
+    XCTAssertTrue(snapshot.writes.isEmpty)
+  }
+
+  /// 普通订阅成员保留列表和单条操作，不展示全局配置入口。
+  func testNativeSubscriptionRulesHiddenForMembers() async throws {
+    let app = try await signInToNativeBusiness("b")
+    defer { app.terminate() }
+    openOverflowItem("native-workspace-subscriptions", app: app)
+    XCTAssertTrue(app.scrollViews["native-subscriptions-scroll"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-subscriptions-default-rules"].exists)
+  }
+
+  /// 从设置编辑五项音频门槛，确认失败保留草稿、重新打开和显式清空均不覆盖其它配置。
+  func testNativeMusicDefaultRuleRoundTrip() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openSettingsHub(app: app)
+    tap(app.buttons["native-settings-subscribe-search"], app: app)
+    let entry = app.buttons["native-settings-default-rule-music"]
+    let save = app.buttons["native-subscribe-editor-save"]
+    let retry = app.buttons["native-subscribe-editor-retry"]
+    let key = "DefaultMusicSubscribeConfig"
+    try await configure("a", mode: "settings-malformed")
+    tap(entry, app: app)
+    XCTAssertTrue(retry.waitForExistence(timeout: 12))
+    XCTAssertFalse(save.isEnabled)
+    try await configure("a", mode: "ready")
+    tap(retry, app: app)
+
+    /// 在实际菜单中选择一项，并确认主表单显示选中的标签。
+    func choose(_ field: String, _ title: String) {
+      let button = app.buttons["native-subscribe-editor-\(field)"]
+      XCTAssertTrue(button.waitForExistence(timeout: 10))
+      tap(button, app: app)
+      let option = app.buttons[title].firstMatch
+      XCTAssertTrue(option.waitForExistence(timeout: 5))
+      option.tap()
+      XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5))
+      XCTAssertTrue(button.label.contains(title), button.label)
+    }
+
+    let format = app.buttons["native-subscribe-editor-audio-format"]
+    XCTAssertTrue(format.waitForExistence(timeout: 10))
+    XCTAssertTrue(format.label.contains("CUSTOM"), format.label)
+    let fields = [
+      ("audio-quality", "无损及以上", "全部"), ("audio-format", "AIFF", "全部"),
+      ("bitrate", "320 kbps", "不限"), ("bit-depth", "24-bit", "不限"),
+      ("sample-rate", "176.4 kHz", "不限"),
+    ]
+    for (field, selected, _) in fields { choose(field, selected) }
+    try await configure("a", mode: "settings-save-failed")
+    tap(save, app: app)
+    XCTAssertTrue(app.staticTexts["保存订阅规则失败，请稍后重试。"].waitForExistence(timeout: 10))
+    XCTAssertTrue(save.isEnabled)
+    var snapshot = try await settingsWriteSnapshot()
+    XCTAssertTrue(snapshot.writes.isEmpty)
+    try await configure("a", mode: "ready")
+    tap(save, app: app)
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    snapshot = try await settingsWriteSnapshot()
+    let saved = try XCTUnwrap(snapshot.values[key] as? [String: Any])
+    XCTAssertEqual(saved["audio_quality"] as? String, "hires|lossless")
+    XCTAssertEqual(saved["audio_format"] as? String, "AIFF")
+    XCTAssertEqual(saved["min_bitrate"] as? Int, 320000)
+    XCTAssertEqual(saved["min_bit_depth"] as? Int, 24)
+    XCTAssertEqual(saved["min_sample_rate"] as? Int, 176400)
+    tap(entry, app: app)
+    XCTAssertTrue(format.waitForExistence(timeout: 10))
+    let screenshot = XCTAttachment(screenshot: app.screenshot())
+    screenshot.name = "音乐默认订阅规则重开"
+    screenshot.lifetime = .keepAlways
+    add(screenshot)
+    for (field, selected, _) in fields {
+      let button = app.buttons["native-subscribe-editor-\(field)"]
+      XCTAssertTrue(button.label.contains(selected), button.label)
+    }
+    for (field, _, cleared) in fields { choose(field, cleared) }
+    tap(save, app: app)
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(snapshot.writes.compactMap { $0["key"] as? String }, [key, key])
+    let cleared = try XCTUnwrap(snapshot.values[key] as? [String: Any])
+    for field in [
+      "audio_quality", "audio_format", "min_bitrate", "min_bit_depth", "min_sample_rate",
+    ] {
+      XCTAssertTrue(cleared[field] is NSNull, field)
+    }
+    XCTAssertEqual(cleared["sites"] as? [Int], [3])
+    XCTAssertEqual(cleared["show_edit_dialog"] as? Int, 1)
+    XCTAssertEqual(cleared["extension"] as? [String: Bool], ["keep": true])
+  }
+
+  /// 管理页通过两个接口分别保存策略和环境值，重开后验证选项、搜索周期与开关。
+  func testNativeSubscriptionGlobalPolicy() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openSettingsHub(app: app)
+    let entry = app.buttons["native-settings-subscribe-search"]
+    let save = app.buttons["native-settings-subscribe-save"]
+    let strategy = app.buttons["native-policy-strategy"]
+    let hours = app.buttons["native-policy-hours"]
+    tap(entry, app: app)
+    XCTAssertTrue(strategy.waitForExistence(timeout: 12))
+    XCTAssertFalse(save.isEnabled)
+    XCTAssertFalse(hours.exists)
+    tap(strategy, app: app)
+    XCTAssertTrue(app.buttons["单页"].waitForExistence(timeout: 6))
+    app.buttons["单页"].tap()
+    toggle("native-policy-timed", to: true, app: app)
+    tap(hours, app: app)
+    XCTAssertTrue(app.buttons["72 小时"].waitForExistence(timeout: 6))
+    app.buttons["72 小时"].tap()
+    toggle("native-policy-names", to: true, app: app)
+    toggle("native-policy-subtitle", to: false, app: app)
+    capture("订阅策略和搜索设置")
+    try await configure("a", mode: "settings-save-failed")
+    tap(save, app: app)
+    XCTAssertTrue(app.staticTexts["保存失败，修改已保留，请再次保存。"].waitForExistence(timeout: 10))
+    XCTAssertTrue(save.isEnabled)
+    try await configure("a", mode: "ready")
+    tap(save, app: app)
+    XCTAssertTrue(app.staticTexts["已保存订阅与搜索设置。"].waitForExistence(timeout: 10))
+    XCTAssertFalse(save.isEnabled)
+    app.navigationBars.buttons.firstMatch.tap()
+    tap(entry, app: app)
+    XCTAssertTrue(strategy.waitForExistence(timeout: 12))
+    reveal(strategy, app: app)
+    XCTAssertTrue(strategy.label.contains("单页"), strategy.label)
+    XCTAssertTrue(hours.label.contains("72 小时"), hours.label)
+    XCTAssertEqual(app.switches["native-policy-names"].value as? String, "1")
+    XCTAssertEqual(app.switches["native-policy-subtitle"].value as? String, "0")
+    XCTAssertFalse(save.isEnabled)
+    let snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(snapshot.writes.compactMap { $0["key"] as? String }, ["SubscribeSearchStrategy"])
+    XCTAssertEqual(snapshot.values["SubscribeSearchStrategy"] as? String, "single_page")
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/system/env"], 4)
+    for key in [
+      "SUBSCRIBE_SEARCH", "SUBSCRIBE_SEARCH_INTERVAL", "SEARCH_MULTIPLE_NAME", "DOWNLOAD_SUBTITLE",
+    ] {
+      XCTAssertEqual(counts["a"]?["ENV " + key], 1)
+    }
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 实际打开原生编辑器，业务失败后保留草稿，核对重试回写和再次进入时的显示。
+  func testNativeDownloaderOptionsRetryAndRoundTrip() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openSettingsHub(app: app)
+    let entry = app.buttons["native-settings-downloaders"]
+    reveal(entry, app: app)
+    tap(entry, app: app)
+    let row = app.buttons["native-downloader-row-0"]
+    XCTAssertTrue(row.waitForExistence(timeout: 12))
+    tap(row, app: app)
+    let save = app.buttons["native-downloader-save"]
+    XCTAssertTrue(save.waitForExistence(timeout: 12))
+    capture("native-downloader-connection")
+    toggle("native-downloader-sequentail", to: true, app: app)
+    toggle("native-downloader-suffix", to: false, app: app)
+    let storage = app.buttons["native-downloader-storage-0"]
+    reveal(storage, app: app)
+    XCTAssertTrue(storage.isHittable)
+    capture("native-downloader-options")
+    try await configure("a", mode: "settings-save-failed")
+    tap(save, app: app)
+    let confirm = app.alerts.buttons["好"]
+    XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+    confirm.tap()
+    let failed = try await settingsWriteSnapshot()
+    XCTAssertTrue(failed.writes.isEmpty)
+    XCTAssertTrue(save.isEnabled)
+    try await configure("a", mode: "ready")
+    tap(save, app: app)
+    XCTAssertTrue(save.waitForNonExistence(timeout: 10))
+    let committed = try await settingsWriteSnapshot()
+    XCTAssertEqual(committed.writes.compactMap { $0["key"] as? String }, ["Downloaders"])
+    let rows = try XCTUnwrap(committed.values["Downloaders"] as? [[String: Any]])
+    let edited = try XCTUnwrap(rows.first)
+    let config = try XCTUnwrap(edited["config"] as? [String: Any])
+    XCTAssertEqual(config["sequentail"] as? Bool, true)
+    XCTAssertEqual(config["incomplete_files_ext"] as? Bool, false)
+    XCTAssertEqual(config["custom"] as? String, "keep")
+    XCTAssertEqual(edited["extension"] as? Int, 17)
+    XCTAssertEqual(edited["path_mapping"] as? [[String]], [["smb:/data:a", "D:/movies"]])
+    app.navigationBars.buttons.firstMatch.tap()
+    tap(entry, app: app)
+    XCTAssertTrue(row.waitForExistence(timeout: 10))
+    tap(row, app: app)
+    XCTAssertTrue(save.waitForExistence(timeout: 10))
+    let suffix = app.switches["native-downloader-suffix"]
+    reveal(suffix, app: app)
+    XCTAssertEqual(suffix.value as? String, "0")
+    XCTAssertEqual(app.switches["native-downloader-sequentail"].value as? String, "1")
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 读取失败或损坏响应均不可保存默认值，重试成功后也只写用户明确修改的字段。
+  func testNativeSettingsReadFailureNeverWritesDefaults() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    try await configure("a", mode: "settings-read-failed")
+    openSettingsHub(app: app)
+    tap(app.buttons["native-settings-subscribe-search"], app: app)
+    let retry = app.buttons["native-settings-subscribe-retry"]
+    let save = app.buttons["native-settings-subscribe-save"]
+    XCTAssertTrue(retry.waitForExistence(timeout: 12))
+    XCTAssertFalse(save.isEnabled)
+    var snapshot = try await settingsWriteSnapshot()
+    XCTAssertTrue(snapshot.writes.isEmpty)
+
+    let readsBeforeMalformed = try await stats()["a"]?["GET api/v1/system/setting/RssSites"] ?? 0
+    try await configure("a", mode: "settings-malformed")
+    tap(retry, app: app)
+    try await waitForSettingsRead(
+      "RssSites", after: readsBeforeMalformed, retry: retry)
+    XCTAssertFalse(save.isEnabled)
+    snapshot = try await settingsWriteSnapshot()
+    XCTAssertTrue(snapshot.writes.isEmpty)
+
+    try await configure("a", mode: "ready")
+    tap(retry, app: app)
+    let rss = app.buttons["native-settings-rss-sites"]
+    XCTAssertTrue(rss.waitForExistence(timeout: 12))
+    XCTAssertFalse(save.isEnabled)
+    tap(rss, app: app)
+    tap(app.buttons["native-settings-site-3"], app: app)
+    app.navigationBars.buttons.firstMatch.tap()
+    XCTAssertTrue(save.waitForExistence(timeout: 10))
+    XCTAssertTrue(save.isEnabled)
+    tap(save, app: app)
+    XCTAssertTrue(app.staticTexts["已保存订阅与搜索设置。"].waitForExistence(timeout: 10))
+    snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(snapshot.writes.compactMap { $0["key"] as? String }, ["RssSites"])
+    XCTAssertEqual(snapshot.values["RssSites"] as? [Int], [])
+
+    app.navigationBars.buttons.firstMatch.tap()
+    try await configure("a", mode: "settings-read-failed")
+    for (entry, add, retryTitle) in [
+      ("native-settings-downloaders", "新增下载器", "重试读取下载器列表"),
+      ("native-settings-mediaservers", "新增媒体服务器", "重试读取媒体服务器列表"),
+    ] {
+      reveal(app.buttons[entry], app: app)
+      tap(app.buttons[entry], app: app)
+      XCTAssertTrue(app.buttons[retryTitle].waitForExistence(timeout: 12))
+      XCTAssertFalse(app.buttons[add].isEnabled)
+      app.navigationBars.buttons.firstMatch.tap()
+    }
+    snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(snapshot.writes.compactMap { $0["key"] as? String }, ["RssSites"])
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 首项保存成功、次项业务失败后保留草稿，重试仅提交尚未成功的字段。
+  func testNativeSettingsPartialSaveKeepsDraftAndRetriesOnlyPending() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openSettingsHub(app: app)
+    tap(app.buttons["native-settings-subscribe-search"], app: app)
+    let save = app.buttons["native-settings-subscribe-save"]
+    for entry in ["native-settings-rss-sites", "native-settings-indexer-sites"] {
+      XCTAssertTrue(app.buttons[entry].waitForExistence(timeout: 12))
+      tap(app.buttons[entry], app: app)
+      tap(app.buttons["native-settings-site-3"], app: app)
+      app.navigationBars.buttons.firstMatch.tap()
+    }
+    try await configure("a", mode: "settings-partial-save-failed")
+    XCTAssertTrue(save.isEnabled)
+    tap(save, app: app)
+    XCTAssertTrue(
+      app.staticTexts["已保存 1 项，其余设置保存失败，修改已保留，请再次保存。"]
+        .waitForExistence(timeout: 10))
+    XCTAssertTrue(save.isEnabled)
+    var snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(snapshot.writes.compactMap { $0["key"] as? String }, ["RssSites"])
+    XCTAssertEqual(snapshot.values["RssSites"] as? [Int], [])
+
+    try await configure("a", mode: "ready")
+    tap(save, app: app)
+    XCTAssertTrue(app.staticTexts["已保存订阅与搜索设置。"].waitForExistence(timeout: 10))
+    XCTAssertFalse(save.isEnabled)
+    snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(
+      snapshot.writes.compactMap { $0["key"] as? String }, ["RssSites", "IndexerSites"])
+    XCTAssertEqual(snapshot.values["IndexerSites"] as? [Int], [])
+    let counts = try await stats()
+    XCTAssertEqual(counts["a"]?["POST api/v1/system/setting/RssSites"], 1)
+    XCTAssertEqual(counts["a"]?["POST api/v1/system/setting/IndexerSites"], 2)
+    XCTAssertNil(counts["a"]?["POST api/v1/system/env"])
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 媒体源读取失败禁止写回，业务保存失败保留完整选择及顺序，重试成功才清除脏状态。
+  func testNativeMediaSourceFailurePreservesSelection() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    try await configure("a", mode: "settings-read-failed")
+    openSettingsHub(app: app)
+    tap(app.buttons["native-settings-media-sources"], app: app)
+    let retry = app.buttons["native-settings-media-source-retry"]
+    let save = app.buttons["native-settings-media-source-save"]
+    XCTAssertTrue(retry.waitForExistence(timeout: 12))
+    XCTAssertFalse(save.isEnabled)
+    var snapshot = try await settingsWriteSnapshot()
+    XCTAssertTrue(snapshot.writes.isEmpty)
+    XCTAssertTrue(tabButton("更多", app: app).exists)
+
+    let readsBeforeMalformed =
+      try await stats()["a"]?["GET api/v1/system/setting/SEARCH_SOURCE"] ?? 0
+    try await configure("a", mode: "settings-malformed")
+    tap(retry, app: app)
+    try await waitForSettingsRead(
+      "SEARCH_SOURCE", after: readsBeforeMalformed, retry: retry)
+    XCTAssertFalse(save.isEnabled)
+    try await configure("a", mode: "ready")
+    tap(retry, app: app)
+    let tmdb = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "TMDB")).firstMatch
+    XCTAssertTrue(tmdb.waitForExistence(timeout: 12))
+    XCTAssertFalse(save.isEnabled)
+    tap(tmdb, app: app)
+    XCTAssertTrue(save.isEnabled)
+    try await configure("a", mode: "settings-save-failed")
+    tap(save, app: app)
+    XCTAssertTrue(
+      app.staticTexts["保存媒体数据源失败，修改已保留，请再次保存。"].waitForExistence(timeout: 10))
+    XCTAssertTrue(save.isEnabled)
+    XCTAssertFalse(app.staticTexts["已保存媒体数据源设置。"].exists)
+    snapshot = try await settingsWriteSnapshot()
+    XCTAssertTrue(snapshot.writes.isEmpty)
+
+    try await configure("a", mode: "ready")
+    tap(save, app: app)
+    XCTAssertTrue(app.staticTexts["已保存媒体数据源设置。"].waitForExistence(timeout: 10))
+    XCTAssertFalse(save.isEnabled)
+    snapshot = try await settingsWriteSnapshot()
+    XCTAssertEqual(snapshot.writes.compactMap { $0["key"] as? String }, ["SEARCH_SOURCE"])
+    XCTAssertEqual(snapshot.values["SEARCH_SOURCE"] as? String, "musicbrainz,douban")
+    XCTAssertEqual(app.webViews.count, 0)
+  }
+
+  /// 等到本次请求实际到达夹具且重试按钮恢复，避免沿用上一次失败面板判定新请求完成。
+  private func waitForSettingsRead(_ key: String, after count: Int, retry: XCUIElement) async throws
+  {
+    for _ in 0..<100 {
+      let reads = try await stats()["a"]?["GET api/v1/system/setting/\(key)"] ?? 0
+      if reads > count && retry.exists && retry.isEnabled { return }
+      try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    XCTFail("本次设置重试未完成。")
+  }
+
+  /// 合成夹具只返回本测试成功写入的设置，便于核验没有其它默认字段被误写。
+  private struct SettingsWriteSnapshot {
+    let values: [String: Any]
+    let writes: [[String: Any]]
+  }
+
+  /// 通过固定回环控制接口核验持久结果，不能以 UI 提示代替写入证据。
+  private func settingsWriteSnapshot() async throws -> SettingsWriteSnapshot {
+    let (data, response) = try await URLSession.shared.data(
+      from: URL(string: base + "__native/settings?profile=a")!)
+    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    return SettingsWriteSnapshot(
+      values: try XCTUnwrap(object["values"] as? [String: Any]),
+      writes: try XCTUnwrap(object["writes"] as? [[String: Any]]))
   }
 
   /// P6.2b / P6.3b + 4+1 导航：验证统一 4+1 底栏（发现 / 订阅 / 我的 / 更多 + 全局搜索）、取消重复点击溢出菜单、更多总枢纽与右上角设置中心专项配置及用户编辑，零 WebView。
@@ -2536,7 +5386,7 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["unexpected"], [:])
   }
 
-  /// 仅有发现权限也可原生搜索，草稿不发请求，失败由用户重试并继续分页。
+  /// 仅有发现权限也可原生搜索；重试和分页后进入详情再返回，保留关键词、结果与原请求次数。
   func testNativeMediaSearchOnlySubmitsOnActionAndRetries() async throws {
     let app = try await signInToNativeBusiness("b", mode: "discovery-only")
     defer { app.terminate() }
@@ -2571,9 +5421,23 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertTrue(title.waitForExistence(timeout: 10))
     XCTAssertEqual(title.label, "合成电影 129")
     XCTAssertEqual(app.webViews.count, 0)
+    let back = app.navigationBars.buttons.firstMatch
+    XCTAssertTrue(back.waitForExistence(timeout: 5))
+    tap(back, app: app)
+    XCTAssertTrue(scroll.waitForExistence(timeout: 8))
+    XCTAssertTrue(lastResult.waitForExistence(timeout: 8))
+    XCTAssertTrue(lastResult.isHittable, "详情返回后应保留第二页结果与滚动位置")
+    XCTAssertEqual(field.value as? String, "galaxy")
+    XCTAssertFalse(retry.exists)
+    XCTAssertFalse(app.buttons["native-media-search-more"].exists)
+    capture("native-v2-media-search-return-page-two")
+    for _ in 0..<8 where !firstResult.isHittable { scroll.swipeDown() }
+    XCTAssertTrue(firstResult.isHittable, "返回后仍可查看已加载的第一页结果")
+    capture("native-v2-media-search-return-page-one")
     let counts = try await stats()
     XCTAssertEqual(counts["b"]?["search:galaxy:1"], 2)
     XCTAssertEqual(counts["b"]?["search:galaxy:2"], 1)
+    XCTAssertEqual(counts["b"]?["GET api/v1/media/search"], 3, "详情返回不能重新搜索或丢失分页")
     XCTAssertEqual(counts["b"]?["GET api/v1/media/129"], 1)
     XCTAssertEqual(counts["unexpected"], [:])
   }
@@ -2603,6 +5467,131 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["a"]?["GET api/v1/dashboard/statistic"], 2)
     XCTAssertEqual(counts["a"]?["GET api/v1/dashboard/schedule"], 2)
     XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 「我的」页持续更新后台服务与遥测，离页及后台停止请求，返回后刷新并可恢复失败列表。
+  func testNativeDashboardRefreshesBackgroundServicesOnReturn() async throws {
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    tap(tabButton("我的", app: app), app: app)
+
+    let originalService = app.staticTexts["合成媒体库扫描"]
+    reveal(originalService, app: app)
+    XCTAssertTrue(originalService.waitForExistence(timeout: 10))
+    let initialCount = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    XCTAssertGreaterThanOrEqual(initialCount, 1)
+    try await assertDashboardTelemetryRefreshes()
+    let countBeforePeriodicRefresh = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    try await configure("a", mode: "schedule-updated")
+    var periodicCount = countBeforePeriodicRefresh
+    for _ in 0..<60 where periodicCount <= countBeforePeriodicRefresh {
+      try await Task.sleep(nanoseconds: 250_000_000)
+      periodicCount = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    }
+    XCTAssertGreaterThan(periodicCount, countBeforePeriodicRefresh, "停留我的页时后台服务未在 15 秒内更新")
+    let updatedService = app.staticTexts["合成媒体库扫描（已更新）"]
+    XCTAssertTrue(updatedService.waitForExistence(timeout: 5))
+    XCTAssertFalse(originalService.exists)
+
+    tap(tabButton("发现", app: app), app: app)
+    try await assertDashboardTelemetryPauses()
+    try await configure("a", mode: "ready")
+    tap(tabButton("我的", app: app), app: app)
+
+    var scheduleCount = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    for _ in 0..<30 where scheduleCount <= periodicCount {
+      try await Task.sleep(nanoseconds: 100_000_000)
+      scheduleCount = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    }
+    XCTAssertGreaterThan(
+      scheduleCount, periodicCount,
+      "返回我的页后未重新请求后台服务；当前计数：\(scheduleCount)，原计数：\(periodicCount)"
+    )
+    XCTAssertTrue(originalService.waitForExistence(timeout: 10))
+    XCTAssertFalse(updatedService.exists)
+
+    tap(tabButton("发现", app: app), app: app)
+    try await configure("a", mode: "schedule-failed")
+    tap(tabButton("我的", app: app), app: app)
+    var failedRefreshCount = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    for _ in 0..<30 where failedRefreshCount <= scheduleCount {
+      try await Task.sleep(nanoseconds: 100_000_000)
+      failedRefreshCount = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    }
+    XCTAssertGreaterThan(failedRefreshCount, scheduleCount, "返回我的页后未发起后台服务失败重试")
+    let staleStatus = app.staticTexts.matching(
+      NSPredicate(format: "label CONTAINS %@", "更新失败，显示缓存")
+    ).firstMatch
+    XCTAssertTrue(staleStatus.waitForExistence(timeout: 10))
+    XCTAssertTrue(originalService.exists)
+    scheduleCount = failedRefreshCount
+    let retry = app.buttons["native-dashboard-services-retry"]
+    XCTAssertTrue(retry.exists)
+    reveal(retry, app: app)
+    try await configure("a", mode: "schedule-updated")
+    tap(retry, app: app)
+    var countsAfterRetry = try await stats()
+    for _ in 0..<20
+    where (countsAfterRetry["a"]?["GET api/v1/dashboard/schedule"] ?? 0) <= scheduleCount {
+      try await Task.sleep(nanoseconds: 100_000_000)
+      countsAfterRetry = try await stats()
+    }
+    XCTAssertGreaterThan(
+      countsAfterRetry["a"]?["GET api/v1/dashboard/schedule"] ?? 0, scheduleCount)
+    let staleStatusDisappeared = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "exists == false"), object: staleStatus)
+    XCTAssertEqual(XCTWaiter.wait(for: [staleStatusDisappeared], timeout: 10), .completed)
+    XCTAssertTrue(updatedService.waitForExistence(timeout: 10))
+    XCTAssertFalse(originalService.exists)
+
+    XCUIDevice.shared.press(.home)
+    let background = XCTNSPredicateExpectation(
+      predicate: NSPredicate(
+        format: "state == %d OR state == %d",
+        XCUIApplication.State.runningBackground.rawValue,
+        XCUIApplication.State.runningBackgroundSuspended.rawValue), object: app)
+    XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 5), .completed)
+    try await assertDashboardTelemetryPauses()
+    let backgroundScheduleCount = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    try await configure("a", mode: "ready")
+    app.activate()
+    XCTAssertTrue(originalService.waitForExistence(timeout: 10))
+    let foregroundScheduleCount = try await stats()["a"]?["GET api/v1/dashboard/schedule"] ?? 0
+    XCTAssertGreaterThan(foregroundScheduleCount, backgroundScheduleCount)
+    try await assertDashboardTelemetryRefreshes()
+    XCTAssertEqual(app.webViews.count, 0)
+    let finalCounts = try await stats()
+    XCTAssertEqual(finalCounts["unexpected"], [:])
+  }
+
+  /// 观察超过完整内存轮询周期，确认当前可见仪表盘的 CPU 和内存都继续发起真实请求。
+  private func assertDashboardTelemetryRefreshes() async throws {
+    let initial = try await stats()["a"] ?? [:]
+    let keys = ["GET api/v1/dashboard/cpu", "GET api/v1/dashboard/memory"]
+    var latest = initial
+    for _ in 0..<60
+    where keys.contains(where: { latest[$0, default: 0] <= initial[$0, default: 0] }) {
+      try await Task.sleep(nanoseconds: 250_000_000)
+      latest = try await stats()["a"] ?? [:]
+    }
+    for key in keys {
+      XCTAssertGreaterThan(latest[key, default: 0], initial[key, default: 0], "仪表盘遥测未继续轮询：\(key)")
+    }
+  }
+
+  /// 离开标签或进入后台后等待在途请求收敛，再跨过完整轮询周期确认私有遥测与服务都停止请求。
+  private func assertDashboardTelemetryPauses() async throws {
+    try await Task.sleep(nanoseconds: 1_000_000_000)
+    let initial = try await stats()["a"] ?? [:]
+    try await Task.sleep(nanoseconds: 11_000_000_000)
+    let latest = try await stats()["a"] ?? [:]
+    for key in [
+      "GET api/v1/dashboard/cpu", "GET api/v1/dashboard/memory",
+      "GET api/v1/dashboard/network", "GET api/v1/dashboard/downloader",
+      "GET api/v1/dashboard/schedule",
+    ] {
+      XCTAssertEqual(latest[key, default: 0], initial[key, default: 0], "仪表盘离页后仍有请求：\(key)")
+    }
   }
 
   /// 单独授权 PT 搜索的普通账号可在播放偏好中绑定个人媒体服务器账号，影视和管理端点保持不可达。
@@ -2682,6 +5671,56 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(strmToggle.value as? String, "1")
   }
 
+  /// 从详情选段实播，并从首段末尾自动换段，累计时间不能重置为零。
+  func testNativeMultipartSelectionAndAutomaticPlayback() async throws {
+    let app = try await signInToNativeBusiness("a", mode: "multipart")
+    defer { app.terminate() }
+    tap(tabButton("发现", app: app), app: app)
+    let card = app.buttons["native-discover-poster-latest|Emby|multi-main"].firstMatch
+    reveal(card, app: app)
+    XCTAssertTrue(card.waitForExistence(timeout: 12))
+    tap(card, app: app)
+    let version = app.buttons["native-mediaserver-preplay-source"].firstMatch
+    reveal(version, app: app)
+    XCTAssertTrue(version.waitForExistence(timeout: 10))
+    tap(version, app: app)
+    tap(app.buttons["另一版本"].firstMatch, app: app)
+    let second = app.buttons["native-mediaserver-part-2"].firstMatch
+    reveal(second, app: app)
+    XCTAssertTrue(second.waitForExistence(timeout: 10))
+    tap(second, app: app)
+    let pause = app.buttons["暂停"].firstMatch
+    XCTAssertTrue(pause.waitForExistence(timeout: 15))
+    pause.tap()
+    let elapsed = app.staticTexts["playback-elapsed"].firstMatch
+    let duration = app.buttons["playback-duration"].firstMatch
+    XCTAssertEqual(duration.label, "01:20")
+    XCTAssertTrue(elapsed.label.hasPrefix("00:4"), elapsed.label)
+    var counts = try await stats()
+    XCTAssertGreaterThan(counts["a"]?["stream-info:multi-alt-cd2:multi-alt-source2"] ?? 0, 0)
+    XCTAssertEqual(counts["a"]?["stream-info:multi-main-cd2:multi-main-source2"] ?? 0, 0)
+    capture("multipart-second-segment-cumulative-time")
+    // 用真实触摸跨过段边界，再让解码器真实播放结束并触发下一段。
+    let progress = app.sliders["playback-progress"].firstMatch
+    progress.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.5)).press(
+      forDuration: 0.15,
+      thenDragTo: progress.coordinate(withNormalizedOffset: CGVector(dx: 0.40, dy: 0.5)))
+    for _ in 0..<40 {
+      counts = try await stats()
+      if (counts["a"]?["stream-info:multi-alt:multi-alt"] ?? 0) > 0 { break }
+      try await Task.sleep(for: .milliseconds(250))
+    }
+    capture("multipart-after-cross-part-seek")
+    XCTAssertGreaterThan(counts["a"]?["stream-info:multi-alt:multi-alt"] ?? 0, 0)
+    for _ in 0..<120 {
+      counts = try await stats()
+      if (counts["a"]?["stream-info:multi-alt-cd2:multi-alt-source2"] ?? 0) >= 2 { break }
+      try await Task.sleep(for: .milliseconds(250))
+    }
+    XCTAssertGreaterThanOrEqual(counts["a"]?["stream-info:multi-alt-cd2:multi-alt-source2"] ?? 0, 2)
+    XCTAssertEqual(counts["unexpected"], [:])
+  }
+
   /// 验证章节高亮、横竖屏锁定恢复、铺满与方向互不干扰、小窗入口和更多菜单。
   func testNativeVideoChapterSeekKeepsCurrentMarker() async throws {
     let app = try await signInToNativeBusiness("a", mode: "mediaserver")
@@ -2709,42 +5748,24 @@ final class NativeV2EntryTests: XCTestCase {
     let orientation = app.buttons["video-playback-orientation"].firstMatch
     let pip = app.buttons["video-playback-pip"].firstMatch
     let more = app.buttons["video-playback-more"].firstMatch
+    // 默认横屏显示顶栏快捷按钮，竖屏将它们收进更多菜单。
     XCTAssertTrue(aspect.isHittable)
     XCTAssertTrue(orientation.isHittable)
     XCTAssertTrue(pip.exists)
     XCTAssertEqual(aspect.value as? String, "适应")
     aspect.tap()
     XCTAssertEqual(aspect.value as? String, "铺满裁剪")
-    XCTAssertGreaterThan(app.windows.firstMatch.frame.height, app.windows.firstMatch.frame.width)
+    XCTAssertGreaterThan(app.windows.firstMatch.frame.width, app.windows.firstMatch.frame.height)
     XCTAssertTrue(app.buttons["播放"].firstMatch.exists)
     XCTAssertEqual(app.staticTexts["playback-elapsed"].firstMatch.label, "00:10")
     aspect.tap()
     XCTAssertEqual(aspect.value as? String, "适应")
-    try await assertVideoScreenLockRecovery(app, landscape: false)
-    capture("player-refined-portrait-chapters")
+    try await assertVideoScreenLockRecovery(app, landscape: true)
+    capture("player-refined-landscape-chapters")
     more.tap()
     XCTAssertTrue(app.buttons["章节"].firstMatch.waitForExistence(timeout: 5))
     XCTAssertFalse(app.buttons["画面填充"].firstMatch.exists)
     XCTAssertFalse(app.buttons["画面适应"].firstMatch.exists)
-    capture("player-more-portrait")
-    app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.4)).tap()
-    orientation.tap()
-    let landscape = XCTNSPredicateExpectation(
-      predicate: NSPredicate { _, _ in
-        app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height
-      }, object: nil)
-    XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 8), .completed)
-    XCTAssertEqual(aspect.value as? String, "适应")
-    try await assertVideoScreenLockRecovery(app, landscape: true)
-    capture("player-refined-landscape-chapters")
-    aspect.tap()
-    XCTAssertEqual(aspect.value as? String, "铺满裁剪")
-    XCTAssertGreaterThan(app.windows.firstMatch.frame.width, app.windows.firstMatch.frame.height)
-    capture("player-landscape-fill")
-    aspect.tap()
-    more.tap()
-    XCTAssertTrue(app.buttons["章节"].firstMatch.waitForExistence(timeout: 5))
-    XCTAssertFalse(app.buttons["画面填充"].firstMatch.exists)
     capture("player-more-landscape")
     app.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.4)).tap()
     orientation.tap()
@@ -2753,6 +5774,24 @@ final class NativeV2EntryTests: XCTestCase {
         app.windows.firstMatch.frame.height > app.windows.firstMatch.frame.width
       }, object: nil)
     XCTAssertEqual(XCTWaiter.wait(for: [portrait], timeout: 8), .completed)
+    XCTAssertFalse(aspect.exists)
+    XCTAssertFalse(pip.exists)
+    try await assertVideoScreenLockRecovery(app, landscape: false)
+    capture("player-refined-portrait-chapters")
+    more.tap()
+    XCTAssertTrue(app.buttons["章节"].firstMatch.waitForExistence(timeout: 5))
+    // 系统菜单把副标题合并进辅助功能标签，按动作名称前缀匹配。
+    let fill = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "铺满屏幕")).firstMatch
+    XCTAssertTrue(fill.exists)
+    XCTAssertTrue(app.buttons["投屏与隔空播放"].firstMatch.exists)
+    capture("player-more-portrait")
+    fill.tap()
+    XCTAssertGreaterThan(app.windows.firstMatch.frame.height, app.windows.firstMatch.frame.width)
+    XCTAssertEqual(app.staticTexts["playback-elapsed"].firstMatch.label, "00:10")
+    more.tap()
+    let fit = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "适应屏幕")).firstMatch
+    XCTAssertTrue(fit.waitForExistence(timeout: 5))
+    fit.tap()
     app.buttons["播放"].firstMatch.tap()
     try await assertVideoScreenLockRecovery(app, landscape: false, playing: true)
   }
@@ -4328,6 +7367,27 @@ final class NativeV2EntryTests: XCTestCase {
     return app
   }
 
+  /// 通过系统全选替换普通文本，避免点击位置使退格只删除光标之前的部分内容。
+  private func replacePlainText(_ field: XCUIElement, with value: String, app: XCUIApplication) {
+    focusTextField(field, app: app)
+    if let current = field.value as? String, !current.isEmpty, current != field.placeholderValue {
+      field.press(forDuration: 1.2)
+      let selectAll = app.descendants(matching: .any)
+        .matching(NSPredicate(format: "label IN %@", ["全选", "Select All"]))
+        .firstMatch
+      XCTAssertTrue(selectAll.waitForExistence(timeout: 5))
+      selectAll.tap()
+      field.typeText(XCUIKeyboardKey.delete.rawValue)
+    }
+    if value.isEmpty {
+      let actual = field.value as? String
+      XCTAssertTrue(actual == "" || actual == field.placeholderValue)
+    } else {
+      field.typeText(value)
+      XCTAssertEqual(field.value as? String, value)
+    }
+  }
+
   /// 确保输入框在冷启动模拟器下真正获得键盘焦点后再执行 `typeText`，避免竞态失败。
   private func focusTextField(_ field: XCUIElement, app: XCUIApplication) {
     let focusedPredicate = NSPredicate(format: "hasKeyboardFocus == 1")
@@ -4413,7 +7473,7 @@ final class NativeV2EntryTests: XCTestCase {
   private func dismissSystemPasswordSavePrompt(
     _ app: XCUIApplication, timeout: TimeInterval = 5
   ) {
-    let prompt = systemPasswordSavePromptSheet(app)
+    let prompt = systemPasswordSavePrompt(app)
     guard prompt.waitForExistence(timeout: timeout) else { return }
     dismissMatchedPasswordPrompt(prompt)
   }
@@ -4421,16 +7481,19 @@ final class NativeV2EntryTests: XCTestCase {
   /// 零等待检查并关闭晚到的系统密码保存弹窗，供后续滚动揭示与点击流程兜底调用。
   @discardableResult
   private func dismissSystemPasswordSavePromptIfPresent(_ app: XCUIApplication) -> Bool {
-    let prompt = systemPasswordSavePromptSheet(app)
+    let prompt = systemPasswordSavePrompt(app)
     guard prompt.exists else { return false }
     return dismissMatchedPasswordPrompt(prompt)
   }
 
-  /// 仅识别系统密码保存提示，避免误关闭业务 Sheet 或助手菜单。
-  private func systemPasswordSavePromptSheet(_ app: XCUIApplication) -> XCUIElement {
-    app.sheets.matching(
+  /// 系统密码保存提示在 iPadOS 27 上以 Alert 呈现；统一匹配 Sheet 与 Alert，仍只拒绝系统保存合成密码的提示。
+  private func systemPasswordSavePrompt(_ app: XCUIApplication) -> XCUIElement {
+    let types = [XCUIElement.ElementType.sheet.rawValue, XCUIElement.ElementType.alert.rawValue]
+    return app.descendants(matching: .any).matching(
       NSPredicate(
-        format: "label CONTAINS[c] 'Password' OR label CONTAINS '密码' OR label CONTAINS '密碼'"
+        format:
+          "elementType IN %@ AND (label CONTAINS[c] 'Password' OR label CONTAINS '密码' OR label CONTAINS '密碼')",
+        types
       )
     ).firstMatch
   }
@@ -4460,6 +7523,8 @@ final class NativeV2EntryTests: XCTestCase {
   }
 
   private static let priorityScrollIdentifiers: [String] = [
+    "native-task-editor",
+    "native-user-editor-scroll", "native-downloader-editor-scroll",
     "native-media-detail-scroll", "native-person-detail-scroll",
     "native-more-scroll", "native-diag-scroll", "native-appearance-scroll",
     "native-notification-settings-scroll", "native-widget-settings-scroll",
@@ -4477,13 +7542,14 @@ final class NativeV2EntryTests: XCTestCase {
   ]
 
   private static let toolbarActionIdentifiers: Set<String> = [
+    "native-downloader-save",
     "native-plugin-selection-done", "native-cron-apply", "native-cron-cancel",
     "native-cron-field-apply", "native-combobox-apply", "native-combobox-cancel",
     "native-modules-save", "native-modules-cancel",
     "native-subscribe-editor-save", "native-subscribe-editor-cancel",
     "native-agent-new", "native-agent-sessions", "native-agent-sessions-close",
     "native-workflow-node-editor-apply", "native-workflow-node-editor-cancel",
-    "native-workflow-catalog-close",
+    "native-workflow-catalog-close", "native-workflow-editor-save",
     "native-user-editor-save", "native-user-editor-cancel",
     "native-more-settings-btn",
     "native-subscriptions-community", "native-subscriptions-calendar",
@@ -4688,6 +7754,24 @@ final class NativeV2EntryTests: XCTestCase {
     return try JSONDecoder().decode([String: [String: Int]].self, from: data)
   }
 
+  /// 读取合成画布 PUT 的无敏感字段摘要，验证定义字段无损和条件版本递增。
+  private func workflowWriteSnapshot() async throws -> [[String: Any]] {
+    let (data, _) = try await URLSession.shared.data(
+      from: URL(string: base + "__native/workflows?profile=a")!)
+    guard let response = try JSONSerialization.jsonObject(with: data) as? [String: [[String: Any]]]
+    else { throw NSError(domain: "NativeWorkflow", code: 1) }
+    return response["writes"] ?? []
+  }
+
+  /// 等待明确的第三次 PUT 到达，避免把上一条成功横幅当作连续保存完成。
+  private func waitForWorkflowWrites(_ expected: Int) async throws {
+    for _ in 0..<50 {
+      if try await workflowWriteSnapshot().count >= expected { return }
+      try await Task.sleep(nanoseconds: 200_000_000)
+    }
+    XCTFail("工作流保存请求未到达预期次数")
+  }
+
   /// 全面验收 iPad（横竖屏 + 侧栏工作台 + Bento 双列 + 多列网格）与 iPhone Duo（系统竖向侧边操作区替代传统底栏）的导航与页面布局，并采集实机截图供视觉核对。
   func testAdaptiveIPadAndDuoNavigationShowcase() async throws {
     continueAfterFailure = false
@@ -4884,6 +7968,134 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertTrue(webView.staticTexts["合成联邦插件运行正常"].waitForExistence(timeout: 15))
     let counts = try await stats()
     XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// Safari 实际下载合成字幕，再经正式联邦插件的原 input 与系统 Files 上传两次。
+  func testNativeVuePluginActualSystemFilesAndMultipart() async throws {
+    guard #available(iOS 18.4, *) else { throw XCTSkip("正式 HTML panel 需要 iOS 18.4") }
+    #if !targetEnvironment(simulator)
+      throw XCTSkip("系统 Files 夹具只在任务专用模拟器执行。")
+    #endif
+    let environment = ProcessInfo.processInfo.environment
+    guard environment["MOVIEPILOT_HTML_FILES_ACCEPTANCE"] == "1",
+      environment["MOVIEPILOT_NATIVE_V2_E2E"] == "1"
+    else {
+      throw XCTSkip("需要独占的 HTML Files 验收服务与专用模拟器。")
+    }
+    continueAfterFailure = false
+    let endpoint = try XCTUnwrap(URLComponents(string: base))
+    XCTAssertEqual(endpoint.scheme, "http")
+    XCTAssertEqual(endpoint.host, "127.0.0.1")
+    XCTAssertEqual(endpoint.path, "/")
+    XCTAssertNil(endpoint.user)
+    XCTAssertNil(endpoint.password)
+    XCTAssertNil(endpoint.query)
+    XCTAssertNil(endpoint.fragment)
+    let (initial, response) = try await URLSession.shared.data(
+      from: URL(string: base + "__html-file/receipt")!)
+    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+    let initialReceipt = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: initial) as? [String: Any])
+    XCTAssertEqual((initialReceipt["receipts"] as? [[String: Any]])?.count, 0)
+    let expected = try XCTUnwrap(initialReceipt["expected"] as? [String: Any])
+    let fileName = try XCTUnwrap(expected["name"] as? String)
+    let stem = (fileName as NSString).deletingPathExtension
+    XCTAssertTrue(fileName.hasPrefix("MoviePilot-chooser-"))
+    XCTAssertEqual((fileName as NSString).pathExtension, "srt")
+
+    let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+    safari.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+    safari.open(URL(string: base + "download/" + fileName)!)
+    defer { safari.terminate() }
+    let download = safari.buttons.matching(
+      NSPredicate(format: "label == '下载' OR label == 'Download'")
+    ).firstMatch
+    XCTAssertTrue(download.waitForExistence(timeout: 20), safari.debugDescription)
+    download.tap()
+    XCTAssertTrue(download.waitForNonExistence(timeout: 10))
+    capture("html-files-safari-download")
+
+    let app = try await signInToNativeBusiness()
+    defer { app.terminate() }
+    openOverflowItem("native-overflow-plugin-market", app: app)
+    let card = app.descendants(matching: .any)["native-installed-card-VueCompatDemo"].firstMatch
+    reveal(card, app: app)
+    XCTAssertTrue(card.waitForExistence(timeout: 10))
+    tap(card, app: app)
+    let webView = app.webViews.firstMatch
+    XCTAssertTrue(webView.staticTexts["系统 Files 验收"].waitForExistence(timeout: 25))
+    let labelFirst = environment["MOVIEPILOT_HTML_FILES_LABEL_FIRST"] == "1"
+
+    for count in 1...2 {
+      // 分别实际点击原 input 和关联 label，不以脚本 click 代替触摸激活。
+      let choose =
+        (count == 1) == labelFirst
+        ? webView.staticTexts["选择验收字幕"].firstMatch
+        : webView.buttons["选择验收字幕"].firstMatch
+      XCTAssertTrue(choose.waitForExistence(timeout: 8))
+      let interactive = XCTNSPredicateExpectation(
+        predicate: NSPredicate(format: "hittable == true"), object: choose)
+      XCTAssertEqual(XCTWaiter.wait(for: [interactive], timeout: 10), .completed)
+      choose.tap()
+      let file = app.descendants(matching: .any).matching(
+        NSPredicate(format: "label CONTAINS %@", stem)
+      ).firstMatch
+      if !file.waitForExistence(timeout: 3) {
+        let browse = app.buttons.matching(
+          NSPredicate(format: "label == '浏览' OR label == 'Browse'")
+        ).firstMatch
+        XCTAssertTrue(browse.waitForExistence(timeout: 10), app.debugDescription)
+        browse.tap()
+        let local = app.descendants(matching: .any).matching(
+          NSPredicate(format: "label CONTAINS 'iPhone'")
+        ).firstMatch
+        XCTAssertTrue(local.waitForExistence(timeout: 10), app.debugDescription)
+        local.tap()
+        let downloads = app.descendants(matching: .any).matching(
+          NSPredicate(format: "label BEGINSWITH '下载' OR label BEGINSWITH 'Downloads'")
+        ).firstMatch
+        XCTAssertTrue(downloads.waitForExistence(timeout: 10), app.debugDescription)
+        downloads.tap()
+      }
+      XCTAssertTrue(file.waitForExistence(timeout: 20), app.debugDescription)
+      capture("html-files-actual-system-picker-\(count)")
+      file.tap()
+      let outcome = webView.staticTexts.matching(
+        NSPredicate(format: "label BEGINSWITH %@", "字节校验通过 · change \(count) ·")
+      ).firstMatch
+      XCTAssertTrue(outcome.waitForExistence(timeout: 20), app.debugDescription)
+      XCTAssertTrue(outcome.label.contains(" · input 0 · "))
+      XCTAssertTrue(outcome.label.contains(try XCTUnwrap(expected["sha256"] as? String)))
+      capture("html-files-multipart-receipt-\(count)")
+    }
+
+    // 第三次真正打开并取消，不能用注入 delegate 或伪造 change 代替系统操作。
+    let choose = webView.buttons["选择验收字幕"].firstMatch
+    choose.tap()
+    let cancel = app.buttons.matching(
+      NSPredicate(format: "label == '取消' OR label == 'Cancel'")
+    ).firstMatch
+    XCTAssertTrue(cancel.waitForExistence(timeout: 10), app.debugDescription)
+    cancel.tap()
+    XCTAssertTrue(cancel.waitForNonExistence(timeout: 10))
+    let closed = XCTNSPredicateExpectation(
+      predicate: NSPredicate(format: "hittable == true"), object: choose)
+    XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 10), .completed)
+    XCTAssertTrue(
+      webView.staticTexts.matching(
+        NSPredicate(format: "label BEGINSWITH %@", "字节校验通过 · change 2 ·")
+      ).firstMatch.waitForExistence(timeout: 10))
+    let (data, _) = try await URLSession.shared.data(
+      from: URL(string: base + "__html-file/receipt")!)
+    let receipt = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let received = try XCTUnwrap(receipt["receipts"] as? [[String: Any]])
+    XCTAssertEqual(received.count, 2)
+    for item in received {
+      XCTAssertEqual(item["name"] as? String, fileName)
+      XCTAssertEqual(item["size"] as? Int, expected["size"] as? Int)
+      XCTAssertEqual(item["sha256"] as? String, expected["sha256"] as? String)
+    }
+    capture("html-files-system-cancel")
   }
 
   /// Route A 端到端真机视觉与桥接验收：

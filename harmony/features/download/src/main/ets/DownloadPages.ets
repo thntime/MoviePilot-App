@@ -26,6 +26,8 @@ import {
   HarmonySkeletonHost,
   HarmonySkeletonBlock,
   HarmonyCardGridSkeleton,
+  HarmonyFormInputRow,
+  HarmonyFormSectionHeader,
   mpPrimaryText,
   mpSecondaryText
 } from '@moviepilot/design_system';
@@ -634,6 +636,7 @@ export struct HarmonyResourceSearchPage {
           }
         }
         .constraintSize({ maxHeight: 250 })
+        .align(Alignment.Top)
         .scrollBar(BarState.Off)
 
         Divider().color(HarmonyThemeColors.chipFill(this.isDark)).margin({ top: 2, bottom: 2 })
@@ -694,6 +697,7 @@ export struct HarmonyResourceSearchPage {
         }
       }
       .constraintSize({ maxHeight: 260 })
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
 
       if (this.facetSelectionFor(dimKey).length > 0) {
@@ -862,6 +866,7 @@ export struct HarmonyResourceSearchPage {
         .width('100%')
         .padding({ bottom: 16 })
       }
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .layoutWeight(1)
       .width('100%')
@@ -939,7 +944,7 @@ export struct HarmonyResourceSearchPage {
               .width('100%')
           }
         }.padding({ bottom: 16 })
-      }.scrollBar(BarState.Off).layoutWeight(1)
+      }.align(Alignment.Top).scrollBar(BarState.Off).layoutWeight(1)
 
       Button(this.loading ? '查看筛选结果' : `查看 ${this.filteredResources().length} 条结果`)
         .width('100%').height(46).borderRadius(23)
@@ -1140,13 +1145,19 @@ export struct HarmonyResourceSearchPage {
             }, (dir: MpDirectoryConfig, idx: number) => `dl_dir_${idx}_${dir.name}`)
           }.width('100%')
 
-          TextInput({ placeholder: '自定义保存路径（留空遵循目录配置）', text: this.savePath })
-            .fontColor(mpPrimaryText(this.isDark)).placeholderColor(mpSecondaryText(this.isDark))
-            .backgroundColor(HarmonyThemeColors.chipFill(this.isDark)).borderRadius(12)
-            .onChange((v: string) => { this.savePath = v; })
+          CinematicPanel({ panelPadding: 0, cornerRadius: 16 }) {
+            HarmonyFormInputRow({
+              label: '保存路径',
+              value: this.savePath,
+              placeholder: '留空遵循目录配置',
+              onChange: (v: string) => { this.savePath = v; }
+            })
+          }
         }
+        .width('100%')
         .padding({ bottom: 8 })
       }
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .layoutWeight(1)
 

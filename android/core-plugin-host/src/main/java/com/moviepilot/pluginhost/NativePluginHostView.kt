@@ -41,12 +41,15 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -92,8 +95,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -117,7 +118,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -128,6 +131,9 @@ import com.moviepilot.designsystem.CinematicPanel
 import com.moviepilot.designsystem.LocalAppearanceStore
 import com.moviepilot.designsystem.LocalMoviePilotColors
 import com.moviepilot.designsystem.NativeAdaptiveBadge
+import com.moviepilot.designsystem.NativeFormDivider
+import com.moviepilot.designsystem.NativeFormInputRow
+import com.moviepilot.designsystem.NativeFormMultilineRow
 import com.moviepilot.designsystem.NativeAdaptivePill
 import com.moviepilot.designsystem.NativeCardListSkeleton
 import com.moviepilot.designsystem.SkeletonCardStyle
@@ -272,10 +278,6 @@ internal data class NativePluginGridRow(
     val slots: List<NativePluginRowSlot>,
     val fullWidthSingle: Boolean = false,
 )
-
-/** 读取节点子节点列表，兼容 MoviePilot 标准 `content` 与部分文档示例使用的 `children`。 */
-private fun JsonObject.vuetifyChildren(): JsonArray =
-    this["content"].safeArr() ?: this["children"].safeArr() ?: JsonArray(emptyList())
 
 /** 解析正数像素/dp 尺寸，显式忽略百分比（如 `100%`）与 `auto`。 */
 internal fun parseVuetifyDimensionDp(raw: String?): Float? {
@@ -748,6 +750,7 @@ data class VuePluginSessionPayload(
  * 动态插件表单原生渲染宿主（1:1 对齐 iOS `NativePluginFormView.swift` + 100% JsonNull 免疫）：
  * - 消费 Rust `planPluginForm` 规划树 + `analyzeCron` + `applyPluginPatch` 无损合并完整服务端模型；
  * - 支持 `VSwitch`/`VCheckbox`/`VCronField`/`VSelect`(单选与多选)/`VAutocomplete`/`VCombobox`/`VSlider`/`VAlert`/`VAceEditor`/`VTextarea`/`VTextField`/`VBtn`(同源动作调用)；
+ * - 成功保存先发布 saving/dirty 再通知 `onSaved`；`documentVersion` 使相同 JSON 的权威重取也重置草稿。
  * - 若插件声明 `render_mode == "vue"` 或存在自定义不支持组件，支持无缝切换至免登隔离 Vue 模块联邦 WebView。
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -761,6 +764,9 @@ fun NativePluginFormRenderer(
     onTriggerAction: (suspend (api: String, method: String, paramsJson: String?) -> Pair<Boolean, String>)? = null,
     onDirtyChanged: ((Boolean) -> Unit)? = null,
     onSavingChanged: ((Boolean) -> Unit)? = null,
+    onSaved: (() -> Unit)? = null,
+    documentVersion: Long = 0,
+    saveEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalMoviePilotColors.current
@@ -818,15 +824,16 @@ fun NativePluginFormRenderer(
     val initialModel = remember(originalModelJson) {
         runCatching { json.parseToJsonElement(originalModelJson).safeObj() }.getOrNull() ?: JsonObject(emptyMap())
     }
-    val draftValues = remember(pluginId, documentJson) {
+    val draftValues = remember(pluginId, documentJson, documentVersion) {
         mutableStateMapOf<String, String>().apply {
             initialModel.forEach { (k, v) -> put(k, nativePluginDraftText(v)) }
         }
     }
-    val typedEdits = remember(pluginId, documentJson) { mutableStateMapOf<String, JsonElement>() }
-    var saveState by remember(pluginId, documentJson) { mutableStateOf(NativePluginFormSaveState()) }
-    var saveJob by remember(pluginId, documentJson) { mutableStateOf<Job?>(null) }
-    val lifetime = remember(pluginId, documentJson, vueSession.serverUrl, vueSession.authToken) { NativePluginFormLifetime() }
+    val typedEdits = remember(pluginId, documentJson, documentVersion) { mutableStateMapOf<String, JsonElement>() }
+    var saveState by remember(pluginId, documentJson, documentVersion) { mutableStateOf(NativePluginFormSaveState()) }
+    var saveJob by remember(pluginId, documentJson, documentVersion) { mutableStateOf<Job?>(null) }
+    // 同文档也可能是服务端复位一次性开关后的新快照，只重建编辑状态，不重建滚动容器。
+    val lifetime = remember(pluginId, documentJson, documentVersion, vueSession.serverUrl, vueSession.authToken) { NativePluginFormLifetime() }
     DisposableEffect(lifetime) {
         onDispose {
             lifetime.dispose()
@@ -876,16 +883,6 @@ fun NativePluginFormRenderer(
         }.getOrNull()
         if (rePlanned != null && rePlanned.isNotEmpty()) rePlanned else fields
     }
-
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedTextColor = colors.textPrimary,
-        unfocusedTextColor = colors.textPrimary,
-        focusedBorderColor = colors.accent,
-        unfocusedBorderColor = colors.fieldBorder,
-        cursorColor = colors.accent,
-        focusedPlaceholderColor = colors.textMuted,
-        unfocusedPlaceholderColor = colors.textMuted,
-    )
 
     Column(
         modifier = modifier
@@ -953,31 +950,35 @@ fun NativePluginFormRenderer(
                 "VCronField" -> {
                     val expr = draftValues[key].orEmpty()
                     val summary = remember(expr) { RustCoreBridge.analyzeCron(expr) }
-                    CinematicPanel(padding = 14.dp, showsShadow = false) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                                Text(label.ifBlank { "执行周期 (Cron)" }, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                NativeAdaptiveBadge(
-                                    text = if (summary.isValidFiveField) "5 字段有效" else "自定义方言",
-                                    tint = if (summary.isValidFiveField) colors.success else colors.warning,
-                                )
-                            }
-                            OutlinedTextField(
+                    CinematicPanel(padding = 0.dp, showsShadow = false) {
+                        Column {
+                            NativeFormInputRow(
+                                label = label.ifBlank { "执行周期 (Cron)" },
                                 value = expr,
                                 onValueChange = { updateField(key, it) },
-                                placeholder = { Text("例如 */15 * * * *") },
-                                singleLine = true,
-                                colors = fieldColors,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Text(summary.descriptionZh, color = colors.accent, fontSize = 12.sp)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf("*/15 * * * *" to "每15分", "0 */2 * * *" to "每2小时", "0 9 * * *" to "每天9点", "0 0 last * *" to "月末").forEach { (preset, tag) ->
-                                    NativeAdaptivePill(
-                                        title = tag,
-                                        selected = expr.trim() == preset,
-                                        onClick = { updateField(key, preset) },
+                                placeholder = "*/15 * * * *",
+                                monospace = true,
+                                trailing = {
+                                    NativeAdaptiveBadge(
+                                        text = if (summary.isValidFiveField) "5 字段有效" else "自定义方言",
+                                        tint = if (summary.isValidFiveField) colors.success else colors.warning,
                                     )
+                                },
+                            )
+                            NativeFormDivider()
+                            Column(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(summary.descriptionZh, color = colors.accent, fontSize = 12.sp)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf("*/15 * * * *" to "每15分", "0 */2 * * *" to "每2小时", "0 9 * * *" to "每天9点", "0 0 last * *" to "月末").forEach { (preset, tag) ->
+                                        NativeAdaptivePill(
+                                            title = tag,
+                                            selected = expr.trim() == preset,
+                                            onClick = { updateField(key, preset) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1019,13 +1020,12 @@ fun NativePluginFormRenderer(
                                 }
                             }
                             if (component == "VCombobox") {
-                                OutlinedTextField(
+                                NativeFormDivider(startIndent = 0.dp, endIndent = 0.dp)
+                                NativeFormInputRow(
+                                    label = "自定义值",
                                     value = current,
                                     onValueChange = { updateField(key, it) },
-                                    placeholder = { Text("可直接输入自定义值") },
-                                    singleLine = true,
-                                    colors = fieldColors,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    placeholder = "可直接输入自定义值",
                                 )
                             }
                         }
@@ -1073,38 +1073,28 @@ fun NativePluginFormRenderer(
 
                 "VAceEditor", "VTextarea" -> {
                     val value = draftValues[key].orEmpty()
-                    CinematicPanel(padding = 14.dp, showsShadow = false) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(label.ifBlank { key ?: "脚本 / 文本" }, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                            OutlinedTextField(
-                                value = value,
-                                onValueChange = { updateField(key, it) },
-                                minLines = 3,
-                                colors = fieldColors,
-                                modifier = Modifier.fillMaxWidth(),
-                                textStyle = androidx.compose.ui.text.TextStyle(
-                                    fontFamily = if (component == "VAceEditor") FontFamily.Monospace else FontFamily.Default,
-                                    color = colors.textPrimary,
-                                ),
-                            )
-                        }
+                    CinematicPanel(padding = 0.dp, showsShadow = false) {
+                        NativeFormMultilineRow(
+                            label = label.ifBlank { key ?: "脚本 / 文本" },
+                            value = value,
+                            onValueChange = { updateField(key, it) },
+                            placeholder = hint.ifBlank { "输入内容" },
+                            minLines = 3,
+                            maxLines = 8,
+                            monospace = component == "VAceEditor",
+                        )
                     }
                 }
 
                 "VTextField" -> {
                     val value = draftValues[key].orEmpty()
-                    CinematicPanel(padding = 14.dp, showsShadow = false) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(label.ifBlank { key ?: "输入项" }, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            OutlinedTextField(
-                                value = value,
-                                onValueChange = { updateField(key, it) },
-                                singleLine = true,
-                                placeholder = { Text(hint) },
-                                colors = fieldColors,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
+                    CinematicPanel(padding = 0.dp, showsShadow = false) {
+                        NativeFormInputRow(
+                            label = label.ifBlank { key ?: "输入项" },
+                            value = value,
+                            onValueChange = { updateField(key, it) },
+                            placeholder = hint.ifBlank { "请输入" },
+                        )
                     }
                 }
 
@@ -1126,9 +1116,9 @@ fun NativePluginFormRenderer(
         }
         Spacer(Modifier.height(6.dp))
         Button(
-            enabled = !saveState.isSaving,
+            enabled = saveEnabled && !saveState.isSaving,
             onClick = {
-                if (!saveState.isSaving) {
+                if (saveEnabled && !saveState.isSaving) {
                     val submittedDraft = draftValues.toMap()
                     val submittedTypes = typedEdits.toMap()
                     saveState = saveState.beginSave()
@@ -1155,6 +1145,7 @@ fun NativePluginFormRenderer(
                                         onDirtyChanged?.invoke(saveState.isDirty)
                                     }
                                 },
+                                onSaved = { onSaved?.invoke() },
                             )
                             if (lifetime.isCurrent) {
                                 actionFeedback = success to when {
@@ -1196,6 +1187,8 @@ fun NativePluginDataPageView(
     pluginId: String = "",
     vueSession: VuePluginSessionPayload? = null,
     onTriggerAction: (suspend (api: String, method: String, paramsJson: String?) -> Pair<Boolean, String>)? = null,
+    dashboardActive: Boolean = true,
+    onRequestExit: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalMoviePilotColors.current
@@ -1203,35 +1196,32 @@ fun NativePluginDataPageView(
     val json = remember { Json { ignoreUnknownKeys = true; isLenient = true } }
     var actionFeedback by remember(rawPageJson) { mutableStateOf<Pair<Boolean, String>?>(null) }
 
-    val parsed = remember(rawPageJson) {
-        runCatching {
-            val root = json.parseToJsonElement(rawPageJson)
-            val data = root.safeObj()?.get("data") ?: root
-            val renderMode = root.safeObj()?.safeStr("render_mode")
-                ?: data.safeObj()?.safeStr("render_mode")
-                ?: "vuetify"
-            val arr = when (data) {
-                is JsonArray -> data
-                is JsonObject -> data["page"].safeArr()
-                    ?: data["elements"].safeArr()
-                    ?: data["attrs"].safeObj()?.get("elements").safeArr()
-                    ?: JsonArray(listOf(data))
-                else -> JsonArray(emptyList())
-            }
-            renderMode to arr
-        }.getOrDefault("vuetify" to JsonArray(emptyList()))
-    }
-
-    val renderMode = parsed.first
-    val nodes = parsed.second
+    val document = remember(rawPageJson) { parseNativePluginDocument(rawPageJson) }
+    val renderMode = document.renderMode
+    val nodes = document.elements
+    val treeError = remember(nodes) { validateNativePluginTree(nodes) }
 
     if (renderMode.equals("vue", ignoreCase = true) && vueSession != null && pluginId.isNotBlank()) {
-        IsolatedVuePluginWebView(
-            pluginId = pluginId,
-            session = vueSession,
-            surface = VuePluginSurface.DataPage,
-            modifier = modifier.fillMaxSize(),
-        )
+        if (dashboardActive) {
+            IsolatedVuePluginWebView(
+                pluginId = pluginId,
+                session = vueSession,
+                surface = VuePluginSurface.Dashboard,
+                mountProps = buildJsonObject {
+                    put("config", document.rawConfig)
+                    put("allowRefresh", true)
+                },
+                onRequestExit = onRequestExit,
+                modifier = modifier.fillMaxWidth().then(if (scrollable) Modifier else Modifier.heightIn(min = 240.dp, max = 480.dp)),
+            )
+        } else {
+            Box(
+                modifier = modifier.fillMaxWidth().then(if (scrollable) Modifier else Modifier.heightIn(min = 240.dp, max = 480.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("插件仪表盘已暂停", color = colors.textMuted, fontSize = 12.sp)
+            }
+        }
         return
     }
 
@@ -1241,30 +1231,48 @@ fun NativePluginDataPageView(
         modifier.fillMaxWidth()
     }
 
-    Column(modifier = colModifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    @Composable
+    fun RenderContent() {
         actionFeedback?.let { (ok, msg) ->
             CinematicPanel(padding = 12.dp, showsShadow = false) {
                 Text(msg, color = if (ok) colors.success else colors.warning, fontSize = 13.sp)
             }
         }
-        if (nodes.isEmpty()) {
-            CinematicPanel(padding = 16.dp, showsShadow = false) {
+        when {
+            document.error != null -> CinematicPanel(padding = 16.dp, showsShadow = false) {
+                Text(document.error, color = colors.warning, fontSize = 13.sp)
+            }
+            treeError != null -> CinematicPanel(padding = 16.dp, showsShadow = false) {
+                Text(treeError, color = colors.warning, fontSize = 13.sp)
+            }
+            nodes.isEmpty() -> CinematicPanel(padding = 16.dp, showsShadow = false) {
                 Text("暂无插件数据内容", color = colors.textSecondary, fontSize = 14.sp)
             }
-        } else {
-            nodes.forEach { el ->
+            else -> nodes.forEach { el ->
                 RenderVuetifyNode(
                     element = el,
                     resolveImageUrl = resolveImageUrl,
                     onInvokeApi = { api, method, params ->
                         if (onTriggerAction != null) {
-                            scope.launch {
-                                actionFeedback = onTriggerAction(api, method, params)
-                            }
+                            scope.launch { actionFeedback = onTriggerAction(api, method, params) }
                         }
                     },
                 )
             }
+        }
+    }
+
+    Column(modifier = colModifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (document.border) {
+            CinematicPanel(padding = 14.dp, cornerRadius = 20.dp, showsShadow = false) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    document.title?.let { Text(it, color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+                    document.subtitle?.let { Text(it, color = colors.textSecondary, fontSize = 12.sp) }
+                    RenderContent()
+                }
+            }
+        } else {
+            RenderContent()
         }
         if (scrollable) Spacer(Modifier.height(24.dp))
     }
@@ -1285,29 +1293,68 @@ private fun RenderVuetifyNode(
         return
     }
     val obj = element.safeObj() ?: return
-    val comp = obj.safeStr("component") ?: return
+    val comp = normalizeVuetifyDataComponent(obj.safeStr("component") ?: return)
     val compLower = comp.lowercase()
     if (compLower in setOf("style", "script", "link", "meta", "vdialogclosebtn")) return
     val props = obj["props"].safeObj() ?: JsonObject(emptyMap())
-    val events = obj["events"].safeObj()
     val children = obj.vuetifyChildren()
     val ownText = obj.safeStr("text") ?: props.safeStr("text") ?: props.safeStr("title")
+    val hasHtml = obj["html"] is JsonPrimitive
+    if (hasHtml || isNativePluginInlineTree(obj)) {
+        val runs = remember(obj) { nativePluginTextRuns(obj) }
+        val parentSpec = parseNativePluginTextSpec(props, comp)
+        if (!parentSpec.hidden && runs.isNotEmpty()) {
+            val annotated = buildAnnotatedString {
+                runs.forEach { run ->
+                    val runSpec = parseNativePluginTextSpec(run.props, run.component)
+                    withStyle(
+                        SpanStyle(
+                            color = nativePluginTextColor(runSpec),
+                            fontSize = runSpec.fontSizeSp.sp,
+                            fontWeight = FontWeight(runSpec.weight),
+                        ),
+                    ) { append(run.text) }
+                }
+            }
+            Text(
+                text = annotated,
+                modifier = Modifier.nativePluginLayoutBox(parseNativePluginLayout(props)),
+                style = nativePluginComposeTextStyle(parentSpec),
+                maxLines = parentSpec.maxLines ?: Int.MAX_VALUE,
+                softWrap = parentSpec.softWrap,
+                overflow = if (parentSpec.overflowEllipsis) TextOverflow.Ellipsis else TextOverflow.Clip,
+            )
+        }
+        return
+    }
 
     when (comp) {
-        "VApexChart", "VChart" -> RenderApexChart(props)
+        "VApexChart", "VChart" -> NativePluginChart(props)
 
         "VBtn" -> {
-            val clickEv = events?.get("click").safeObj()
-            val api = clickEv?.safeStr("api") ?: props.safeStr("api")
-            val method = clickEv?.safeStr("method") ?: props.safeStr("method") ?: "GET"
-            val params = clickEv?.get("params")?.toString()
-            val txt = ownText ?: collectAllText(children).ifBlank { "执行" }
-            Button(
-                onClick = { if (!api.isNullOrBlank()) onInvokeApi(api, method, params) },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent.copy(alpha = 0.24f), contentColor = colors.textPrimary),
-                shape = CircleShape,
-            ) {
-                Text(txt, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            val plan = planVuetifyButtonNode(obj)
+            if (plan.children.isNotEmpty()) {
+                // 图片链接不套 Material Button 的默认内边距/最小高度，也不把 tooltip 当作可见标题。
+                // 仍仅在用户点击时触发既有 API，不将 href 自动变成浏览器或实例导航。
+                val contentModifier = if (!plan.api.isNullOrBlank()) {
+                    Modifier.clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                        onInvokeApi(plan.api, plan.method, plan.paramsJson)
+                    }
+                } else {
+                    Modifier
+                }
+                Column(modifier = contentModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    plan.text?.takeIf(String::isNotBlank)?.let { Text(it, color = colors.textPrimary, fontSize = 13.sp) }
+                    plan.children.forEach { RenderVuetifyNode(it, resolveImageUrl, onInvokeApi) }
+                }
+            } else {
+                Button(
+                    onClick = { if (!plan.api.isNullOrBlank()) onInvokeApi(plan.api, plan.method, plan.paramsJson) },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent.copy(alpha = 0.24f), contentColor = colors.textPrimary),
+                    shape = CircleShape,
+                ) {
+                    Text(plan.text.orEmpty(), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
 
@@ -1346,32 +1393,14 @@ private fun RenderVuetifyNode(
                     children.forEach { RenderVuetifyNode(it, resolveImageUrl, onInvokeApi) }
                 }
             } else {
-                val verticalAlignment = parseVuetifyRowVerticalAlignment(props)
-                val gridRows = planVuetifyRowGroups(visibleNodes)
-                Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
-                    gridRows.forEach { gridRow ->
-                        if (gridRow.fullWidthSingle && gridRow.slots.size == 1) {
-                            RenderVuetifyNode(gridRow.slots[0].node, resolveImageUrl, onInvokeApi)
-                        } else {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(spacing),
-                                verticalAlignment = verticalAlignment,
-                            ) {
-                                gridRow.slots.forEach { slot ->
-                                    val slotModifier = if (slot.weight != null) {
-                                        Modifier.weight(slot.weight)
-                                    } else {
-                                        Modifier.wrapContentWidth()
-                                    }
-                                    Box(modifier = slotModifier) {
-                                        RenderVuetifyNode(slot.node, resolveImageUrl, onInvokeApi)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                NativePluginResponsiveGrid(
+                    props = props,
+                    children = visibleNodes,
+                    modifier = Modifier.fillMaxWidth(),
+                    renderChild = { child, childModifier ->
+                        Box(modifier = childModifier) { RenderVuetifyNode(child, resolveImageUrl, onInvokeApi) }
+                    },
+                )
             }
         }
 
@@ -1394,22 +1423,31 @@ private fun RenderVuetifyNode(
                 ) {
                     children.forEach { child -> RenderVuetifyNode(child, resolveImageUrl, onInvokeApi) }
                 }
-            } else if (css.contains("d-flex") && !css.contains("flex-column") && children.size in 2..4 && !obj.toString().contains("VApexChart")) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (!ownText.isNullOrBlank()) {
-                        Text(ownText, color = colors.textPrimary, fontSize = 14.sp)
-                    }
-                    children.forEach { RenderVuetifyNode(it, resolveImageUrl, onInvokeApi) }
-                }
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (!ownText.isNullOrBlank()) {
-                        Text(ownText, color = colors.textPrimary, fontSize = 14.sp)
+                val layoutChildren = buildList<JsonElement> {
+                    if (!ownText.isNullOrEmpty()) {
+                        add(buildJsonObject {
+                            put("component", "span")
+                            put("text", ownText)
+                            put("props", props)
+                        })
                     }
-                    children.forEach { RenderVuetifyNode(it, resolveImageUrl, onInvokeApi) }
+                    addAll(children)
+                }
+                NativePluginLayout(
+                    props = props,
+                    children = layoutChildren,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { child, childModifier ->
+                    Box(modifier = childModifier, propagateMinConstraints = true) {
+                        val childObject = child.safeObj()
+                        if (childObject == null) {
+                            val value = child.safePrim()?.takeIf { it.isString }?.content
+                            if (value != null && value != "null") NativePluginNodeText(value, JsonObject(emptyMap()))
+                        } else {
+                            RenderVuetifyNode(child, resolveImageUrl, onInvokeApi)
+                        }
+                    }
                 }
             }
         }
@@ -1475,17 +1513,28 @@ private fun RenderVuetifyNode(
             }
         }
 
-        "VImg" -> {
-            val rawSrc = props.safeStr("src")
-            val resolved = resolveImageUrl(rawSrc)
-            if (!resolved.isNullOrBlank() && isAllowedVuetifyImageSource(rawSrc)) {
-                val imageSpec = parseVuetifyImage(props)
-                AsyncImage(
-                    model = resolved,
-                    contentDescription = props.safeStr("alt"),
-                    contentScale = if (imageSpec.cover) ContentScale.Crop else ContentScale.Fit,
-                    modifier = vuetifyImageModifier(imageSpec),
-                )
+        "VImg" -> RenderVuetifyImage(props, resolveImageUrl)
+
+        "VCarousel" -> {
+            val items = remember(props, children) { planVuetifyCarouselItems(props, children) }
+            if (items.isNotEmpty()) {
+                val pager = rememberPagerState(pageCount = { items.size })
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth()) { index ->
+                        RenderVuetifyNode(items[index], resolveImageUrl, onInvokeApi)
+                    }
+                    if (items.size > 1) {
+                        Text("${pager.currentPage + 1} / ${items.size}", color = colors.textSecondary, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        "VCarouselItem" -> {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                RenderVuetifyImage(props, resolveImageUrl)
+                if (!ownText.isNullOrBlank()) Text(ownText, color = colors.textPrimary, fontSize = 14.sp)
+                children.forEach { RenderVuetifyNode(it, resolveImageUrl, onInvokeApi) }
             }
         }
 
@@ -1505,15 +1554,7 @@ private fun RenderVuetifyNode(
                 modifier = Modifier.size(avatarSpec.sizeDp.dp).clip(shape).background(bgColor),
                 contentAlignment = Alignment.Center,
             ) {
-                val resolved = if (isAllowedVuetifyImageSource(avatarSpec.imageSrc)) {
-                    resolveImageUrl(avatarSpec.imageSrc)
-                } else {
-                    resolveImageUrl(avatarSpec.imageSrc)?.takeIf {
-                        it.startsWith("http://", ignoreCase = true) ||
-                            it.startsWith("https://", ignoreCase = true) ||
-                            it.startsWith("data:image/", ignoreCase = true)
-                    }
-                }
+                val resolved = resolveVuetifyImageSource(avatarSpec.imageSrc, resolveImageUrl)
                 if (!resolved.isNullOrBlank()) {
                     AsyncImage(
                         model = resolved,
@@ -1557,23 +1598,16 @@ private fun RenderVuetifyNode(
             }
         }
 
-        "VTable" -> RenderVuetifyTable(children)
+        "VTable" -> RenderVuetifyTable(children, resolveImageUrl, onInvokeApi)
         "VDivider" -> HorizontalDivider(color = colors.divider)
 
         "span", "p", "a", "h1", "h2", "h3", "h4", "h5", "h6" -> {
-            val txt = ownText ?: collectAllText(children)
-            if (txt.isNotBlank()) {
-                val css = props.safeStr("class").orEmpty()
-                val isBig = css.contains("text-h5") || css.contains("text-h6") || comp in listOf("h1", "h2", "h3", "h4")
-                val isMuted = css.contains("text-caption") || css.contains("text-medium-emphasis")
-                Text(
-                    text = txt,
-                    color = if (comp == "a") colors.accent else if (isMuted) colors.textSecondary else colors.textPrimary,
-                    fontSize = if (isBig) 20.sp else if (isMuted) 12.sp else 14.sp,
-                    fontWeight = if (isBig) FontWeight.ExtraBold else FontWeight.Medium,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            val plan = planVuetifyTextNode(obj)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                plan.text?.takeIf(String::isNotBlank)?.let { text ->
+                    NativePluginNodeText(text, props, comp)
+                }
+                plan.children.forEach { RenderVuetifyNode(it, resolveImageUrl, onInvokeApi) }
             }
         }
 
@@ -1582,6 +1616,40 @@ private fun RenderVuetifyNode(
                 Text(ownText, color = colors.textPrimary, fontSize = 14.sp)
             }
             children.forEach { RenderVuetifyNode(it, resolveImageUrl, onInvokeApi) }
+        }
+    }
+}
+
+/** 共用图片加载入口：不记录图片 URL 或内联 payload，加载中及失败时保留尺寸和可访问占位。 */
+@Composable
+private fun RenderVuetifyImage(props: JsonObject, resolveImageUrl: (String?) -> String?) {
+    val rawSrc = props.safeStr("src")?.takeIf(String::isNotBlank) ?: return
+    val resolved = remember(rawSrc, resolveImageUrl) { resolveVuetifyImageSource(rawSrc, resolveImageUrl) }
+    val imageSpec = remember(props) { parseVuetifyImage(props) }
+    val colors = LocalMoviePilotColors.current
+    var loading by remember(resolved) { mutableStateOf(resolved != null) }
+    var failed by remember(resolved) { mutableStateOf(resolved == null) }
+    Box(modifier = vuetifyImageModifier(imageSpec), contentAlignment = Alignment.Center) {
+        if (resolved != null) {
+            AsyncImage(
+                model = resolved,
+                contentDescription = props.safeStr("alt"),
+                contentScale = if (imageSpec.cover) ContentScale.Crop else ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+                onLoading = { loading = true; failed = false },
+                onSuccess = { loading = false; failed = false },
+                onError = { loading = false; failed = true },
+            )
+        }
+        if (loading || failed) {
+            Box(modifier = Modifier.fillMaxSize().background(colors.chipFill), contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (failed) Icons.Rounded.Warning else Icons.Rounded.Image,
+                    contentDescription = if (failed) "图片加载失败" else "图片加载中",
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
     }
 }
@@ -1810,74 +1878,54 @@ private fun RenderApexChart(props: JsonObject) {
     }
 }
 
+/** 表格保留原始单元格节点；纯文字仍用紧凑列样式，富内容通过同一渲染器显示图片。 */
 @Composable
-private fun RenderVuetifyTable(children: JsonArray) {
+private fun RenderVuetifyTable(
+    children: JsonArray,
+    resolveImageUrl: (String?) -> String?,
+    onInvokeApi: (api: String, method: String, paramsJson: String?) -> Unit,
+) {
     val colors = LocalMoviePilotColors.current
-    val rows = remember(children) {
-        val out = mutableListOf<List<String>>()
-        fun extractRows(arr: JsonArray) {
-            arr.forEach { el ->
-                val o = el.safeObj() ?: return@forEach
-                val c = o.safeStr("component").orEmpty().lowercase()
-                val ch = o["content"].safeArr() ?: JsonArray(emptyList())
-                if (c == "tr") {
-                    val cells = ch.mapNotNull { cell ->
-                        val co = cell.safeObj() ?: return@mapNotNull null
-                        co.safeStr("text") ?: collectAllText(co["content"].safeArr() ?: JsonArray(emptyList()))
-                    }
-                    if (cells.isNotEmpty()) out += cells
-                } else {
-                    extractRows(ch)
-                }
-            }
-        }
-        extractRows(children)
-        out
-    }
+    val table = remember(children) { extractVuetifyTableRows(children) }
+    val rows = table.rows
+    val columnWidths = remember(rows) { planVuetifyTableColumnWidths(rows) }
     if (rows.isEmpty()) return
     CinematicPanel(padding = 12.dp, cornerRadius = 18.dp, showsShadow = false) {
         Column(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            rows.take(15).forEachIndexed { rIdx, cells ->
+            if (table.truncated) {
+                Text("表格内容较多，仅显示前 15 行、每行前 6 列；完整内容请在网页版查看。", color = colors.warning, fontSize = 11.sp)
+            }
+            rows.forEachIndexed { rIdx, cells ->
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.padding(vertical = 4.dp)) {
-                    cells.take(6).forEach { cell ->
-                        Text(
-                            text = cell,
-                            color = if (rIdx == 0) colors.textPrimary else colors.textSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (rIdx == 0) FontWeight.Bold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.width(88.dp),
-                        )
+                    cells.forEachIndexed { cIdx, cell ->
+                        val cellWidth = columnWidths[cIdx].dp
+                        if (containsVuetifyVisualContent(cell.vuetifyChildren())) {
+                            Column(modifier = Modifier.width(cellWidth), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                cell.safeStr("text")?.takeIf(String::isNotBlank)?.let {
+                                    Text(it, color = colors.textSecondary, fontSize = 12.sp)
+                                }
+                                cell.vuetifyChildren().forEach { RenderVuetifyNode(it, resolveImageUrl, onInvokeApi) }
+                            }
+                        } else {
+                            Text(
+                                text = cell.safeStr("text") ?: collectAllText(cell.vuetifyChildren()),
+                                color = if (rIdx == 0) colors.textPrimary else colors.textSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (rIdx == 0) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.width(cellWidth),
+                            )
+                        }
                     }
                 }
                 if (rIdx == 0) HorizontalDivider(color = colors.divider)
             }
         }
     }
-}
-
-private fun collectAllText(arr: JsonArray): String {
-    val parts = mutableListOf<String>()
-    arr.forEach { el ->
-        val prim = el.safePrim()?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() && it != "null" }
-        if (prim != null) {
-            parts += prim
-            return@forEach
-        }
-        val o = el.safeObj() ?: return@forEach
-        val compLower = o.safeStr("component")?.lowercase().orEmpty()
-        if (compLower in setOf("style", "script", "link", "meta", "vicon", "v-icon")) return@forEach
-        o.safeStr("text")?.takeIf { it.isNotBlank() }?.let { parts += it }
-        o.vuetifyChildren().takeIf { it.isNotEmpty() }?.let {
-            val nested = collectAllText(it)
-            if (nested.isNotBlank()) parts += nested
-        }
-    }
-    return parts.joinToString(" ").trim()
 }
 
 /** 提取原始 Vuetify 节点树中各 `model` 字段挂载的显隐表达式（支持父级容器继承 `show` / `v-show` / `v-if`）。 */
@@ -1991,6 +2039,7 @@ private fun extractNullSafeFormFields(nodes: JsonArray): List<JsonObject> {
 /** Vue 模块联邦插件加载目标面（对齐 iOS `NativeVuePluginWebContainer.Surface`）。 */
 sealed interface VuePluginSurface {
     data object DataPage : VuePluginSurface
+    data object Dashboard : VuePluginSurface
     data object Config : VuePluginSurface
     data class AppPage(val navKey: String) : VuePluginSurface
 }
@@ -2475,6 +2524,7 @@ fun IsolatedVuePluginWebView(
     pluginId: String,
     session: VuePluginSessionPayload,
     surface: VuePluginSurface = VuePluginSurface.DataPage,
+    mountProps: JsonObject = JsonObject(emptyMap()),
     chromeController: VuePluginChromeController? = null,
     pluginHasPage: Boolean = false,
     onLegacyFallbackChanged: ((Boolean) -> Unit)? = null,
@@ -2487,6 +2537,7 @@ fun IsolatedVuePluginWebView(
             pluginId = pluginId,
             session = session,
             surface = surface,
+            mountProps = mountProps,
             chromeController = chromeController,
             pluginHasPage = pluginHasPage,
             onFallbackToLegacy = {
@@ -2531,7 +2582,7 @@ private fun LegacyIsolatedVuePluginWebView(
                 val encNav = URLEncoder.encode(surface.navKey, "UTF-8")
                 "$allowedOrigin/#/plugin-app/$encId/$encNav"
             }
-            VuePluginSurface.DataPage, VuePluginSurface.Config -> {
+            VuePluginSurface.DataPage, VuePluginSurface.Dashboard, VuePluginSurface.Config -> {
                 "$allowedOrigin/#/plugins?id=$encId&tab=installed"
             }
         }
@@ -2900,6 +2951,18 @@ private fun LegacyIsolatedVuePluginWebView(
             modifier = Modifier
                 .fillMaxSize()
                 .alpha(if (contentVisible) 1f else 0f),
+            onRelease = { view ->
+                // 兼容回退页不进入 WebView 池：离开仪表盘时立即停止加载、解绑桥接并销毁页面，
+                // 避免被移出 Compose 树后 JS 定时器和网络请求继续运行。
+                chromeHost.stop()
+                runCatching { view.removeJavascriptInterface("__mpAndroidChromeHost") }
+                view.stopLoading()
+                view.onPause()
+                view.webChromeClient = null
+                view.clearHistory()
+                view.removeAllViews()
+                view.destroy()
+            },
         )
         if (!contentVisible) {
             NativeCardListSkeleton(

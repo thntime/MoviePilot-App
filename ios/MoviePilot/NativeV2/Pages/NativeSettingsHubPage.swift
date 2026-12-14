@@ -98,7 +98,6 @@ struct NativeSettingsHubPage: View {
             }
             adminTopStatusGrid
             coreWorkflowSection
-            serverMaintenanceSection
           } else {
             memberAccountBindingSection
             memberPlaybackSection
@@ -380,7 +379,7 @@ struct NativeSettingsHubPage: View {
       ) { onNavigate(.mediaServersManage) }
       settingsRowDivider
       navRow(
-        title: t("整理与目录"), subtitle: t("目录映射与刮削"), symbol: "folder.badge.gearshape",
+        title: t("整理与目录"), subtitle: t("目录、存储与刮削"), symbol: "folder.badge.gearshape",
         id: "native-settings-hub-directories"
       ) { onNavigate(.systemModule(.directories)) }
       settingsRowDivider
@@ -404,20 +403,6 @@ struct NativeSettingsHubPage: View {
     let fill = playbackAspectFill ? t("铺满") : t("自适应")
     let rate = playbackDefaultRate == 1.0 ? "1.0x" : String(format: "%.2gx", playbackDefaultRate)
     return "\(fill) · \(rate)"
-  }
-
-  // MARK: - 2.5 分组：服务器维护（管理员专属）
-
-  /// 管理员专属「服务器维护」入口，与 Android / 鸿蒙设置主页对齐，展示服务端版本与更新状态并拉起更新面板。
-  private var serverMaintenanceSection: some View {
-    settingsGroup(t("服务器维护")) {
-      navRow(
-        title: t("服务器更新"),
-        subtitle: serverUpdateStatus?.entrySummary ?? t("检查服务端版本与更新"),
-        symbol: "arrow.clockwise.circle",
-        id: "native-settings-hub-server-update"
-      ) { showsServerUpdate = true }
-    }
   }
 
   /// 仅在管理员会话下静默读取服务端更新状态，切换会话时清空旧值；失败或旧服务端 404 时保留入口可点击查看原因。
@@ -449,7 +434,7 @@ struct NativeSettingsHubPage: View {
       if snapshot.user.isSuperuser {
         settingsRowDivider
         navRow(
-          title: t("服务端通知渠道"), subtitle: t("消息推送配置"), symbol: "bell.badge",
+          title: t("服务端通知渠道"), subtitle: t("连接、通知与交互"), symbol: "bell.badge",
           id: "native-settings-hub-notifications"
         ) { onNavigate(.systemModule(.notifications)) }
       }
@@ -546,6 +531,17 @@ struct NativeSettingsHubPage: View {
   private var accountAndServerSection: some View {
     let host = session.instance.address.url.host ?? session.instance.address.url.absoluteString
     return settingsGroup(t("服务与账号")) {
+      if snapshot.user.isSuperuser {
+        navRow(
+          title: t("服务器更新"),
+          subtitle: serverUpdateStatus?.entrySummary(
+            resourceSearchEnabled: policyStore.isResourceSearchEnabled
+          ) ?? t("检查服务端版本与更新"),
+          symbol: "arrow.clockwise.circle",
+          id: "native-settings-hub-server-update"
+        ) { showsServerUpdate = true }
+        settingsRowDivider
+      }
       if NativePasskeyAuthenticator.isAvailable {
         navRow(
           title: t("通行密钥"), subtitle: t("管理当前账号的登录密钥"), symbol: "key",
@@ -802,6 +798,11 @@ struct NativeChannelAuthorizationPage: View {
   @State private var isGeneratingCode = false
   @State private var showsCreateSheet = false
   @State private var editingMember: NativeChannelMember?
+  @State private var pendingDeleteMember: NativeChannelMember?
+  @State private var isBatchMode = false
+  @State private var selectedMemberIDs: Set<String> = []
+  @State private var isBatchRunning = false
+  @State private var pendingBatchAction: String?
   @State private var feedback: (isError: Bool, text: String)?
 
   var body: some View {
@@ -845,15 +846,26 @@ struct NativeChannelAuthorizationPage: View {
     .toolbar {
       if isSuperuser {
         ToolbarItem(placement: .topBarTrailing) {
-          Button {
-            showsCreateSheet = true
-          } label: {
-            Image(systemName: "plus")
+          HStack(spacing: 14) {
+            if !members.isEmpty {
+              Button(isBatchMode ? "完成" : "批量") {
+                isBatchMode.toggle()
+                if !isBatchMode { selectedMemberIDs.removeAll() }
+              }
+              .font(.subheadline.weight(.medium))
+              .tint(.primary)
+              .accessibilityIdentifier("native-auth-batch-toggle")
+            }
+            Button {
+              showsCreateSheet = true
+            } label: {
+              Image(systemName: "plus")
+            }
+            .tint(.primary)
+            .disabled(channels.isEmpty)
+            .accessibilityLabel("新增渠道授权")
+            .accessibilityIdentifier("native-auth-add")
           }
-          .tint(.primary)
-          .disabled(channels.isEmpty)
-          .accessibilityLabel("新增渠道授权")
-          .accessibilityIdentifier("native-auth-add")
         }
       }
     }
@@ -864,13 +876,97 @@ struct NativeChannelAuthorizationPage: View {
       }
     }
     .sheet(item: $editingMember) { member in
-      NativeChannelAuthEditSheet(session: session, member: member) { msg in
-        feedback = (false, msg)
-        Task { await loadAuthorizations() }
+      NativeChannelAuthEditSheet(
+        session: session,
+        member: member,
+        onSaved: { msg in
+          feedback = (false, msg)
+          Task { await loadAuthorizations() }
+        },
+        onDeleted: { msg in
+          feedback = (false, msg)
+          Task { await loadAuthorizations() }
+        }
+      )
+    }
+    .alert(
+      pendingDeleteMember?.status == "approved" ? "再次确认删除已授权成员" : "删除授权记录",
+      isPresented: Binding(
+        get: { pendingDeleteMember != nil },
+        set: { if !$0 { pendingDeleteMember = nil } })
+    ) {
+      Button("确认删除", role: .destructive) {
+        if let target = pendingDeleteMember {
+          Task { await deleteMember(target) }
+        }
       }
+      Button("取消", role: .cancel) {}
+    } message: {
+      if let target = pendingDeleteMember {
+        if target.status == "approved" {
+          Text(
+            "「\(target.displayName.isEmpty ? target.senderID : target.displayName)」当前处于已授权状态。删除后该成员将立即失去渠道交互权限，历史业务记录保留。确认删除吗？"
+          )
+        } else {
+          Text(
+            "确认永久删除「\(target.displayName.isEmpty ? target.senderID : target.displayName)」的申请或授权记录吗？"
+          )
+        }
+      }
+    }
+    .alert(
+      batchConfirmTitle,
+      isPresented: Binding(
+        get: { pendingBatchAction != nil },
+        set: { if !$0 { pendingBatchAction = nil } })
+    ) {
+      Button("确认执行", role: pendingBatchAction == "delete" ? .destructive : nil) {
+        if let action = pendingBatchAction {
+          Task { await executeBatchAction(action) }
+        }
+      }
+      Button("取消", role: .cancel) {}
+    } message: {
+      Text(batchConfirmMessage)
     }
     .task {
       if isSuperuser { await loadAuthorizations() }
+    }
+  }
+
+  private var selectedBatchMembers: [NativeChannelMember] {
+    filteredMembers.filter { selectedMemberIDs.contains($0.id) }
+  }
+
+  private var batchConfirmTitle: String {
+    switch pendingBatchAction {
+    case "approve": return "批量批准授权"
+    case "reject": return "批量拒绝申请"
+    case "disable": return "批量停用成员"
+    case "delete":
+      let hasApproved = selectedBatchMembers.contains { $0.status == "approved" }
+      return hasApproved ? "再次确认批量删除（含已授权成员）" : "批量删除授权记录"
+    default: return "确认批量操作"
+    }
+  }
+
+  private var batchConfirmMessage: String {
+    let count = selectedBatchMembers.count
+    switch pendingBatchAction {
+    case "approve":
+      return "确认批量批准所选 \(count) 位成员为普通成员角色吗？"
+    case "reject":
+      return "确认批量拒绝所选 \(count) 条申请吗？"
+    case "disable":
+      return "确认批量停用所选 \(count) 位成员的渠道交互权限吗？"
+    case "delete":
+      let approvedCount = selectedBatchMembers.filter { $0.status == "approved" }.count
+      if approvedCount > 0 {
+        return "所选 \(count) 条记录中包含 \(approvedCount) 位已授权成员，删除后将立即撤销其权限，确认继续吗？"
+      }
+      return "确认永久删除所选 \(count) 条授权记录吗？"
+    default:
+      return ""
     }
   }
 
@@ -882,21 +978,30 @@ struct NativeChannelAuthorizationPage: View {
         .padding(.horizontal, 6)
       CinematicPanel(padding: 15) {
         VStack(alignment: .leading, spacing: 10) {
-          Text("在 Telegram、企业微信等机器人会话中发送绑定码，将渠道身份与当前 MoviePilot 账号安全关联。")
+          Text("在 Telegram、企业微信等机器人私聊中发送完整绑定指令，将渠道身份与当前 MoviePilot 账号安全关联（请勿发至群聊，5 分钟内有效）。")
             .font(.caption)
             .foregroundStyle(.secondary)
           if let code = bindingCode {
+            let command = ChannelSettingsHelper.bindingCommand(code: code)
             HStack(spacing: 10) {
-              Text(code)
-                .font(.title3.monospaced().weight(.bold))
-                .foregroundStyle(appearance.accentColor)
-                .textSelection(.enabled)
+              VStack(alignment: .leading, spacing: 3) {
+                Text(command)
+                  .font(.subheadline.monospaced().weight(.bold))
+                  .foregroundStyle(appearance.accentColor)
+                  .textSelection(.enabled)
+                if let expiresAt = bindingExpiresAt {
+                  let remaining = max(0, Int((expiresAt - Date().timeIntervalSince1970).rounded()))
+                  Text(remaining > 0 ? "约 \(remaining) 秒后过期" : "绑定码已过期，请重新生成")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+              }
               Spacer()
               Button {
-                UIPasteboard.general.string = code
-                feedback = (false, "已复制绑定码，5 分钟内有效。")
+                UIPasteboard.general.string = command
+                feedback = (false, "已复制绑定指令「\(command)」，5 分钟内有效。")
               } label: {
-                Label("复制", systemImage: "doc.on.doc")
+                Label("复制指令", systemImage: "doc.on.doc")
                   .font(.caption.weight(.semibold))
                   .foregroundStyle(.white)
                   .padding(.horizontal, 12)
@@ -955,6 +1060,7 @@ struct NativeChannelAuthorizationPage: View {
           }.count
           Button {
             filter = option
+            selectedMemberIDs.removeAll()
           } label: {
             NativeAdaptivePill(
               count > 0 ? "\(option.rawValue) \(count)" : option.rawValue,
@@ -964,6 +1070,36 @@ struct NativeChannelAuthorizationPage: View {
           .buttonStyle(.plain)
         }
         Spacer()
+      }
+
+      if isBatchMode && !filteredMembers.isEmpty {
+        CinematicPanel(padding: 12) {
+          VStack(alignment: .leading, spacing: 10) {
+            HStack {
+              Text("已选 \(selectedBatchMembers.count) / \(filteredMembers.count) 项")
+                .font(.caption.weight(.semibold))
+              Spacer()
+              Button(
+                selectedBatchMembers.count == filteredMembers.count ? "取消全选" : "全选当前"
+              ) {
+                if selectedBatchMembers.count == filteredMembers.count {
+                  selectedMemberIDs.removeAll()
+                } else {
+                  selectedMemberIDs = Set(filteredMembers.map(\.id))
+                }
+              }
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(appearance.accentColor)
+              .buttonStyle(.plain)
+            }
+            HStack(spacing: 8) {
+              batchButton("批准", action: "approve", tint: NativeTheme.success)
+              batchButton("拒绝", action: "reject", tint: NativeTheme.warning)
+              batchButton("停用", action: "disable", tint: .secondary)
+              batchButton("删除", action: "delete", tint: NativeTheme.danger)
+            }
+          }
+        }
       }
 
       if isLoading && members.isEmpty {
@@ -981,10 +1117,25 @@ struct NativeChannelAuthorizationPage: View {
           VStack(spacing: 0) {
             ForEach(Array(filteredMembers.enumerated()), id: \.element.id) { idx, member in
               if idx > 0 { CinematicFormDivider() }
+              let isSelected = selectedMemberIDs.contains(member.id)
               Button {
-                editingMember = member
+                if isBatchMode {
+                  if isSelected {
+                    selectedMemberIDs.remove(member.id)
+                  } else {
+                    selectedMemberIDs.insert(member.id)
+                  }
+                } else {
+                  editingMember = member
+                }
               } label: {
                 HStack(spacing: 13) {
+                  if isBatchMode {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                      .font(.system(size: 20, weight: .medium))
+                      .foregroundStyle(
+                        isSelected ? appearance.accentColor : Color.secondary.opacity(0.5))
+                  }
                   NativeBrandIcon(
                     kind: .notification, type: member.channel, size: 38, cornerRadius: 10)
                   VStack(alignment: .leading, spacing: 4) {
@@ -1010,18 +1161,102 @@ struct NativeChannelAuthorizationPage: View {
                     }
                   }
                   Spacer()
-                  Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary.opacity(0.55))
+                  if !isBatchMode {
+                    Image(systemName: "chevron.right")
+                      .font(.footnote.weight(.semibold))
+                      .foregroundStyle(.secondary.opacity(0.55))
+                  }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
                 .contentShape(Rectangle())
               }
               .buttonStyle(.plain)
+              .contextMenu {
+                Button {
+                  editingMember = member
+                } label: {
+                  Label("审批与编辑权限", systemImage: "pencil")
+                }
+                Divider()
+                Button(role: .destructive) {
+                  pendingDeleteMember = member
+                } label: {
+                  Label("删除记录", systemImage: "trash")
+                }
+              }
             }
           }
         }
+      }
+    }
+  }
+
+  private func batchButton(_ title: String, action: String, tint: Color) -> some View {
+    Button {
+      pendingBatchAction = action
+    } label: {
+      Text(title)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(tint)
+        .frame(maxWidth: .infinity, minHeight: 34)
+        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .disabled(isBatchRunning || selectedBatchMembers.isEmpty)
+  }
+
+  private func deleteMember(_ member: NativeChannelMember) async {
+    let payload = ChannelMemberDeletePayload(
+      expectedUpdatedAt: member.updatedAt,
+      confirmApproved: member.status == "approved"
+    )
+    do {
+      let body = try JSONEncoder().encode(payload)
+      let ep = try APIEndpoint(path: ["authorization", member.id], method: .delete, body: body)
+      try await session.perform(ep, requiring: .init(category: .admin))
+      feedback = (false, "已删除渠道授权记录。")
+      await loadAuthorizations()
+    } catch {
+      if (error as? APIError) == .httpStatus(409) {
+        feedback = (true, "该成员授权状态已变化，已刷新最新列表。")
+        await loadAuthorizations()
+      } else {
+        feedback = (true, "删除渠道授权记录失败，请稍后重试。")
+      }
+    }
+  }
+
+  private func executeBatchAction(_ action: String) async {
+    let targets = selectedBatchMembers
+    guard !targets.isEmpty else { return }
+    isBatchRunning = true
+    defer { isBatchRunning = false }
+    let defaultScopes =
+      policyStore.isResourceSearchEnabled
+      ? ["search", "subscribe", "download"] : ["subscribe", "download"]
+    let payload = ChannelMemberBatchPayload(
+      action: action,
+      members: targets.map {
+        ChannelMemberBatchTargetPayload(id: $0.id, expectedUpdatedAt: $0.updatedAt)
+      },
+      scopes: defaultScopes,
+      confirmApproved: action == "delete" && targets.contains { $0.status == "approved" }
+    )
+    do {
+      let body = try JSONEncoder().encode(payload)
+      let ep = try APIEndpoint(path: ["authorization", "batch"], method: .post, body: body)
+      try await session.perform(ep, requiring: .init(category: .admin))
+      selectedMemberIDs.removeAll()
+      isBatchMode = false
+      feedback = (false, "已完成对 \(targets.count) 条授权记录的批量操作。")
+      await loadAuthorizations()
+    } catch {
+      if (error as? APIError) == .httpStatus(409) {
+        feedback = (true, "部分成员状态已在别处变更，批量操作已中止并自动刷新列表。")
+        await loadAuthorizations()
+      } else {
+        feedback = (true, "批量操作失败，请稍后重试。")
       }
     }
   }
@@ -1234,6 +1469,7 @@ private struct NativeChannelAuthEditSheet: View {
   let session: NativeSession
   let member: NativeChannelMember
   let onSaved: (String) -> Void
+  let onDeleted: (String) -> Void
 
   @Environment(\.dismiss) private var dismiss
   @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
@@ -1243,12 +1479,19 @@ private struct NativeChannelAuthEditSheet: View {
   @State private var scopes: Set<String>
   @State private var isSubmitting = false
   @State private var showsAdminConfirm = false
+  @State private var showsDeleteConfirm = false
   @State private var errorMsg: String?
 
-  init(session: NativeSession, member: NativeChannelMember, onSaved: @escaping (String) -> Void) {
+  init(
+    session: NativeSession,
+    member: NativeChannelMember,
+    onSaved: @escaping (String) -> Void,
+    onDeleted: @escaping (String) -> Void
+  ) {
     self.session = session
     self.member = member
     self.onSaved = onSaved
+    self.onDeleted = onDeleted
     _status = State(initialValue: member.status == "pending" ? "approved" : member.status)
     _role = State(initialValue: member.role)
     _scopes = State(initialValue: Set(member.scopes))
@@ -1367,6 +1610,20 @@ private struct NativeChannelAuthEditSheet: View {
                 }
               }
             }
+
+            Button(role: .destructive) {
+              showsDeleteConfirm = true
+            } label: {
+              Label("删除该授权记录", systemImage: "trash")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(NativeTheme.danger)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(
+                  NativeTheme.danger.opacity(0.12),
+                  in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(isSubmitting)
           }
           .padding(.horizontal, CinematicStyle.margin)
           .padding(.vertical, 14)
@@ -1403,6 +1660,19 @@ private struct NativeChannelAuthEditSheet: View {
             : "授予管理员角色后，该渠道成员将拥有订阅、下载与定时任务的全部权限。"
         )
       }
+      .alert(
+        member.status == "approved" ? "再次确认删除已授权成员" : "删除授权记录",
+        isPresented: $showsDeleteConfirm
+      ) {
+        Button("确认删除", role: .destructive) { Task { await deleteRecord() } }
+        Button("取消", role: .cancel) {}
+      } message: {
+        Text(
+          member.status == "approved"
+            ? "该成员当前已授权，删除后将立即撤销渠道交互权限，确认永久删除吗？"
+            : "确认永久删除该渠道申请或授权记录吗？"
+        )
+      }
     }
     .nativeGlassSheet()
   }
@@ -1437,12 +1707,75 @@ private struct NativeChannelAuthEditSheet: View {
       errorMsg = "更新授权失败，请稍后重试。"
     }
   }
+
+  private func deleteRecord() async {
+    isSubmitting = true
+    errorMsg = nil
+    defer { isSubmitting = false }
+    let payload = ChannelMemberDeletePayload(
+      expectedUpdatedAt: member.updatedAt,
+      confirmApproved: member.status == "approved"
+    )
+    do {
+      let body = try JSONEncoder().encode(payload)
+      let ep = try APIEndpoint(path: ["authorization", member.id], method: .delete, body: body)
+      try await session.perform(ep, requiring: .init(category: .admin))
+      onDeleted("已删除渠道授权记录。")
+      dismiss()
+    } catch {
+      if (error as? APIError) == .httpStatus(409) {
+        errorMsg = "该成员授权状态已在别处更新，请关闭刷新后重试。"
+      } else {
+        errorMsg = "删除授权记录失败，请稍后重试。"
+      }
+    }
+  }
 }
 
 // MARK: - 2. 订阅与搜索设置页（站点范围 + 规则组 + 订阅模式）
 
+/// 两个设置入口共用同一音乐范围，旧服务端或读取失败时不产生可写草稿。
+struct NativeMusicSiteScope: Sendable {
+  let available: Set<Int>
+  let search: Set<Int>?
+  let subscribe: Set<Int>?
+
+  /// 分别读取两类音乐站点，旧版本缺少订阅配置时仍可维护搜索范围。
+  @MainActor private static func selection(_ key: String, session: NativeSession) async -> Set<Int>?
+  {
+    do {
+      let endpoint = try APIEndpoint(path: ["system", "setting", key])
+      let value = try await session.request(
+        endpoint, as: NativeSettingValue<[Int]>.self, requiring: .init(category: .admin)
+      ).value.value
+      return Set(value ?? [])
+    } catch {
+      return nil
+    }
+  }
+
+  /// 两种范围共享同一份音乐站点目录，读取失败时不开放写入。
+  @MainActor static func load(session: NativeSession, enabled: Bool) async -> Self? {
+    guard enabled else { return nil }
+    do {
+      let catalog = try APIEndpoint(path: ["site", "media", "music"])
+      async let search = selection("MusicIndexerSites", session: session)
+      async let subscribe = selection("MusicRssSites", session: session)
+      let sites = try await session.request(
+        catalog, as: [NativeSimpleSiteOption].self, requiring: .init(category: .admin)
+      ).value
+      return await Self(
+        available: Set(sites.filter(\.isActive).map(\.id)), search: search, subscribe: subscribe)
+    } catch {
+      return nil
+    }
+  }
+}
+
+/// 订阅与搜索配置页，音乐规则入口随服务端全局策略显隐。
 @MainActor
 struct NativeSubscribeSearchSettingsPage: View {
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   let session: NativeSession
 
   @ObservedObject private var appearance = NativeAppearanceStore.shared
@@ -1450,13 +1783,19 @@ struct NativeSubscribeSearchSettingsPage: View {
   @State private var allRuleGroups: [String] = []
   @State private var rssSites: Set<Int> = []
   @State private var indexerSites: Set<Int> = []
+  @State private var musicSiteIDs: Set<Int>?
+  @State private var musicIndexerSites: Set<Int> = []
+  @State private var musicRssSites: Set<Int> = []
+  @State private var musicRssLoaded = false
+  @State private var musicSearchLoaded = false
   @State private var subscribeRuleGroups: Set<String> = []
   @State private var bestVersionRuleGroups: Set<String> = []
   @State private var searchRuleGroups: Set<String> = []
-  @State private var subscribeMode = "auto"
+  @State private var policy = NativeSubscriptionPolicy()
+  @State private var strategy = "smart"
   @State private var editingDefaultRuleType: String?
-  @State private var isLoading = true
-  @State private var hasLoaded = false
+  @State private var isLoading = false
+  @State private var writeState = NativeSettingsWriteState()
   @State private var isSaving = false
   @State private var feedback: (isError: Bool, text: String)?
 
@@ -1475,14 +1814,19 @@ struct NativeSubscribeSearchSettingsPage: View {
                 .foregroundStyle(feedback.isError ? NativeTheme.warning : NativeTheme.success)
                 Text(feedback.text).font(.subheadline.weight(.medium))
                 Spacer()
+                if feedback.isError && !hasChanges {
+                  Button("重试") { Task { await loadAll(force: true) } }
+                    .disabled(isLoading || isSaving)
+                    .accessibilityIdentifier("native-settings-subscribe-retry")
+                }
               }
             }
           }
 
-          if isLoading {
+          if isLoading || (!writeState.isLoaded && feedback == nil) {
             NativeCardListSkeletonView(count: 3, style: .formPanel)
               .transition(.opacity)
-          } else {
+          } else if writeState.isLoaded {
             // 站点范围
             VStack(alignment: .leading, spacing: 10) {
               Text("站点范围").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
@@ -1497,6 +1841,7 @@ struct NativeSubscribeSearchSettingsPage: View {
                       "订阅站点", value: rssSites.isEmpty ? "全部启用站点" : "已选 \(rssSites.count) 站")
                   }
                   .buttonStyle(.plain)
+                  .accessibilityIdentifier("native-settings-rss-sites")
                   CinematicFormDivider()
                   NavigationLink {
                     NativeSiteScopePickerView(
@@ -1508,6 +1853,39 @@ struct NativeSubscribeSearchSettingsPage: View {
                       value: indexerSites.isEmpty ? "全部启用站点" : "已选 \(indexerSites.count) 站")
                   }
                   .buttonStyle(.plain)
+                  .accessibilityIdentifier("native-settings-indexer-sites")
+                  if policyStore.isMusicEnabled, musicSearchLoaded, let musicSiteIDs {
+                    CinematicFormDivider()
+                    NavigationLink {
+                      NativeSiteScopePickerView(
+                        session: session, title: "音乐搜索站点",
+                        sites: allSites.filter { musicSiteIDs.contains($0.id) },
+                        selection: $musicIndexerSites)
+                    } label: {
+                      pickerRow(
+                        "音乐搜索站点",
+                        value: musicIndexerSites.isEmpty
+                          ? "全部音乐站点" : "已选 \(musicIndexerSites.count) 站")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("native-settings-music-indexer-sites")
+                  }
+                  if policyStore.isMusicEnabled, musicRssLoaded, let musicSiteIDs {
+                    CinematicFormDivider()
+                    NavigationLink {
+                      NativeSiteScopePickerView(
+                        session: session, title: "音乐订阅站点",
+                        sites: allSites.filter { musicSiteIDs.contains($0.id) },
+                        selection: $musicRssSites)
+                    } label: {
+                      pickerRow(
+                        "音乐订阅站点",
+                        value: musicRssSites.isEmpty
+                          ? "全部音乐站点" : "已选 \(musicRssSites.count) 站")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("native-settings-music-rss-sites")
+                  }
                 }
               }
             }
@@ -1573,74 +1951,25 @@ struct NativeSubscribeSearchSettingsPage: View {
                   }
                   .buttonStyle(.plain)
                   .accessibilityIdentifier("native-settings-default-rule-tv")
-                  CinematicFormDivider()
-                  Button {
-                    editingDefaultRuleType = "音乐"
-                  } label: {
-                    pickerRow("音乐默认订阅规则", value: "音质与码率预设")
+                  if policyStore.isMusicEnabled {
+                    CinematicFormDivider()
+                    Button {
+                      editingDefaultRuleType = "音乐"
+                    } label: {
+                      pickerRow("音乐默认订阅规则", value: "音质与码率预设")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("native-settings-default-rule-music")
                   }
-                  .buttonStyle(.plain)
-                  .accessibilityIdentifier("native-settings-default-rule-music")
                 }
               }
             }
 
-            // 订阅模式
-            VStack(alignment: .leading, spacing: 10) {
-              Text("订阅刷新模式").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-              CinematicPanel(padding: 0) {
-                Menu {
-                  Button {
-                    subscribeMode = "auto"
-                  } label: {
-                    if subscribeMode == "auto" {
-                      Label("自动", systemImage: "checkmark")
-                    } else {
-                      Text("自动")
-                    }
-                  }
-                  Button {
-                    subscribeMode = "spider"
-                  } label: {
-                    if subscribeMode == "spider" {
-                      Label("站点抓取", systemImage: "checkmark")
-                    } else {
-                      Text("站点抓取")
-                    }
-                  }
-                  Button {
-                    subscribeMode = "rss"
-                  } label: {
-                    if subscribeMode == "rss" {
-                      Label("RSS 订阅", systemImage: "checkmark")
-                    } else {
-                      Text("RSS 订阅")
-                    }
-                  }
-                } label: {
-                  HStack(spacing: 10) {
-                    Text("订阅模式").font(.body).foregroundStyle(.primary)
-                    Spacer()
-                    Text(
-                      subscribeMode == "spider"
-                        ? "站点抓取" : (subscribeMode == "rss" ? "RSS 订阅" : "自动")
-                    )
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.up.chevron.down")
-                      .font(.caption.weight(.medium))
-                      .foregroundStyle(.secondary.opacity(0.65))
-                  }
-                  .padding(.horizontal, 16).padding(.vertical, 14)
-                  .frame(minHeight: 56)
-                  .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-              }
-            }
+            subscriptionPolicyPanel
+            searchPolicyPanel
           }
         }
+        .disabled(isSaving)
         .frame(maxWidth: 740, alignment: .leading)
         .padding(.horizontal, CinematicStyle.margin)
         .padding(.vertical, 16)
@@ -1665,12 +1994,16 @@ struct NativeSubscribeSearchSettingsPage: View {
           }
         }
         .tint(.primary)
-        .disabled(isSaving || isLoading)
+        .disabled(isSaving || isLoading || !hasChanges)
+        .accessibilityIdentifier("native-settings-subscribe-save")
       }
     }
     .sheet(
       isPresented: Binding(
-        get: { editingDefaultRuleType != nil },
+        get: {
+          editingDefaultRuleType != nil
+            && (policyStore.isMusicEnabled || editingDefaultRuleType != "音乐")
+        },
         set: { if !$0 { editingDefaultRuleType = nil } }
       )
     ) {
@@ -1684,6 +2017,100 @@ struct NativeSubscribeSearchSettingsPage: View {
     .task { await loadAll(force: false) }
   }
 
+  /// 定时搜索关闭时隐藏周期，用户仍可直接修改普通订阅的补全策略。
+  private var subscriptionPolicyPanel: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("订阅与刷新").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+      CinematicPanel(padding: 0) {
+        VStack(spacing: 0) {
+          policyMenu("订阅模式", selection: $policy.mode, options: ["spider", "rss"], id: "mode") {
+            ["spider": "自动", "rss": "RSS 订阅"][$0] ?? $0
+          }
+          CinematicFormDivider()
+          policyMenu(
+            "刷新周期", selection: $policy.refreshMinutes,
+            options: [5, 10, 20, 30, 60, 720, 1440], id: "refresh"
+          ) { "\($0) 分钟" }
+          CinematicFormDivider()
+          policyMenu(
+            "补全搜索策略", selection: $strategy,
+            options: ["smart", "full", "single_page"], id: "strategy"
+          ) {
+            ["smart": "智能", "full": "全量", "single_page": "单页"][$0] ?? $0
+          }
+          CinematicFormDivider()
+          policyToggle("定时搜索", selection: $policy.timedSearch, id: "timed")
+          if policy.timedSearch {
+            CinematicFormDivider()
+            policyMenu("搜索周期", selection: $policy.searchHours, options: [24, 72, 168], id: "hours")
+            {
+              "\($0) 小时"
+            }
+          }
+          CinematicFormDivider()
+          policyToggle("检查本地媒体库", selection: $policy.checkLibrary, id: "library")
+        }
+      }
+      Text("洗版订阅始终使用全量搜索").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 8)
+    }
+  }
+
+  /// 搜索和下载项与订阅页其它分组采用相同的外边距和行高。
+  private var searchPolicyPanel: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("搜索与下载").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+      CinematicPanel(padding: 0) {
+        VStack(spacing: 0) {
+          HStack {
+            Text("下载标签").fixedSize()
+            TextField("MOVIEPILOT", text: $policy.torrentTag)
+              .textInputAutocapitalization(.never).autocorrectionDisabled()
+              .multilineTextAlignment(.trailing)
+              .accessibilityIdentifier("native-policy-tag")
+          }.padding(.horizontal, 16).frame(minHeight: 56)
+          CinematicFormDivider()
+          policyToggle("多名称搜索", selection: $policy.multipleNames, id: "names")
+          CinematicFormDivider()
+          policyToggle("下载站点字幕", selection: $policy.downloadSubtitle, id: "subtitle")
+        }
+      }
+    }
+  }
+
+  /// 选项绑定原始标识，已有自定义值可以保留到用户明确改选。
+  private func policyMenu<Value: Hashable>(
+    _ title: String, selection: Binding<Value>,
+    options: [Value], id: String, label: @escaping (Value) -> String
+  ) -> some View {
+    Menu {
+      ForEach(options, id: \.self) { option in
+        Button {
+          selection.wrappedValue = option
+        } label: {
+          if selection.wrappedValue == option {
+            Label(label(option), systemImage: "checkmark")
+          } else {
+            Text(label(option))
+          }
+        }
+      }
+    } label: {
+      pickerRow(title, value: label(selection.wrappedValue))
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier("native-policy-\(id)")
+  }
+
+  /// 为可独立保存的环境开关提供统一的点击区域和可访问性标识。
+  private func policyToggle(_ title: String, selection: Binding<Bool>, id: String) -> some View {
+    Toggle(title, isOn: selection).tint(appearance.accentColor)
+      .padding(.horizontal, 16).frame(minHeight: 56)
+      .accessibilityIdentifier("native-policy-\(id)")
+  }
+
+  /// 显示当前草稿的选择摘要，具体编辑在子选择页中完成。
   private func pickerRow(_ title: String, value: String) -> some View {
     HStack {
       Text(title).font(.body).foregroundStyle(.primary)
@@ -1698,100 +2125,172 @@ struct NativeSubscribeSearchSettingsPage: View {
     .contentShape(Rectangle())
   }
 
-  /// 仅在首次进入或用户显式下拉刷新时拉取后端配置，防止从子选择页返回时 `.task` 重跑覆盖尚未保存的新选择。
-  private func loadAll(force: Bool) async {
-    guard force || !hasLoaded else { return }
-    hasLoaded = true
-    isLoading = true
-    defer { isLoading = false }
-    async let sitesTask: [NativeSimpleSiteOption]? = {
-      guard let ep = try? APIEndpoint(path: ["site"], trailingSlash: true) else { return nil }
-      return try? await session.request(
-        ep, as: [NativeSimpleSiteOption].self, requiring: .init(category: .admin)
-      ).value
-    }()
-    async let groupsTask: [String]? = {
-      guard
-        let ep = try? APIEndpoint(
-          path: ["rule", "groups"], query: [URLQueryItem(name: "include_usage", value: "false")])
-      else { return nil }
-      return try? await session.request(
-        ep, as: NativeRuleGroupNamesBox.self, requiring: .init(category: .discovery)
-      ).value.names
-    }()
-    async let rssTask: [Int]? = readSetting("RssSites", as: [Int].self)
-    async let idxTask: [Int]? = readSetting("IndexerSites", as: [Int].self)
-    async let subGrpTask: [String]? = readSetting("SubscribeFilterRuleGroups", as: [String].self)
-    async let bestGrpTask: [String]? = readSetting("BestVersionFilterRuleGroups", as: [String].self)
-    async let schGrpTask: [String]? = readSetting("SearchFilterRuleGroups", as: [String].self)
-    async let envTask: [String: JSONValue]? = {
-      guard let ep = try? APIEndpoint(path: ["system", "env"]) else { return nil }
-      return try? await session.request(
-        ep, as: [String: JSONValue].self, requiring: .init(category: .admin)
-      ).value
-    }()
+  /// 将表单草稿转换为稳定排序的值，仅用于与成功读取的基线比较。
+  private var draftValues: [String: JSONValue] {
+    var values: [String: JSONValue] = [
+      "RssSites": .array(rssSites.sorted().map { .number(Double($0)) }),
+      "IndexerSites": .array(indexerSites.sorted().map { .number(Double($0)) }),
+      "SubscribeFilterRuleGroups": .array(subscribeRuleGroups.sorted().map(JSONValue.string)),
+      "BestVersionFilterRuleGroups": .array(bestVersionRuleGroups.sorted().map(JSONValue.string)),
+      "SearchFilterRuleGroups": .array(searchRuleGroups.sorted().map(JSONValue.string)),
+      "SubscribeSearchStrategy": .string(strategy),
+    ]
+    values.merge(policy.values) { _, latest in latest }
+    if policyStore.isMusicEnabled, musicRssLoaded {
+      values["MusicRssSites"] = .array(musicRssSites.sorted().map { .number(Double($0)) })
+    }
+    if policyStore.isMusicEnabled, musicSearchLoaded {
+      values["MusicIndexerSites"] = .array(musicIndexerSites.sorted().map { .number(Double($0)) })
+    }
+    return values
+  }
 
-    let (sites, groups, rss, idx, sg, bg, scg, env) = await (
-      sitesTask, groupsTask, rssTask, idxTask, subGrpTask, bestGrpTask, schGrpTask, envTask
-    )
-    if let sites { allSites = sites.filter(\.isActive) }
-    if let groups { allRuleGroups = groups }
-    if let rss { rssSites = Set(rss) }
-    if let idx { indexerSites = Set(idx) }
-    if let sg { subscribeRuleGroups = Set(sg) }
-    if let bg { bestVersionRuleGroups = Set(bg) }
-    if let scg { searchRuleGroups = Set(scg) }
-    if let env, case .string(let mode) = env["SUBSCRIBE_MODE"], !mode.isEmpty {
-      subscribeMode = mode
+  /// 未读取到基线或用户未改动字段时，不开放保存。
+  private var pendingChanges: [String: JSONValue] {
+    writeState.pendingChanges(in: draftValues).filter { key, _ in
+      key != "SUBSCRIBE_SEARCH_INTERVAL" || policy.timedSearch
     }
   }
 
-  private func readSetting<T: Decodable & Sendable>(_ key: String, as type: T.Type) async -> T? {
-    guard let ep = try? APIEndpoint(path: ["system", "setting", key]) else { return nil }
-    return try? await session.request(
-      ep, as: NativeSettingBox<T>.self, requiring: .init(category: .admin)
+  /// 隐藏的周期不触发保存。
+  private var hasChanges: Bool { !pendingChanges.isEmpty }
+
+  /// 全部必需请求成功后才同步表单；返回子页及读取失败均不覆盖尚未保存的草稿。
+  private func loadAll(force: Bool) async {
+    guard !isLoading, !isSaving, force || !writeState.isLoaded else { return }
+    guard !hasChanges else {
+      feedback = (true, "请先保存当前修改，再刷新设置。")
+      return
+    }
+    isLoading = true
+    defer { isLoading = false }
+    do {
+      let sitesEndpoint = try APIEndpoint(path: ["site"], trailingSlash: true)
+      let groupsEndpoint = try APIEndpoint(
+        path: ["rule", "groups"], query: [URLQueryItem(name: "include_usage", value: "false")])
+      let envEndpoint = try APIEndpoint(path: ["system", "env"])
+      async let sitesTask = session.request(
+        sitesEndpoint, as: [NativeSimpleSiteOption].self, requiring: .init(category: .admin)
+      ).value
+      async let groupsTask = session.request(
+        groupsEndpoint, as: NativeRuleGroupNamesBox.self, requiring: .init(category: .discovery)
+      ).value.names
+      async let rssTask = readSetting("RssSites", as: [Int].self)
+      async let idxTask = readSetting("IndexerSites", as: [Int].self)
+      async let musicTask = NativeMusicSiteScope.load(
+        session: session, enabled: policyStore.isMusicEnabled)
+      async let subGrpTask = readSetting("SubscribeFilterRuleGroups", as: [String].self)
+      async let bestGrpTask = readSetting("BestVersionFilterRuleGroups", as: [String].self)
+      async let schGrpTask = readSetting("SearchFilterRuleGroups", as: [String].self)
+      async let strategyTask = readSetting("SubscribeSearchStrategy", as: String.self)
+      async let envTask = session.request(
+        envEndpoint, as: NativeSubscriptionPolicy.self, requiring: .init(category: .admin)
+      ).value
+      let (sites, groups, rss, idx, sg, bg, scg, env) = try await (
+        sitesTask, groupsTask, rssTask, idxTask, subGrpTask, bestGrpTask, schGrpTask, envTask
+      )
+      let loadedStrategy = try await strategyTask ?? "smart"
+      guard !loadedStrategy.isEmpty, !env.mode.isEmpty, env.refreshMinutes > 0, env.searchHours > 0
+      else {
+        throw CocoaError(.coderInvalidValue)
+      }
+      let music = await musicTask
+      try Task.checkCancellation()
+      musicSiteIDs = music?.available
+      musicSearchLoaded = music?.search != nil
+      musicRssLoaded = music?.subscribe != nil
+      musicIndexerSites = music?.search ?? []
+      musicRssSites = music?.subscribe ?? []
+      allSites = sites.filter(\.isActive)
+      allRuleGroups = groups
+      rssSites = Set(rss ?? [])
+      indexerSites = Set(idx ?? [])
+      subscribeRuleGroups = Set(sg ?? [])
+      bestVersionRuleGroups = Set(bg ?? [])
+      searchRuleGroups = Set(scg ?? [])
+      policy = env
+      strategy = loadedStrategy
+      writeState.load(draftValues)
+      feedback = nil
+    } catch is CancellationError {
+      return
+    } catch {
+      feedback = (true, "读取订阅与搜索设置失败，当前修改已保留，请重试。")
+    }
+  }
+
+  /// 显式 null 代表未配置；网络、权限、缺键及类型错误继续抛出，不能降级为空配置。
+  private func readSetting<T: Decodable & Sendable>(_ key: String, as type: T.Type) async throws
+    -> T?
+  {
+    let endpoint = try APIEndpoint(path: ["system", "setting", key])
+    return try await session.request(
+      endpoint, as: NativeSettingValue<T>.self, requiring: .init(category: .admin)
     ).value.value
   }
 
+  /// 只保存有基线的修改项，每项成功即推进基线；失败项保留原草稿供重试。
   private func saveAll() async {
+    guard !isSaving, !isLoading, hasChanges else { return }
+    let changes = pendingChanges
     isSaving = true
     defer { isSaving = false }
+    var savedCount = 0
     do {
-      try await postSetting("RssSites", value: Array(rssSites).sorted())
-      try await postSetting("IndexerSites", value: Array(indexerSites).sorted())
-      try await postSetting("SubscribeFilterRuleGroups", value: Array(subscribeRuleGroups).sorted())
-      try await postSetting(
-        "BestVersionFilterRuleGroups", value: Array(bestVersionRuleGroups).sorted())
-      try await postSetting("SearchFilterRuleGroups", value: Array(searchRuleGroups).sorted())
-      let envBody = try JSONEncoder().encode(["SUBSCRIBE_MODE": subscribeMode])
-      let envEp = try APIEndpoint(path: ["system", "env"], method: .post, body: envBody)
-      try await session.perform(envEp, requiring: .init(category: .admin))
+      for key in [
+        "RssSites", "IndexerSites", "MusicIndexerSites", "MusicRssSites",
+        "SubscribeFilterRuleGroups",
+        "BestVersionFilterRuleGroups",
+        "SearchFilterRuleGroups", "SubscribeSearchStrategy",
+      ] + policy.values.keys.sorted() {
+        guard let value = changes[key] else { continue }
+        try Task.checkCancellation()
+        if policy.values[key] != nil {
+          let body = try JSONEncoder().encode([key: value])
+          let endpoint = try APIEndpoint(path: ["system", "env"], method: .post, body: body)
+          try await session.perform(endpoint, requiring: .init(category: .admin))
+        } else {
+          try await postSetting(key, value: value)
+        }
+        writeState.confirmSaved(key: key, value: value)
+        savedCount += 1
+      }
       feedback = (false, "已保存订阅与搜索设置。")
     } catch {
-      feedback = (true, "保存部分设置失败，请稍后重试。")
+      feedback = (
+        true,
+        savedCount > 0
+          ? "已保存 \(savedCount) 项，其余设置保存失败，修改已保留，请再次保存。"
+          : "保存失败，修改已保留，请再次保存。"
+      )
     }
   }
 
-  private func postSetting<T: Encodable>(_ key: String, value: T) async throws {
+  /// 提交单项变更并保留后端失败语义，不能将业务失败响应当作成功。
+  private func postSetting(_ key: String, value: JSONValue) async throws {
     let body = try JSONEncoder().encode(value)
-    let ep = try APIEndpoint(path: ["system", "setting", key], method: .post, body: body)
-    try await session.perform(ep, requiring: .init(category: .admin))
+    let endpoint = try APIEndpoint(path: ["system", "setting", key], method: .post, body: body)
+    try await session.perform(endpoint, requiring: .init(category: .admin))
   }
 }
 
 // MARK: - 2.5 独立媒体数据源设置页（动态读取后端已启用数据源 + 优先级排序）
 
+/// 媒体来源选择与排序页，隐藏音乐时保留完整来源偏好。
 @MainActor
 struct NativeMediaSourceSettingsPage: View {
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   let session: NativeSession
 
   @ObservedObject private var appearance = NativeAppearanceStore.shared
-  @State private var availableChoices: [NativeBrandChoiceItem] = Self.defaultChoices
+  @State private var availableChoices: [NativeBrandChoiceItem] = []
   @State private var orderedSelection: [String] = []
-  @State private var isLoading = true
+  @State private var isLoading = false
+  @State private var writeState = NativeSettingsWriteState()
   @State private var isSaving = false
   @State private var feedback: (isError: Bool, text: String)?
 
+  /// 后端实际启用的媒体数据源目录记录。
   private struct BackendMediaSourceRecord: Decodable, Sendable {
     let name: String?
     let mediaSource: String
@@ -1802,13 +2301,6 @@ struct NativeMediaSourceSettingsPage: View {
       case mediaTypes = "media_types"
     }
   }
-
-  private static let defaultChoices: [NativeBrandChoiceItem] = [
-    NativeBrandChoiceItem(id: "themoviedb", title: "TheMovieDb", subtitle: "全球影视元数据"),
-    NativeBrandChoiceItem(id: "douban", title: "豆瓣", subtitle: "中文影评与榜单"),
-    NativeBrandChoiceItem(id: "bangumi", title: "Bangumi", subtitle: "番剧与动画索引"),
-    NativeBrandChoiceItem(id: "musicbrainz", title: "MusicBrainz", subtitle: "音乐专辑与曲目"),
-  ]
 
   private static let builtInPresets: [String: NativeBrandChoiceItem] = Dictionary(
     uniqueKeysWithValues: [
@@ -1823,11 +2315,24 @@ struct NativeMediaSourceSettingsPage: View {
       NativeBrandChoiceItem(id: "doubanmusic", title: "豆瓣音乐", subtitle: "中文音乐专辑与评分"),
     ].map { ($0.id, $0) })
 
+  /// 展示源目录仅包含当前策略允许的来源，隐藏设置仍保留在草稿中。
+  private var visibleChoices: [NativeBrandChoiceItem] {
+    availableChoices.filter { policyStore.policy.allowsMediaSource($0.id) }
+  }
+
+  /// 使用可见来源计算数量和排序，避免空白行及隐藏来源计数。
+  private var visibleSelection: [String] {
+    orderedSelection.filter { id in visibleChoices.contains { $0.id == id } }
+  }
+
+  /// 修改可见勾选项时保留音乐关闭期间隐藏的数据源配置。
   private var selectionSetBinding: Binding<Set<String>> {
     Binding(
-      get: { Set(orderedSelection) },
+      get: { Set(visibleSelection) },
       set: { nextSet in
-        var updated = orderedSelection.filter { nextSet.contains($0) }
+        var updated = orderedSelection.filter { id in
+          nextSet.contains(id) || !visibleChoices.contains(where: { $0.id == id })
+        }
         for choice in availableChoices
         where nextSet.contains(choice.id) && !updated.contains(choice.id) {
           updated.append(choice.id)
@@ -1852,6 +2357,11 @@ struct NativeMediaSourceSettingsPage: View {
                 .foregroundStyle(feedback.isError ? NativeTheme.warning : NativeTheme.success)
                 Text(feedback.text).font(.subheadline.weight(.medium))
                 Spacer()
+                if feedback.isError && !hasChanges {
+                  Button("重试") { Task { await load(force: true) } }
+                    .disabled(isLoading || isSaving)
+                    .accessibilityIdentifier("native-settings-media-source-retry")
+                }
               }
             }
           }
@@ -1866,7 +2376,7 @@ struct NativeMediaSourceSettingsPage: View {
                 NativeSkeletonBlock(width: 52, height: 12, cornerRadius: 5)
                   .nativeSkeletonShimmer()
               } else {
-                Text(orderedSelection.isEmpty ? "未选择" : "已选 \(orderedSelection.count) 个")
+                Text(visibleSelection.isEmpty ? "未选择" : "已选 \(visibleSelection.count) 个")
                   .font(.caption)
                   .foregroundStyle(.secondary)
               }
@@ -1876,10 +2386,10 @@ struct NativeMediaSourceSettingsPage: View {
             if isLoading {
               NativeCardListSkeletonView(count: 4, style: .iconRow, spacing: 10)
                 .transition(.opacity)
-            } else {
+            } else if writeState.isLoaded {
               NativeBrandMultiOptionGrid(
                 kind: .mediaSource,
-                items: availableChoices,
+                items: visibleChoices,
                 selection: selectionSetBinding,
                 columns: 1
               )
@@ -1891,7 +2401,7 @@ struct NativeMediaSourceSettingsPage: View {
               .padding(.horizontal, 8)
           }
 
-          if !isLoading && orderedSelection.count > 1 {
+          if !isLoading && visibleSelection.count > 1 {
             VStack(alignment: .leading, spacing: 10) {
               Text("搜索优先级顺序")
                 .font(.subheadline.weight(.medium))
@@ -1899,7 +2409,7 @@ struct NativeMediaSourceSettingsPage: View {
                 .padding(.horizontal, 8)
               CinematicPanel(padding: 0) {
                 VStack(spacing: 0) {
-                  ForEach(Array(orderedSelection.enumerated()), id: \.element) { idx, sourceID in
+                  ForEach(Array(visibleSelection.enumerated()), id: \.element) { idx, sourceID in
                     if idx > 0 { CinematicFormDivider() }
                     let title =
                       availableChoices.first(where: { $0.id == sourceID })?.title ?? sourceID
@@ -1919,7 +2429,7 @@ struct NativeMediaSourceSettingsPage: View {
                       HStack(spacing: 4) {
                         Button {
                           guard idx > 0 else { return }
-                          orderedSelection.swapAt(idx, idx - 1)
+                          moveVisibleSource(sourceID, offset: -1)
                         } label: {
                           Image(systemName: "chevron.up")
                             .font(.caption.weight(.semibold))
@@ -1931,8 +2441,8 @@ struct NativeMediaSourceSettingsPage: View {
                         .disabled(idx == 0)
 
                         Button {
-                          guard idx < orderedSelection.count - 1 else { return }
-                          orderedSelection.swapAt(idx, idx + 1)
+                          guard idx < visibleSelection.count - 1 else { return }
+                          moveVisibleSource(sourceID, offset: 1)
                         } label: {
                           Image(systemName: "chevron.down")
                             .font(.caption.weight(.semibold))
@@ -1941,10 +2451,10 @@ struct NativeMediaSourceSettingsPage: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(
-                          idx < orderedSelection.count - 1
+                          idx < visibleSelection.count - 1
                             ? Color.primary : Color.secondary.opacity(0.3)
                         )
-                        .disabled(idx >= orderedSelection.count - 1)
+                        .disabled(idx >= visibleSelection.count - 1)
                       }
                     }
                     .padding(.horizontal, 14)
@@ -1955,6 +2465,7 @@ struct NativeMediaSourceSettingsPage: View {
             }
           }
         }
+        .disabled(isSaving || isLoading)
         .frame(maxWidth: 740, alignment: .leading)
         .padding(.horizontal, CinematicStyle.margin)
         .padding(.vertical, 16)
@@ -1978,30 +2489,51 @@ struct NativeMediaSourceSettingsPage: View {
           }
         }
         .tint(.primary)
-        .disabled(isSaving || isLoading)
+        .disabled(isSaving || isLoading || !hasChanges)
+        .accessibilityIdentifier("native-settings-media-source-save")
       }
     }
-    .task { await load() }
+    .task { await load(force: false) }
   }
 
-  private func load() async {
+  /// 调整可见来源的相邻优先级，隐藏来源位置及配置保持不变。
+  private func moveVisibleSource(_ id: String, offset: Int) {
+    guard let visibleIndex = visibleSelection.firstIndex(of: id),
+      visibleSelection.indices.contains(visibleIndex + offset),
+      let first = orderedSelection.firstIndex(of: id),
+      let second = orderedSelection.firstIndex(of: visibleSelection[visibleIndex + offset])
+    else { return }
+    orderedSelection.swapAt(first, second)
+  }
+
+  /// 保留完整来源顺序作为草稿基线，关闭音乐不会把隐藏来源识别为删除。
+  private var draftValues: [String: JSONValue] {
+    ["SEARCH_SOURCE": .string(orderedSelection.joined(separator: ","))]
+  }
+
+  /// 未成功读取目录和设置时，不开放编辑或写回。
+  private var hasChanges: Bool { !writeState.pendingChanges(in: draftValues).isEmpty }
+
+  /// 目录和完整持久设置必须同时成功；读取失败保留原草稿并提供显式重试。
+  private func load(force: Bool) async {
+    guard !isLoading, !isSaving, force || !writeState.isLoaded else { return }
+    guard !hasChanges else {
+      feedback = (true, "请先保存当前修改，再刷新设置。")
+      return
+    }
     isLoading = true
     defer { isLoading = false }
-    async let activeTask: [BackendMediaSourceRecord]? = {
-      guard let ep = try? APIEndpoint(path: ["media", "source"]) else { return nil }
-      return try? await session.request(ep, as: [BackendMediaSourceRecord].self).value
-    }()
-    async let settingTask: String? = {
-      guard let ep = try? APIEndpoint(path: ["system", "setting", "SEARCH_SOURCE"]) else {
-        return nil
-      }
-      return try? await session.request(
-        ep, as: NativeSettingBox<String>.self, requiring: .init(category: .admin)
+    do {
+      let sourceEndpoint = try APIEndpoint(path: ["media", "source"])
+      let settingEndpoint = try APIEndpoint(path: ["system", "setting", "SEARCH_SOURCE"])
+      async let activeTask = session.request(
+        sourceEndpoint, as: [BackendMediaSourceRecord].self
+      ).value
+      async let settingTask = session.request(
+        settingEndpoint, as: NativeSettingValue<String>.self, requiring: .init(category: .admin)
       ).value.value
-    }()
-
-    let (activeSources, rawSetting) = await (activeTask, settingTask)
-    if let activeSources, !activeSources.isEmpty {
+      let (activeSources, rawSetting) = try await (activeTask, settingTask)
+      try Task.checkCancellation()
       var seen: Set<String> = []
       var resolved: [NativeBrandChoiceItem] = []
       for record in activeSources {
@@ -2014,40 +2546,45 @@ struct NativeMediaSourceSettingsPage: View {
         let subtitle = preset?.subtitle ?? (types.isEmpty ? "扩展数据源" : types)
         resolved.append(NativeBrandChoiceItem(id: id, title: title, subtitle: subtitle))
       }
-      if !resolved.isEmpty {
-        availableChoices = resolved
-      }
+      let parsed = (rawSetting ?? "")
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+      var unique: [String] = []
+      for item in parsed where !unique.contains(item) { unique.append(item) }
+      availableChoices = resolved
+      orderedSelection = unique
+      writeState.load(draftValues)
+      feedback = nil
+    } catch is CancellationError {
+      return
+    } catch {
+      feedback = (true, "读取媒体数据源失败，当前修改已保留，请重试。")
     }
-
-    let validIDs = Set(availableChoices.map(\.id))
-    let parsed = (rawSetting ?? "")
-      .split(separator: ",")
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-      .filter { !$0.isEmpty && validIDs.contains($0) }
-    var unique: [String] = []
-    for item in parsed where !unique.contains(item) {
-      unique.append(item)
-    }
-    orderedSelection = unique
   }
 
+  /// 后端确认成功后才更新基线和缓存；失败保留选择、顺序及保存入口。
   private func save() async {
+    guard !isSaving, !isLoading, hasChanges,
+      let value = writeState.pendingChanges(in: draftValues)["SEARCH_SOURCE"]
+    else { return }
     isSaving = true
     defer { isSaving = false }
     do {
-      let value = orderedSelection.joined(separator: ",")
       let body = try JSONEncoder().encode(value)
-      let ep = try APIEndpoint(
+      let endpoint = try APIEndpoint(
         path: ["system", "setting", "SEARCH_SOURCE"], method: .post, body: body)
-      try await session.perform(ep, requiring: .init(category: .admin))
+      try await session.perform(endpoint, requiring: .init(category: .admin))
+      writeState.confirmSaved(key: "SEARCH_SOURCE", value: value)
       NativePageDataCache.shared.clearAll()
       feedback = (false, "已保存媒体数据源设置。")
     } catch {
-      feedback = (true, "保存媒体数据源失败，请稍后重试。")
+      feedback = (true, "保存媒体数据源失败，修改已保留，请再次保存。")
     }
   }
 }
 
+/// 使用已加载的启用站点编辑范围，不自行读取或保存未知设置。
 @MainActor
 private struct NativeSiteScopePickerView: View {
   let session: NativeSession
@@ -2086,6 +2623,7 @@ private struct NativeSiteScopePickerView: View {
                   .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("native-settings-site-\(site.id)")
               }
             }
           }
@@ -2167,12 +2705,15 @@ private struct NativeStringMultiPickerView: View {
 
 // MARK: - 3. 下载器管理页（全量增删改，iOS 原生分组列表风格）
 
+/// 下载器完整配置列表，读取成功后才开放增删改。
 @MainActor
 struct NativeDownloadersManagePage: View {
   let session: NativeSession
 
   @State private var items: [NativeDownloaderConf] = []
-  @State private var isLoading = true
+  @State private var isLoading = false
+  @State private var hasLoaded = false
+  @State private var isSaving = false
   @State private var editingIndex: Int?
   @State private var showsCreateSheet = false
   @State private var pendingDeleteIndex: Int?
@@ -2199,6 +2740,11 @@ struct NativeDownloadersManagePage: View {
           if isLoading && items.isEmpty {
             NativeCardListSkeletonView(count: 3, style: .groupedIconList)
               .transition(.opacity)
+          } else if !hasLoaded {
+            CinematicPanel {
+              Button("重试读取下载器列表") { Task { await load() } }
+                .frame(maxWidth: .infinity, minHeight: 60)
+            }
           } else if items.isEmpty {
             CinematicPanel(padding: 16) {
               Text("暂无下载器，点击右上角「+」新增 qBittorrent 或 Transmission。")
@@ -2241,6 +2787,7 @@ struct NativeDownloadersManagePage: View {
                     .contentShape(Rectangle())
                   }
                   .buttonStyle(.plain)
+                  .accessibilityIdentifier("native-downloader-row-\(idx)")
                   .contextMenu {
                     Button {
                       editingIndex = idx
@@ -2258,6 +2805,7 @@ struct NativeDownloadersManagePage: View {
             }
           }
         }
+        .disabled(isSaving || isLoading)
         .frame(maxWidth: 740, alignment: .leading)
         .padding(.horizontal, CinematicStyle.margin).padding(.vertical, 14)
         .frame(maxWidth: .infinity)
@@ -2278,11 +2826,12 @@ struct NativeDownloadersManagePage: View {
         }
         .tint(.primary)
         .accessibilityLabel("新增下载器")
+        .disabled(isLoading || isSaving || !hasLoaded)
       }
     }
     .sheet(isPresented: $showsCreateSheet) {
-      NativeDownloaderEditorSheet(initial: nil) { created in
-        Task { await saveAddingOrUpdating(created, replaceAt: nil) }
+      NativeDownloaderEditorSheet(session: session, initial: nil) { created in
+        await persist(original: nil, draft: created)
       }
     }
     .sheet(
@@ -2292,13 +2841,13 @@ struct NativeDownloadersManagePage: View {
     ) {
       if let idx = editingIndex, items.indices.contains(idx) {
         NativeDownloaderEditorSheet(
-          initial: items[idx],
+          session: session, initial: items[idx],
           onDelete: {
             editingIndex = nil
             pendingDeleteIndex = idx
           }
         ) { updated in
-          Task { await saveAddingOrUpdating(updated, replaceAt: idx) }
+          await persist(original: items[idx], draft: updated)
         }
       }
     }
@@ -2310,7 +2859,8 @@ struct NativeDownloadersManagePage: View {
     ) {
       Button("删除", role: .destructive) {
         if let idx = pendingDeleteIndex, items.indices.contains(idx) {
-          Task { await deleteAt(idx) }
+          let target = items[idx]
+          Task { _ = await persist(original: target, draft: nil) }
         }
       }
       Button("取消", role: .cancel) {}
@@ -2320,66 +2870,64 @@ struct NativeDownloadersManagePage: View {
     .task { await load() }
   }
 
+  /// 完整读取成功前禁止全量写回，刷新失败时保留列表并提供重试。
   private func load() async {
+    guard !isLoading, !isSaving, editingIndex == nil, !showsCreateSheet else { return }
     isLoading = true
+    hasLoaded = false
     defer { isLoading = false }
     do {
-      let ep = try APIEndpoint(path: ["system", "setting", "Downloaders"])
-      items =
-        try await session.request(
-          ep, as: NativeSettingBox<[NativeDownloaderConf]>.self, requiring: .init(category: .admin)
-        ).value.value ?? []
+      items = try await readDownloaders()
+      hasLoaded = true
+      feedback = nil
     } catch {
       feedback = (true, "读取下载器列表失败。")
     }
   }
 
-  private func saveAddingOrUpdating(_ item: NativeDownloaderConf, replaceAt index: Int?) async {
-    var next = items
-    if item.isDefault {
-      for i in next.indices { next[i].isDefault = false }
-    }
-    if let index, next.indices.contains(index) {
-      next[index] = item
-    } else {
-      next.append(item)
-    }
-    // 确保启用列表中至多且至少有一个默认下载器
-    if !next.contains(where: { $0.isDefault && $0.enabled }),
-      let firstEnabled = next.firstIndex(where: \.enabled)
-    {
-      next[firstEnabled].isDefault = true
-    }
-    await persist(
-      next, successMessage: index == nil ? "已新增下载器「\(item.name)」。" : "已保存下载器「\(item.name)」。")
+  /// 写前重读完整列表，拒绝身份重复或未知的响应。
+  private func readDownloaders() async throws -> [NativeDownloaderConf] {
+    let ep = try APIEndpoint(path: ["system", "setting", "Downloaders"])
+    let values =
+      try await session.request(
+        ep, as: NativeSettingValue<[NativeDownloaderConf]>.self,
+        requiring: .init(category: .admin)
+      ).value.value ?? []
+    guard NativeDownloaderConf.unique(values) else { throw NativeDownloaderConf.Failure.conflict }
+    return values
   }
 
-  private func deleteAt(_ idx: Int) async {
-    var next = items
-    let removed = next.remove(at: idx)
-    await persist(next, successMessage: "已删除下载器「\(removed.name)」。")
-  }
-
-  private func persist(_ next: [NativeDownloaderConf], successMessage: String) async {
+  /// 仅在目标行与初始快照一致时保存，业务失败保留可重试草稿。
+  private func persist(original: NativeDownloaderConf?, draft: NativeDownloaderConf?) async -> Bool
+  {
+    guard hasLoaded, !isLoading, !isSaving else { return false }
+    isSaving = true
+    defer { isSaving = false }
     do {
+      let rows = try await readDownloaders()
+      let next = try NativeDownloaderConf.updating(rows, original: original, draft: draft)
       let body = try JSONEncoder().encode(next)
       let ep = try APIEndpoint(
         path: ["system", "setting", "Downloaders"], method: .post, body: body)
-      try await session.perform(ep, requiring: .init(category: .admin))
+      _ = try await session.request(ep, as: JSONValue.self, requiring: .init(category: .admin))
       items = next
       NativePageDataCache.shared.remove("settingsHub|overview.v2", session: session)
-      feedback = (false, successMessage)
+      feedback = (false, draft == nil ? "已删除下载器。" : "已保存下载器。")
+      return true
     } catch {
-      feedback = (true, "保存下载器配置失败。")
+      feedback = (true, "保存下载器失败，请检查名称或刷新后重试。")
+      return false
     }
   }
 }
 
+/// 下载器类型、连接、专属选项与双向路径映射共用同一份可重试草稿。
 @MainActor
 private struct NativeDownloaderEditorSheet: View {
+  let session: NativeSession
   let initial: NativeDownloaderConf?
   var onDelete: (() -> Void)? = nil
-  let onSave: (NativeDownloaderConf) -> Void
+  let onSave: (NativeDownloaderConf) async -> Bool
 
   @Environment(\.dismiss) private var dismiss
   @ObservedObject private var appearance = NativeAppearanceStore.shared
@@ -2394,13 +2942,24 @@ private struct NativeDownloaderEditorSheet: View {
   @State private var sequentail: Bool
   @State private var forceResume: Bool
   @State private var firstLastPiece: Bool
-  @State private var pathMappingText: String
+  @State private var apiKey: String
+  @State private var qbSuffix: Bool
+  @State private var trSuffix: Bool
+  @State private var mappings: [DownloaderMapping]
+  @State private var storages: [NativeStorageOption] = []
+  @State private var saving = false
+  @State private var failed = false
+  private var usingKey: Bool {
+    type == "qbittorrent" && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
 
+  /// 依据已读取的原始配置初始化草稿，保留明确关闭的后缀开关。
   init(
-    initial: NativeDownloaderConf?,
+    session: NativeSession, initial: NativeDownloaderConf?,
     onDelete: (() -> Void)? = nil,
-    onSave: @escaping (NativeDownloaderConf) -> Void
+    onSave: @escaping (NativeDownloaderConf) async -> Bool
   ) {
+    self.session = session
     self.initial = initial
     self.onDelete = onDelete
     self.onSave = onSave
@@ -2415,9 +2974,10 @@ private struct NativeDownloaderEditorSheet: View {
     _sequentail = State(initialValue: initial?.configBool("sequentail") ?? false)
     _forceResume = State(initialValue: initial?.configBool("force_resume") ?? false)
     _firstLastPiece = State(initialValue: initial?.configBool("first_last_piece") ?? false)
-    _pathMappingText = State(
-      initialValue: (initial?.pathMapping ?? []).map { $0.joined(separator: ":") }.joined(
-        separator: "\n"))
+    _apiKey = State(initialValue: initial?.configString("apikey") ?? "")
+    _qbSuffix = State(initialValue: initial?.configBool("incomplete_files_ext") ?? true)
+    _trSuffix = State(initialValue: initial?.configBool("rename_partial_files") ?? true)
+    _mappings = State(initialValue: initial?.mappings ?? [])
   }
 
   private static let downloaderChoices: [NativeBrandChoiceItem] = [
@@ -2454,6 +3014,8 @@ private struct NativeDownloaderEditorSheet: View {
                   .padding(.horizontal, 16).padding(.vertical, 12)
                 CinematicFormDivider()
                 Toggle("设为默认下载器", isOn: $isDefault)
+                  .disabled(!enabled)
+                  .onChange(of: enabled) { if !$0 { isDefault = false } }
                   .font(.body).tint(appearance.accentColor)
                   .padding(.horizontal, 16).padding(.vertical, 12)
               }
@@ -2463,14 +3025,24 @@ private struct NativeDownloaderEditorSheet: View {
               VStack(spacing: 0) {
                 rowField("服务地址", placeholder: "http://192.168.1.2:8080", text: $host)
                 CinematicFormDivider()
-                rowField("用户名", placeholder: "可选", text: $username)
+                if type == "qbittorrent" {
+                  HStack(spacing: 12) {
+                    Text("API Key").font(.subheadline)
+                    SecureField("可选", text: $apiKey).font(.subheadline).multilineTextAlignment(
+                      .trailing
+                    )
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                  }.padding(.horizontal, 15).padding(.vertical, 11)
+                  CinematicFormDivider()
+                }
+                rowField("用户名", placeholder: "可选", text: $username).disabled(usingKey)
                 CinematicFormDivider()
                 HStack(spacing: 12) {
                   Text("密码").font(.subheadline).frame(width: 82, alignment: .leading)
                   SecureField("可选", text: $password)
                     .font(.subheadline).multilineTextAlignment(.trailing)
                 }
-                .padding(.horizontal, 15).padding(.vertical, 11)
+                .padding(.horizontal, 15).padding(.vertical, 11).disabled(usingKey)
               }
             }
 
@@ -2482,20 +3054,33 @@ private struct NativeDownloaderEditorSheet: View {
                     .padding(.horizontal, 15).padding(.vertical, 10)
                   CinematicFormDivider()
                   Toggle("顺序下载", isOn: $sequentail)
+                    .accessibilityIdentifier("native-downloader-sequentail")
                     .font(.subheadline).tint(appearance.accentColor)
                     .padding(.horizontal, 15).padding(.vertical, 10)
                   CinematicFormDivider()
-                  Toggle("强制继续", isOn: $forceResume)
+                  Toggle("强制启动", isOn: $forceResume)
                     .font(.subheadline).tint(appearance.accentColor)
                     .padding(.horizontal, 15).padding(.vertical, 10)
                   CinematicFormDivider()
-                  Toggle("优先首尾文件块", isOn: $firstLastPiece)
+                  Toggle("优先首尾分块", isOn: $firstLastPiece)
                     .font(.subheadline).tint(appearance.accentColor)
                     .padding(.horizontal, 15).padding(.vertical, 10)
                 }
               }
             }
 
+            if type == "qbittorrent" || type == "transmission" {
+              CinematicPanel(padding: 14) {
+                Toggle(isOn: type == "qbittorrent" ? $qbSuffix : $trSuffix) {
+                  VStack(alignment: .leading, spacing: 4) {
+                    Text(type == "qbittorrent" ? "未完成文件添加 .!qB" : "未完成文件添加 .part").font(
+                      .subheadline)
+                    Text("同步到下载器全局设置").font(.caption).foregroundStyle(.secondary)
+                  }
+                }.tint(appearance.accentColor).accessibilityIdentifier("native-downloader-suffix")
+              }
+            }
+            mappingSection
             if let onDelete {
               CinematicPanel(padding: 0) {
                 Button(role: .destructive) {
@@ -2511,48 +3096,121 @@ private struct NativeDownloaderEditorSheet: View {
             }
           }
           .padding(.horizontal, CinematicStyle.margin).padding(.vertical, 14)
+          .disabled(saving)
         }
+        .accessibilityIdentifier("native-downloader-editor-scroll")
+        .scrollDismissesKeyboard(.immediately)
+      }
+      .interactiveDismissDisabled(saving)
+      .task { await loadStorageOptions() }
+      .alert("保存失败，请检查名称或刷新后重试", isPresented: $failed) {
+        Button("好", role: .cancel) {}
       }
       .navigationTitle(initial == nil ? "新增下载器" : "编辑下载器")
       .navigationBarTitleDisplayMode(.inline)
       .nativeTopNavigationBar()
       .toolbar {
         ToolbarItem(placement: .topBarLeading) {
-          Button("取消") { dismiss() }
+          Button("取消") { dismiss() }.disabled(saving)
             .tint(.primary)
         }
         ToolbarItem(placement: .topBarTrailing) {
-          Button("保存") {
-            var config = initial?.config ?? [:]
-            config["host"] = .string(host.trimmingCharacters(in: .whitespacesAndNewlines))
-            config["username"] = .string(username.trimmingCharacters(in: .whitespacesAndNewlines))
-            config["password"] = .string(password)
-            if type == "qbittorrent" {
-              config["category"] = .bool(category)
-              config["sequentail"] = .bool(sequentail)
-              config["force_resume"] = .bool(forceResume)
-              config["first_last_piece"] = .bool(firstLastPiece)
-            }
-            let updated = NativeDownloaderConf(
-              name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-              type: type,
-              isDefault: isDefault,
-              enabled: enabled,
-              config: config,
-              pathMapping: initial?.pathMapping
-            )
-            onSave(updated)
-            dismiss()
-          }
-          .fontWeight(.semibold)
-          .tint(.primary)
-          .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+          Button("保存") { Task { await save() } }
+            .accessibilityIdentifier("native-downloader-save")
+            .fontWeight(.semibold).tint(.primary)
+            .disabled(
+              saving || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !mappings.allSatisfy(\.valid))
         }
       }
     }
     .nativeGlassSheet()
   }
 
+  /// 保留旧类型和未知实例的前缀，只有显式选择时切换实例。
+  private var mappingSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("路径映射").font(.subheadline).foregroundStyle(.secondary).padding(.horizontal, 6)
+      ForEach(mappings.indices, id: \.self) { index in
+        mappingPanel(index)
+      }
+      Button("添加路径映射") { mappings.append(DownloaderMapping()) }.padding(.horizontal, 8)
+    }
+  }
+
+  /// 路径主体与实例引用分开编辑，允许本地和下载器使用盘符绝对路径。
+  private func mappingPanel(_ index: Int) -> some View {
+    let row = mappings[index]
+    let selected = NativeStorageOption.resolve(row.reference, in: storages)
+    return CinematicPanel(padding: 0) {
+      VStack(spacing: 0) {
+        Menu {
+          ForEach(storages) { storage in
+            Button(storage.title) {
+              mappings[index].prefix = storage.value == "local" ? "" : storage.value + ":"
+            }
+          }
+        } label: {
+          HStack {
+            Text("存储")
+            Spacer()
+            Text(storages.first(where: { $0.value == selected })?.title ?? selected)
+            Image(systemName: "chevron.up.chevron.down")
+          }.font(.subheadline).padding(14)
+        }.accessibilityIdentifier("native-downloader-storage-\(index)")
+        CinematicFormDivider()
+        rowField("存储路径", placeholder: "绝对路径", text: $mappings[index].path)
+        CinematicFormDivider()
+        rowField("下载器路径", placeholder: "绝对路径", text: $mappings[index].destination)
+        if !row.valid { Text("请填写两侧绝对路径").font(.caption).foregroundStyle(.secondary) }
+        Button("移除映射", role: .destructive) { mappings.remove(at: index) }.padding(10)
+      }
+    }
+  }
+
+  /// 优先展示已配置实例，目录补足未配置类型，加载失败保留原路径。
+  private func loadStorageOptions() async {
+    var options: [NativeStorageOption] = []
+    if let ep = try? APIEndpoint(path: ["storage", "options"]),
+      let values = try? await session.request(ep, as: [NativeStorageOption].self).value
+    {
+      options = values
+    }
+    let catalog = await NativeStorageManageAPI.fetchCatalog(session: session)
+    for item in catalog where !options.contains(where: { $0.type == item.type }) {
+      options.append(NativeStorageOption(value: item.type, title: item.displayName))
+    }
+    if !Task.isCancelled { storages = options }
+  }
+
+  /// 构建类型专属字段，保存未确认时不退出编辑器。
+  private func save() async {
+    guard !saving else { return }
+    saving = true
+    defer { saving = false }
+    let fields: [String: JSONValue] = [
+      "host": .string(host.trimmingCharacters(in: .whitespacesAndNewlines)),
+      "username": .string(username.trimmingCharacters(in: .whitespacesAndNewlines)),
+      "password": .string(password),
+      "apikey": .string(apiKey.trimmingCharacters(in: .whitespacesAndNewlines)),
+      "category": .bool(category), "sequentail": .bool(sequentail),
+      "force_resume": .bool(forceResume),
+      "first_last_piece": .bool(firstLastPiece), "incomplete_files_ext": .bool(qbSuffix),
+      "rename_partial_files": .bool(trSuffix),
+    ]
+    guard
+      let updated = try? NativeDownloaderConf(
+        original: initial, name: name, type: type, enabled: enabled,
+        isDefault: isDefault, fields: fields, mappings: mappings), await onSave(updated)
+    else {
+      failed = true
+      return
+    }
+    dismiss()
+  }
+
+  /// 行内文本输入与其他设置页统一右对齐。
   private func rowField(_ label: String, placeholder: String, text: Binding<String>) -> some View {
     HStack(spacing: 12) {
       Text(label).font(.subheadline).frame(width: 82, alignment: .leading)
@@ -2568,12 +3226,17 @@ private struct NativeDownloaderEditorSheet: View {
 
 // MARK: - 4. 媒体服务器管理页（全量增删改，iOS 原生分组列表风格）
 
+/// 媒体服务器管理页，按全局策略隐藏纯音乐服务配置。
+/// 媒体服务器完整配置列表，包含策略隐藏项并保护全量写回。
 @MainActor
 struct NativeMediaServersManagePage: View {
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   let session: NativeSession
 
   @State private var items: [NativeMediaServerConf] = []
-  @State private var isLoading = true
+  @State private var isLoading = false
+  @State private var hasLoaded = false
+  @State private var isSaving = false
   @State private var editingIndex: Int?
   @State private var showsCreateSheet = false
   @State private var pendingDeleteIndex: Int?
@@ -2600,6 +3263,11 @@ struct NativeMediaServersManagePage: View {
           if isLoading && items.isEmpty {
             NativeCardListSkeletonView(count: 3, style: .groupedIconList)
               .transition(.opacity)
+          } else if !hasLoaded {
+            CinematicPanel {
+              Button("重试读取媒体服务器列表") { Task { await load() } }
+                .frame(maxWidth: .infinity, minHeight: 60)
+            }
           } else if items.isEmpty {
             CinematicPanel(padding: 16) {
               Text("暂无媒体服务器，点击右上角「+」新增 Emby、Jellyfin、Plex 或飞牛等服务。")
@@ -2609,7 +3277,11 @@ struct NativeMediaServersManagePage: View {
           } else {
             CinematicPanel(padding: 0) {
               VStack(spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                ForEach(
+                  Array(items.enumerated()).filter {
+                    policyStore.isMusicEnabled || $0.element.type.lowercased() != "navidrome"
+                  }, id: \.offset
+                ) { idx, item in
                   if idx > 0 { CinematicFormDivider() }
                   Button {
                     editingIndex = idx
@@ -2654,6 +3326,7 @@ struct NativeMediaServersManagePage: View {
             }
           }
         }
+        .disabled(isSaving || isLoading)
         .frame(maxWidth: 740, alignment: .leading)
         .padding(.horizontal, CinematicStyle.margin).padding(.vertical, 14)
         .frame(maxWidth: .infinity)
@@ -2674,6 +3347,7 @@ struct NativeMediaServersManagePage: View {
         }
         .tint(.primary)
         .accessibilityLabel("新增媒体服务器")
+        .disabled(isLoading || isSaving || !hasLoaded)
       }
     }
     .sheet(isPresented: $showsCreateSheet) {
@@ -2716,20 +3390,27 @@ struct NativeMediaServersManagePage: View {
     .task { await load() }
   }
 
+  /// 完整读取成功前禁止全量写回，刷新失败时保留列表并提供重试。
   private func load() async {
+    guard !isLoading, !isSaving else { return }
     isLoading = true
+    hasLoaded = false
     defer { isLoading = false }
     do {
       let ep = try APIEndpoint(path: ["system", "setting", "MediaServers"])
       items =
         try await session.request(
-          ep, as: NativeSettingBox<[NativeMediaServerConf]>.self, requiring: .init(category: .admin)
+          ep, as: NativeSettingValue<[NativeMediaServerConf]>.self,
+          requiring: .init(category: .admin)
         ).value.value ?? []
+      hasLoaded = true
+      feedback = nil
     } catch {
       feedback = (true, "读取媒体服务器列表失败。")
     }
   }
 
+  /// 基于已加载的完整列表生成修改，保留其它服务配置。
   private func saveItem(_ item: NativeMediaServerConf, replaceAt idx: Int?) async {
     var next = items
     if let idx, next.indices.contains(idx) { next[idx] = item } else { next.append(item) }
@@ -2737,13 +3418,19 @@ struct NativeMediaServersManagePage: View {
       next, successMessage: idx == nil ? "已新增媒体服务器「\(item.name)」。" : "已保存媒体服务器「\(item.name)」。")
   }
 
+  /// 删除明确选中的已加载配置，未读取列表时不执行。
   private func deleteAt(_ idx: Int) async {
+    guard hasLoaded, items.indices.contains(idx) else { return }
     var next = items
     let removed = next.remove(at: idx)
     await persist(next, successMessage: "已删除媒体服务器「\(removed.name)」。")
   }
 
+  /// 仅在完整列表可用时串行提交全量配置，禁止读取失败后的新增覆盖服务端列表。
   private func persist(_ next: [NativeMediaServerConf], successMessage: String) async {
+    guard hasLoaded, !isLoading, !isSaving else { return }
+    isSaving = true
+    defer { isSaving = false }
     do {
       let body = try JSONEncoder().encode(next)
       let ep = try APIEndpoint(
@@ -2758,8 +3445,10 @@ struct NativeMediaServersManagePage: View {
   }
 }
 
+/// 媒体服务器编辑弹层，只提供当前策略允许的服务器类型。
 @MainActor
 private struct NativeMediaServerEditorSheet: View {
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   private static let serverTypes: [NativeBrandChoiceItem] = [
     NativeBrandChoiceItem(id: "emby", title: "Emby"),
     NativeBrandChoiceItem(id: "jellyfin", title: "Jellyfin"),
@@ -2819,7 +3508,9 @@ private struct NativeMediaServerEditorSheet: View {
                 .padding(.horizontal, 6)
               NativeBrandOptionGrid(
                 kind: .mediaServer,
-                items: Self.serverTypes,
+                items: Self.serverTypes.filter {
+                  policyStore.isMusicEnabled || $0.id != "navidrome"
+                },
                 selection: $type,
                 columns: 3
               )
@@ -2940,8 +3631,10 @@ private struct NativeMediaServerEditorSheet: View {
 
 // MARK: - 5. 播放偏好设置页（本机高频偏好 + 媒体服务器进度同步账号绑定）
 
+/// 原生播放偏好页，音乐专属设置随全局策略显隐。
 @MainActor
 struct NativePlaybackPreferencesPage: View {
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   let session: NativeSession
 
   @AppStorage("nativeV2.playback.aspectFill") private var aspectFill = false
@@ -3044,7 +3737,7 @@ struct NativePlaybackPreferencesPage: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("native-playback-video-engine")
                   }
-                  Text("常规影片与音乐走系统原生内核省电秒开；MKV、多声道原盘或特效字幕自动切至全能内核")
+                  Text("常规媒体走系统原生内核省电秒开；MKV、多声道原盘或特效字幕自动切至全能内核")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
@@ -3258,14 +3951,16 @@ struct NativePlaybackPreferencesPage: View {
             }
           }
 
-          VStack(alignment: .leading, spacing: 10) {
-            Text("音乐播放").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-              .padding(.horizontal, 8)
-            CinematicPanel(padding: 0) {
-              Toggle("返回时收起为悬浮迷你播放条", isOn: $keepMusicMiniBar)
-                .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .frame(minHeight: 54)
+          if policyStore.isMusicEnabled {
+            VStack(alignment: .leading, spacing: 10) {
+              Text("音乐播放").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+              CinematicPanel(padding: 0) {
+                Toggle("返回时收起为悬浮迷你播放条", isOn: $keepMusicMiniBar)
+                  .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
+                  .padding(.horizontal, 16).padding(.vertical, 12)
+                  .frame(minHeight: 54)
+              }
             }
           }
 
@@ -3373,8 +4068,10 @@ struct NativeMediaServerAccountBindingsPage: View {
 }
 
 /// 个人媒体服务器账号绑定列表与绑定/解绑交互区块（供独立「绑定媒体服务器账号」页与「播放偏好」页共同复用）。
+/// 媒体服务器个人账号绑定区，只投影当前可用的媒体服务。
 @MainActor
 private struct NativeMediaServerAccountBindingsSection: View {
+  @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   let session: NativeSession
   let showSectionHeader: Bool
   var externalReloadToken: Int = 0
@@ -3456,7 +4153,12 @@ private struct NativeMediaServerAccountBindingsSection: View {
             .padding(16)
         } else {
           VStack(spacing: 0) {
-            ForEach(Array(accountBindings.enumerated()), id: \.element.id) { index, item in
+            ForEach(
+              Array(
+                accountBindings.filter {
+                  policyStore.isMusicEnabled || $0.serverType.lowercased() != "navidrome"
+                }.enumerated()), id: \.element.id
+            ) { index, item in
               if index > 0 {
                 CinematicFormDivider()
               }
@@ -3830,6 +4532,7 @@ private struct NativeSettingBox<Value: Decodable & Sendable>: Decodable, Sendabl
   let value: Value?
 }
 
+/// 设置选站列表只保留标识、显示名称和启用状态。
 private struct NativeSimpleSiteOption: Decodable, Sendable, Identifiable {
   let id: Int
   let name: String
@@ -3840,6 +4543,7 @@ private struct NativeSimpleSiteOption: Decodable, Sendable, Identifiable {
     case isActive = "is_active"
   }
 
+  /// 未提供名称时仍能按站点编号识别。
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decode(Int.self, forKey: .id)
@@ -3848,10 +4552,50 @@ private struct NativeSimpleSiteOption: Decodable, Sendable, Identifiable {
   }
 }
 
+/// 严格读取订阅和搜索用到的环境字段，缺失或损坏时不允许把初始值保存到服务端。
+private struct NativeSubscriptionPolicy: Decodable, Sendable {
+  var mode = "spider"
+  var refreshMinutes = 30
+  var timedSearch = false
+  var searchHours = 24
+  var checkLibrary = true
+  var multipleNames = false
+  var downloadSubtitle = true
+  var torrentTag = ""
+
+  /// 与 Web 的环境键保持一致，策略枚举单独通过系统设置保存。
+  private enum CodingKeys: String, CodingKey {
+    case mode = "SUBSCRIBE_MODE"
+    case refreshMinutes = "SUBSCRIBE_RSS_INTERVAL"
+    case timedSearch = "SUBSCRIBE_SEARCH"
+    case searchHours = "SUBSCRIBE_SEARCH_INTERVAL"
+    case checkLibrary = "LOCAL_EXISTS_SEARCH"
+    case multipleNames = "SEARCH_MULTIPLE_NAME"
+    case downloadSubtitle = "DOWNLOAD_SUBTITLE"
+    case torrentTag = "TORRENT_TAG"
+  }
+
+  /// 只比较允许编辑的字段，保留数字和布尔类型。
+  var values: [String: JSONValue] {
+    [
+      CodingKeys.mode.rawValue: .string(mode),
+      CodingKeys.refreshMinutes.rawValue: .number(Double(refreshMinutes)),
+      CodingKeys.timedSearch.rawValue: .bool(timedSearch),
+      CodingKeys.searchHours.rawValue: .number(Double(searchHours)),
+      CodingKeys.checkLibrary.rawValue: .bool(checkLibrary),
+      CodingKeys.multipleNames.rawValue: .bool(multipleNames),
+      CodingKeys.downloadSubtitle.rawValue: .bool(downloadSubtitle),
+      CodingKeys.torrentTag.rawValue: .string(torrentTag),
+    ]
+  }
+}
+
+/// 规则目录必须包含完整的规则名列表，不能将损坏响应当成空目录。
 private struct NativeRuleGroupNamesBox: Decodable, Sendable {
-  struct GroupItem: Decodable, Sendable { let name: String? }
-  let ruleGroups: [GroupItem]?
-  var names: [String] { (ruleGroups ?? []).compactMap(\.name).filter { !$0.isEmpty } }
+  /// 可选规则组的服务端名称。
+  struct GroupItem: Decodable, Sendable { let name: String }
+  let ruleGroups: [GroupItem]
+  var names: [String] { ruleGroups.map(\.name).filter { !$0.isEmpty } }
   private enum CodingKeys: String, CodingKey { case ruleGroups = "rule_groups" }
 }
 
@@ -3881,13 +4625,18 @@ private struct NativeChannelMember: Decodable, Sendable, Identifiable {
   let role: String
   let scopes: [String]
   let linkedUsername: String?
+  let origin: String
+  let updatedAt: Double
+  let channelEnabled: Bool
 
   private enum CodingKeys: String, CodingKey {
-    case id, channel, source, status, role, scopes
+    case id, channel, source, status, role, scopes, origin
     case notificationID = "notification_id"
     case senderID = "sender_id"
     case displayName = "display_name"
     case linkedUsername = "linked_username"
+    case updatedAt = "updated_at"
+    case channelEnabled = "channel_enabled"
   }
 
   init(from decoder: Decoder) throws {
@@ -3902,6 +4651,9 @@ private struct NativeChannelMember: Decodable, Sendable, Identifiable {
     role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? "member"
     scopes = (try? c.decodeIfPresent([String].self, forKey: .scopes)) ?? []
     linkedUsername = try? c.decodeIfPresent(String.self, forKey: .linkedUsername)
+    origin = (try? c.decodeIfPresent(String.self, forKey: .origin)) ?? "manual"
+    updatedAt = (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
+    channelEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .channelEnabled)) ?? true
   }
 }
 
@@ -3938,58 +4690,7 @@ private struct NativeBindingCodeData: Decodable, Sendable {
   }
 }
 
-private struct NativeDownloaderConf: Codable, Sendable {
-  var name: String
-  var type: String
-  var isDefault: Bool
-  var enabled: Bool
-  var config: [String: JSONValue]
-  var pathMapping: [[String]]?
-
-  var hostSummary: String {
-    let h = configString("host")
-    return h.isEmpty ? "未配置地址" : h
-  }
-
-  func configString(_ key: String) -> String {
-    if case .string(let s) = config[key] { return s }
-    return ""
-  }
-
-  func configBool(_ key: String) -> Bool {
-    if case .bool(let b) = config[key] { return b }
-    return false
-  }
-
-  private enum CodingKeys: String, CodingKey {
-    case name, type, enabled, config
-    case isDefault = "default"
-    case pathMapping = "path_mapping"
-  }
-
-  init(
-    name: String, type: String, isDefault: Bool, enabled: Bool, config: [String: JSONValue],
-    pathMapping: [[String]]?
-  ) {
-    self.name = name
-    self.type = type
-    self.isDefault = isDefault
-    self.enabled = enabled
-    self.config = config
-    self.pathMapping = pathMapping
-  }
-
-  init(from decoder: Decoder) throws {
-    let c = try decoder.container(keyedBy: CodingKeys.self)
-    name = (try? c.decode(String.self, forKey: .name)) ?? ""
-    type = (try? c.decode(String.self, forKey: .type)) ?? "qbittorrent"
-    isDefault = (try? c.decode(Bool.self, forKey: .isDefault)) ?? false
-    enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
-    config = (try? c.decode([String: JSONValue].self, forKey: .config)) ?? [:]
-    pathMapping = try? c.decode([[String]].self, forKey: .pathMapping)
-  }
-}
-
+/// 媒体服务器列表及编辑器共用的配置快照。
 private struct NativeMediaServerConf: Codable, Sendable {
   var name: String
   var type: String

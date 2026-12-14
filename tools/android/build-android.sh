@@ -70,9 +70,18 @@ build_variant_apk() {
   if [[ "$run_tests" == "true" ]]; then
     local gradle_tasks=(
       :app:testDebugUnitTest
+      :design-system:testDebugUnitTest
       :core-media:testDebugUnitTest
       :core-rust-bridge:testDebugUnitTest
       :feature:auth:testDebugUnitTest
+      :feature:agent:testDebugUnitTest
+      :feature:dashboard:testDebugUnitTest
+      :feature:discover:testDebugUnitTest
+      :feature:download:testDebugUnitTest
+      :feature:library:testDebugUnitTest
+      :feature:media:testDebugUnitTest
+      :feature:settings:testDebugUnitTest
+      :feature:subscribe:testDebugUnitTest
       :core-plugin-host:testDebugUnitTest
       :widget:testDebugUnitTest
     )

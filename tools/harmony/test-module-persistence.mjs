@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import test from 'node:test'
+import { createAuthJournalFileIo } from './fixtures/auth-journal-file-io.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const require = createRequire(import.meta.url)
@@ -40,6 +41,7 @@ const ColorMode = {
 
 /** 创建可跨“冷重启”共享磁盘存储的鸿蒙运行时沙箱。 */
 function createSessionSandbox(diskBackingMap, { putDelayHook } = {}) {
+  const { fileIo } = createAuthJournalFileIo()
   const storage = new Map()
   const AppStorage = {
     has: key => storage.has(key),
@@ -126,9 +128,8 @@ function createSessionSandbox(diskBackingMap, { putDelayHook } = {}) {
       if (specifier === '@kit.ArkData') {
         return { preferences: { getPreferences: async () => fakePref } }
       }
-      if (specifier === '@kit.AbilityKit') {
-        return {}
-      }
+      if (specifier === '@kit.AbilityKit' || specifier === '@kit.BasicServicesKit') { return {} }
+      if (specifier === '@kit.CoreFileKit') { return { fileIo } }
       if (specifier === '@kit.ArkTS') {
         return {
           util: {
@@ -146,6 +147,7 @@ function createSessionSandbox(diskBackingMap, { putDelayHook } = {}) {
   class FakeUIAbility {
     constructor() {
       this.context = {
+        filesDir: '/synthetic-private-files',
         config: { colorMode: ColorMode.COLOR_MODE_DARK },
         getApplicationContext: () => ({
           setColorMode() {},
@@ -380,3 +382,23 @@ test('源码接线约束：DiscoverPages 与 DashboardPages 均持久化模块�
   assert.match(dashboardSrc, /NativeHuksStore\.shared\(\)\.saveAppearanceJson\(snapshot\)/)
   assert.match(dashboardSrc, /onCancel:\s*\(\)\s*=>\s*\{\s*this\.flushModulesToDisk\(\);/)
 })
+
+/** 音乐关闭时服务端不下发音乐插件源，保存其他模块后仍能恢复其原始偏好。 */
+test('关闭音乐期间编排模块保留隐藏插件榜单的顺序和开关', () => {
+  const { HarmonyAppearanceStore } = createSessionSandbox(new Map());
+  const raw = JSON.stringify([
+    { id: 'plugin_recommend:/music-picks', title: '音乐推荐', subtitle: '音乐', enabled: false, apiPath: '/music-picks' },
+    { id: 'latest', title: '最新入库', enabled: true },
+    { id: 'plugin_recommend:/deleted-video', title: '已移除榜单', subtitle: '电影', enabled: true }
+  ]);
+  const hidden = HarmonyAppearanceStore.mergeDiscoverModules(raw, [], false, false);
+  assert.equal(hidden[0].id, 'plugin_recommend:/music-picks');
+  assert.equal(hidden[0].enabled, false);
+  assert.equal(hidden.some(item => item.id === 'plugin_recommend:/deleted-video'), false);
+  const saved = HarmonyAppearanceStore.saveDiscoverModules(hidden);
+  const restored = HarmonyAppearanceStore.mergeDiscoverModules(
+    JSON.parse(saved).discoverModules,
+    [{ name: '音乐推荐', apiPath: '/music-picks', type: '音乐' }], false, true);
+  assert.equal(restored[0].id, 'plugin_recommend:/music-picks');
+  assert.equal(restored[0].enabled, false);
+});

@@ -53,7 +53,7 @@ assert.equal(compiledPage.diagnostics?.length ?? 0, 0)
 function libraryPage(repo, libraries = [{ id: 'tv', name: '合成剧集库', type: '电视剧', serverName: 'Home' }]) {
   const exports = {}
   vm.runInNewContext(compiledPage.outputText, {
-    exports, MoviePilotRepository: { shared: () => repo },
+    exports, MoviePilotRepository: { shared: () => repo, allowsMediaType: type => !["音乐", "music", "audio"].includes(String(type).toLowerCase()) || repo.musicEnabled !== false },
   })
   const page = new exports.HarmonyMediaServerLibraryPage()
   page.libraries = libraries
@@ -418,6 +418,17 @@ test('订阅模式显式传递普通、自动洗版和全集洗版，电影不�
   assert.equal(payload.season, undefined)
 })
 
+const prePlaySource = fs.readFileSync(path.join(root, 'harmony/features/media/src/main/ets/MediaServerPrePlayState.ets'), 'utf8')
+const compiledPrePlay = ts.transpileModule(prePlaySource, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS }, reportDiagnostics: true })
+assert.equal(compiledPrePlay.diagnostics?.length ?? 0, 0)
+const prePlayExports = {}
+vm.runInNewContext(compiledPrePlay.outputText, {
+  exports: prePlayExports,
+  module: { exports: prePlayExports },
+  require: () => ({ isChineseLanguageTrack: () => false }),
+  Map, Set, Number, String, Boolean, Array, Object, parseInt,
+})
+
 const detailSource = fs.readFileSync(path.join(root, 'harmony/features/media/src/main/ets/MediaServerDetailPage.ets'), 'utf8')
 const detailLogic = detailSource.slice(detailSource.indexOf('export struct HarmonyMediaServerDetailPage {'), detailSource.indexOf('  @Builder'))
   .replace('export struct HarmonyMediaServerDetailPage', 'export class HarmonyMediaServerDetailPage')
@@ -429,8 +440,10 @@ assert.equal(compiledDetail.diagnostics?.length ?? 0, 0)
 /** 只替换系统对象和仓库单例，运行真实详情页的草稿打开、取消与确认代码。 */
 function subscriptionDetail(repo) {
   const exports = {}
-  vm.runInNewContext(compiledDetail.outputText, { exports, MoviePilotRepository: { shared: () => repo },
-    HarmonyAppearanceStore: {}, PLAYBACK_SYNC_REVISION_KEY: 'revision', Scroller: class {} })
+  vm.runInNewContext(compiledDetail.outputText, { exports, MoviePilotRepository: { shared: () => repo, allowsMediaType: type => !["音乐", "music", "audio"].includes(String(type).toLowerCase()) || repo.musicEnabled !== false },
+    HarmonyAppearanceStore: {}, PLAYBACK_SYNC_REVISION_KEY: 'revision', Scroller: class {},
+    HarmonyMediaServerPrePlayState: prePlayExports.HarmonyMediaServerPrePlayState,
+    PlaybackPreferencesStore: { getPreferZhSub: () => true } })
   const page = new exports.HarmonyMediaServerDetailPage()
   page.item = { title: '合成剧集', type: '电视剧', year: '2026', mediaId: '101' }
   page.showToastSafe = () => {}
@@ -483,6 +496,15 @@ test('详情页提交异常可恢复并保留草稿；离页后的迟到响应�
 
 /** 编译设置页的真实草稿方法，界面框架和传输通过显式边界替换。 */
 function settingsPage(repo) {
+  // 本组聚焦规则草稿；其他可写项仍必须提供完整成功的读取边界，不借缺方法伪造空配置。
+  repo.fetchSystemSettingNumberArray ??= async () => []
+  repo.fetchSystemSettingString ??= async (_key, fallback) => fallback
+  repo.fetchSystemSettingBool ??= async (_key, fallback) => fallback
+  repo.settingsSessionGeneration ??= () => 1
+  repo.fetchSubscriptionPolicy ??= async () => ({ SUBSCRIBE_MODE: 'spider', SUBSCRIBE_RSS_INTERVAL: 30,
+    SUBSCRIBE_SEARCH: false, SUBSCRIBE_SEARCH_INTERVAL: 24, LOCAL_EXISTS_SEARCH: true, TORRENT_TAG: '',
+    SEARCH_MULTIPLE_NAME: false, DOWNLOAD_SUBTITLE: true })
+  repo.saveSystemSettingNumberArray ??= async () => true
   const source = fs.readFileSync(path.join(root, 'harmony/features/settings/src/main/ets/SettingsPages.ets'), 'utf8')
   const logic = source.slice(source.indexOf('  private async openSubscribeSearchSettings()'), source.indexOf('  private async saveCrud()'))
   const compiled = ts.transpileModule(`exports.Page = class { ${logic} }`, {
@@ -491,7 +513,7 @@ function settingsPage(repo) {
   assert.equal(compiled.diagnostics?.length ?? 0, 0)
   const exports = {}
   vm.runInNewContext(compiled.outputText, { exports, MoviePilotRepository: { shared: () => repo } })
-  return Object.assign(new exports.Page(), { subRulesLoadSeq: 0, savingSubSearch: false, loadingSubRules: false, subRulesLoaded: false,
+  return Object.assign(new exports.Page(), { resourceSearchEnable: true, subRulesLoadSeq: 0, savingSubSearch: false, loadingSubRules: false, subRulesLoaded: false,
     searchSource: 'themoviedb', subscribeMode: 'rss', subscribeSearchNow: false, searchMultipleName: true })
 }
 
@@ -525,8 +547,11 @@ test('真实设置页三个展开选择互不污染，未保存不写入，失�
   let fail = false
   const repo = {
     fetchSubscribeRuleSettings: async () => ({ options: ['4K', 'HDR'], subscribeGroups: ['4K'], bestVersionGroups: [], searchGroups: ['HDR'] }),
-    saveSystemSettingScalar: async () => true,
-    saveSubscribeRuleSettings: async value => { writes++; if (fail) throw new Error('synthetic failure'); return value.bestVersionGroups[0] === 'HDR' },
+    saveSystemSettingScalar: async (key, raw) => {
+      writes++
+      if (fail) throw new Error('synthetic failure')
+      return key === 'BestVersionFilterRuleGroups' ? JSON.parse(raw)[0] === 'HDR' : key === 'SearchFilterRuleGroups' && raw === '[]'
+    },
   }
   const page = settingsPage(repo)
   await page.openSubscribeSearchSettings()

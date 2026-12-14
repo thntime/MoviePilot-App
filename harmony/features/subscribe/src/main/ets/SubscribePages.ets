@@ -1,4 +1,9 @@
+import { promptAction } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { image } from '@kit.ImageKit';
+import { HarmonySubscribeEditorSheet } from './HarmonySubscribeEditorSheet';
+import { SubscribeAirTimeLine } from './SubscribeAirTimeLine';
+import { SubscribeCardBackdropSpec, SubscribePosterTone } from './SubscribePosterTone';
 import {
   RustCoreBridge,
   MoviePilotRepository,
@@ -10,11 +15,8 @@ import {
   MpSubscribeEpisodeFiles,
   MpSubscribeFilesInfo,
   MpCalendarEpisodeItem,
-  MpSiteItem,
-  MpServiceConfig,
   MpStorageConfig,
   findStorage,
-  MpFilterRuleGroup,
   MpRemoteImage
 } from '@moviepilot/core_rust_bridge';
 import {
@@ -27,7 +29,6 @@ import {
   HarmonySegmentedSwitch,
   HarmonySheetHeader,
   HarmonyEntityLogo,
-  HarmonyEntityLogoPill,
   HarmonyThemeColors,
   HarmonyAppearanceStore,
   HarmonyAdaptiveLayout,
@@ -41,6 +42,7 @@ import {
   mpMutedText
 } from '@moviepilot/design_system';
 
+/** 从路径中提取文件分辨率标签。 */
 function inferPathResolutionTag(rawText: string): string {
   const s = (rawText ?? '').toLowerCase();
   if (!s) { return ''; }
@@ -49,46 +51,6 @@ function inferPathResolutionTag(rawText: string): string {
   if (s.includes('1080p') || s.includes('fhd')) { return '1080P'; }
   if (s.includes('720p')) { return '720P'; }
   return '';
-}
-
-interface SubscribeFilterOption {
-  value: string;
-  label: string;
-}
-
-const QUALITY_OPTIONS: SubscribeFilterOption[] = [
-  { value: '', label: '全部' },
-  { value: 'Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|MiniBD', label: '蓝光原盘' },
-  { value: 'Remux', label: 'Remux' },
-  { value: 'Blu-?Ray', label: 'BluRay' },
-  { value: 'UHD|UltraHD', label: 'UHD' },
-  { value: 'WEB-?DL|WEB-?RIP', label: 'WEB-DL' },
-  { value: 'HDTV', label: 'HDTV' },
-  { value: '[Hx].?265|HEVC', label: 'H265' },
-  { value: '[Hx].?264|AVC', label: 'H264' }
-];
-
-const RESOLUTION_OPTIONS: SubscribeFilterOption[] = [
-  { value: '', label: '全部' },
-  { value: '4K|2160p|x2160', label: '4K' },
-  { value: '1080[pi]|x1080', label: '1080p' },
-  { value: '720[pi]|x720', label: '720p' }
-];
-
-const EFFECT_OPTIONS: SubscribeFilterOption[] = [
-  { value: '', label: '全部' },
-  { value: 'Dolby[\\s.]+Vision|DOVI|[\\s.]+DV[\\s.]+', label: '杜比视界' },
-  { value: 'Dolby[\\s.]*\\+?Atmos|Atmos', label: '杜比全景声' },
-  { value: '[\\s.]+HDR[\\s.]+|HDR10|HDR10\\+', label: 'HDR' },
-  { value: '[\\s.]+SDR[\\s.]+', label: 'SDR' }
-];
-
-/** 判断当前规则值是否命中内置预设选项，未命中时按自定义正则保留展示。 */
-function hasPresetOption(options: SubscribeFilterOption[], current: string): boolean {
-  for (let i = 0; i < options.length; i++) {
-    if (options[i].value === current) { return true; }
-  }
-  return false;
 }
 
 /**
@@ -100,12 +62,14 @@ function hasPresetOption(options: SubscribeFilterOption[], current: string): boo
  */
 @Component
 export struct HarmonySubscriptionsPage {
+  @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_HEIGHT_VP) windowHeightVp: number = 892;
   @StorageProp('mp_subscriptions_refresh_rev') @Watch('onSubscriptionsRefreshRevChanged') subscriptionsRefreshRev: number = 0;
   @StorageProp(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE) resourceSearchEnable: boolean = true;
+  @Prop @Watch('onRulePermissionChanged') canAdmin: boolean = false;
   @Prop showBack: boolean = false;
   @Prop initialTitle: string = '订阅';
   @Prop initialMode: string = 'mine'; // 'mine' | 'square' | 'calendar' | 'history'
@@ -123,6 +87,8 @@ export struct HarmonySubscriptionsPage {
   @State private shares: MpSubscribeShareItem[] = [];
   @State private forkingShareId: number = -1;
   @State private feedbackMsg: string = '';
+  @State private refreshing: boolean = false;
+  @State private airRefreshToken: number = 0;
 
   // 订阅历史状态（对齐 Web SubscribeHistoryDialog）
   @State private historyTypeIndex: number = 0; // 0: 电影, 1: 电视剧, 2: 音乐
@@ -137,37 +103,12 @@ export struct HarmonySubscriptionsPage {
   @State private confirmDeleteHistorySub: MpSubscribeItem | null = null;
   @State private showHistoryDeleteConfirm: boolean = false;
 
-  // 编辑弹窗全量状态
+  // 订阅页仅负责加载与转场，草稿、选项和保存统一交给共用编辑器。
   @State private showEditor: boolean = false;
   @State private editingSub: MpSubscribeItem | null = null;
-  @State private edQuality: string = '';
-  @State private edResolution: string = '';
-  @State private edEffect: string = '';
-  @State private edAudioQuality: string = '';
-  @State private edAudioFormat: string = '';
-  @State private edBestVersion: boolean = false;
-  @State private edBestVersionFull: boolean = false;
-  @State private edKeyword: string = '';
-  @State private edMediaCategory: string = '';
-  @State private edSeason: string = '';
-  @State private edTotalEp: string = '';
-  @State private edStartEp: string = '';
-  @State private edEpGroup: string = '';
-  @State private edDownloader: string = '';
-  @State private edSavePath: string = '';
-  @State private edSites: number[] = [];
-  @State private edFilterGroups: string[] = [];
-  @State private edSearchImdb: boolean = false;
-  @State private edInterval: number = 0;
-  @State private edInclude: string = '';
-  @State private edExclude: string = '';
-  @State private edCustomWords: string = '';
-  @State private showSitePicker: boolean = false;
-  @State private showGroupPicker: boolean = false;
-  @State private allSites: MpSiteItem[] = [];
-  @State private allDownloaders: MpServiceConfig[] = [];
-  @State private allRuleGroups: MpFilterRuleGroup[] = [];
-  @State private savingEditor: boolean = false;
+  @State private editingDefault: boolean = false;
+  private editorRequest: number = 0;
+  private pendingFiles: MpSubscribeItem | null = null;
 
   // 删除确认弹窗
   @State private confirmDeleteSub: MpSubscribeItem | null = null;
@@ -196,6 +137,13 @@ export struct HarmonySubscriptionsPage {
   onPlayServerItem: (itemId: string, server: string, title: string) => void = () => {};
   onPlayStorageFile: (storage: string, filePath: string, title: string) => void = () => {};
 
+  /** 页面销毁后拒绝迟到的规则详情和文件转场。 */
+  aboutToDisappear(): void {
+    this.editorRequest += 1;
+    this.pendingFiles = null;
+  }
+
+  /** 按路由初始化列表或独立的订阅子页面。 */
   aboutToAppear(): void {
     if (this.initialMode === 'square') {
       this.mainTabIndex = 1;
@@ -210,7 +158,7 @@ export struct HarmonySubscriptionsPage {
     if (this.initialMode === 'history') {
       if (this.initialHistoryType === '电视剧') {
         this.historyTypeIndex = 1;
-      } else if (this.initialHistoryType === '音乐') {
+      } else if (this.musicEnabled && this.initialHistoryType === '音乐') {
         this.historyTypeIndex = 2;
       } else {
         this.historyTypeIndex = 0;
@@ -219,6 +167,17 @@ export struct HarmonySubscriptionsPage {
       return;
     }
     this.loadSubscriptions();
+  }
+
+  /** 音乐关闭后清理分类、历史与正在编辑的音乐弹层。 */
+  private onMusicPolicyChanged(): void {
+    if (!this.musicEnabled) {
+      this.editorRequest += 1;
+      if (this.editingSub?.type === '音乐') { this.showEditor = false; }
+      if (this.filter === '音乐') { this.filter = '全部'; }
+      if (this.historyTypeIndex === 2) { this.historyTypeIndex = 0; this.reloadHistoryFirstPage(); }
+      this.historyItems = this.historyItems.filter((item: MpSubscribeItem) => MoviePilotRepository.allowsMediaType(item.type));
+    }
   }
 
   private onSubscriptionsRefreshRevChanged(): void {
@@ -326,6 +285,7 @@ export struct HarmonySubscriptionsPage {
     }
   }
 
+  /** 复用既有订阅加载路径，编辑和状态变更保留排期缓存。 */
   private async loadSubscriptions(): Promise<void> {
     this.loading = true;
     try {
@@ -334,6 +294,13 @@ export struct HarmonySubscriptionsPage {
       this.items = [];
     }
     this.loading = false;
+  }
+
+  /** 手动下拉刷新同时使排期失效，可见卡片重新懒加载。 */
+  private async refreshSubscriptions(): Promise<void> {
+    MoviePilotRepository.shared().invalidateSubscribeAirSchedules();
+    this.airRefreshToken++;
+    try { await this.loadSubscriptions(); } finally { this.refreshing = false; }
   }
 
   private async loadCalendar(): Promise<void> {
@@ -506,11 +473,18 @@ export struct HarmonySubscriptionsPage {
     return '#F29B38';
   }
 
+  private episodeMatchesFileFilter(ep: MpSubscribeEpisodeFiles, filterLabel: string): boolean {
+    if (filterLabel === '全部') { return true; }
+    if (filterLabel === '已入库') { return ep.libraries.length > 0; }
+    if (filterLabel === '已下载') { return ep.downloads.length > 0; }
+    return ep.libraries.length === 0;
+  }
+
   private countEpisodesByFileStatus(filterLabel: string): number {
     if (!this.filesInfo) { return 0; }
     const all = this.filesInfo.episodes;
     if (filterLabel === '全部') { return all.length; }
-    return all.filter((e: MpSubscribeEpisodeFiles) => this.episodeFileStatus(e) === filterLabel).length;
+    return all.filter((e: MpSubscribeEpisodeFiles) => this.episodeMatchesFileFilter(e, filterLabel)).length;
   }
 
   private filteredFileEpisodes(): MpSubscribeEpisodeFiles[] {
@@ -519,8 +493,40 @@ export struct HarmonySubscriptionsPage {
       return this.filesInfo.episodes;
     }
     return this.filesInfo.episodes.filter(
-      (e: MpSubscribeEpisodeFiles) => this.episodeFileStatus(e) === this.filesStatusFilter
+      (e: MpSubscribeEpisodeFiles) => this.episodeMatchesFileFilter(e, this.filesStatusFilter)
     );
+  }
+
+  private totalDownloadFileCount(): number {
+    if (!this.filesInfo) { return 0; }
+    let sum = 0;
+    for (let i = 0; i < this.filesInfo.episodes.length; i++) {
+      sum += this.filesInfo.episodes[i].downloads.length;
+    }
+    return sum;
+  }
+
+  private totalLibraryFileCount(): number {
+    if (!this.filesInfo) { return 0; }
+    let sum = 0;
+    for (let i = 0; i < this.filesInfo.episodes.length; i++) {
+      sum += this.filesInfo.episodes[i].libraries.length;
+    }
+    return sum;
+  }
+
+  private subscribeStateLabel(state: string): string {
+    if (state === 'S') { return '已暂停'; }
+    if (state === 'P') { return '待处理'; }
+    if (state === 'N') { return '新订阅'; }
+    return '订阅中';
+  }
+
+  private subscribeStateTint(state: string): string {
+    if (state === 'S') { return '#F29B38'; }
+    if (state === 'P') { return '#317AF7'; }
+    if (state === 'N') { return '#9333EA'; }
+    return '#34C759';
   }
 
   /** 文件详情弹窗当前订阅是否可进入影片详情页（音乐订阅没有影片详情）。 */
@@ -641,115 +647,72 @@ export struct HarmonySubscriptionsPage {
     }
   }
 
-  private async openEditor(sub: MpSubscribeItem): Promise<void> {
-    this.editingSub = sub;
-    this.edQuality = MoviePilotRepository.normalizeSubscribeFilterOption('quality', sub.quality || '');
-    this.edResolution = MoviePilotRepository.normalizeSubscribeFilterOption('resolution', sub.resolution || '');
-    this.edEffect = MoviePilotRepository.normalizeSubscribeFilterOption('effect', sub.effect || '');
-    this.edAudioQuality = sub.audioQuality || '';
-    this.edAudioFormat = sub.audioFormat || '';
-    this.edBestVersion = Boolean(sub.bestVersion);
-    this.edBestVersionFull = Boolean(sub.bestVersion && sub.bestVersionFull);
-    this.edKeyword = sub.keyword || '';
-    this.edMediaCategory = sub.mediaCategory || '';
-    this.edSeason = sub.season >= 0 ? String(sub.season) : '';
-    this.edTotalEp = sub.totalEpisode > 0 ? String(sub.totalEpisode) : '';
-    this.edStartEp = (sub.startEpisode ?? 0) > 0 ? String(sub.startEpisode) : '';
-    this.edEpGroup = sub.episodeGroup || '';
-    this.edDownloader = sub.downloader || '';
-    this.edSavePath = sub.savePath || '';
-    this.edSites = sub.sites ? [...sub.sites] : [];
-    this.edFilterGroups = sub.filterGroups ? [...sub.filterGroups] : [];
-    this.edSearchImdb = Boolean(sub.searchImdbid);
-    this.edInterval = sub.interval ?? 0;
-    this.edInclude = sub.include || '';
-    this.edExclude = sub.exclude || '';
-    this.edCustomWords = sub.customWords || '';
-    this.showSitePicker = false;
-    this.showGroupPicker = false;
-    this.showEditor = true;
+  /** 管理权限被撤回时丢弃尚未返回的默认规则，关闭全局编辑入口。 */
+  private onRulePermissionChanged(): void {
+    if (!this.canAdmin) {
+      this.editorRequest += 1;
+      if (this.editingDefault) { this.showEditor = false; }
+    }
+  }
 
-    const repo = MoviePilotRepository.shared();
+  /** 管理员通过系统菜单选择类型，取消菜单不发起请求。 */
+  private async chooseDefaultRule(): Promise<void> {
+    if (!this.canAdmin || this.showEditor) { return; }
+    const types = this.musicEnabled ? ['电影', '电视剧', '音乐'] : ['电影', '电视剧'];
+    const generation = ++this.editorRequest;
+    const auth = MoviePilotRepository.shared().authLifecycleGeneration();
     try {
-      const res = await Promise.all([
-        (!this.resourceSearchEnable || this.allSites.length > 0) ? Promise.resolve(this.allSites) : repo.fetchSites(),
-        (!this.resourceSearchEnable || this.allDownloaders.length > 0) ? Promise.resolve(this.allDownloaders) : repo.fetchDownloaders(),
-        this.allRuleGroups.length > 0 ? Promise.resolve(this.allRuleGroups) : repo.fetchFilterRuleGroups()
-      ]);
-      this.allSites = res[0];
-      this.allDownloaders = res[1];
-      this.allRuleGroups = res[2];
+      const movie: promptAction.Button = { text: '电影默认订阅规则', color: this.accentHex };
+      const tv: promptAction.Button = { text: '电视剧默认订阅规则', color: this.accentHex };
+      const music: promptAction.Button = { text: '音乐默认订阅规则', color: this.accentHex };
+      const options: promptAction.ActionMenuOptions = {
+        title: '默认订阅规则',
+        buttons: this.musicEnabled ? [movie, tv, music] : [movie, tv]
+      };
+      const result = await this.getUIContext().getPromptAction().showActionMenu(options);
+      if (generation !== this.editorRequest || auth !== MoviePilotRepository.shared().authLifecycleGeneration()) { return; }
+      const type = types[result.index];
+      if (type) { await this.openEditor(type); }
     } catch {
-      // ignore metadata hydration errors
+      // 系统取消菜单时返回拒绝，无需打开编辑器。
     }
   }
 
-  private async saveEditorChanges(): Promise<void> {
-    if (!this.editingSub || this.savingEditor) { return; }
-    this.savingEditor = true;
-    const base = this.editingSub;
-    const parsedSeason = this.edSeason.trim().length > 0 ? Number(this.edSeason.trim()) : base.season;
-    const updated: MpSubscribeItem = {
-      id: base.id,
-      name: base.name,
-      year: base.year,
-      type: base.type,
-      season: Number.isFinite(parsedSeason) ? parsedSeason : base.season,
-      totalEpisode: Number(this.edTotalEp.trim()) || 0,
-      lackEpisode: base.lackEpisode,
-      state: base.state,
-      posterUrl: base.posterUrl,
-      backdropUrl: base.backdropUrl,
-      vote: base.vote,
-      description: base.description,
-      savePath: this.edSavePath.trim(),
-      quality: this.edQuality,
-      resolution: this.edResolution,
-      effect: this.edEffect,
-      audioQuality: this.edAudioQuality,
-      audioFormat: this.edAudioFormat,
-      minBitrate: base.minBitrate,
-      minBitDepth: base.minBitDepth,
-      minSampleRate: base.minSampleRate,
-      bestVersion: this.edBestVersion,
-      bestVersionFull: this.edBestVersion && this.edBestVersionFull,
-      keyword: this.edKeyword.trim(),
-      mediaCategory: this.edMediaCategory.trim(),
-      startEpisode: Number(this.edStartEp.trim()) || 0,
-      episodeGroup: this.edEpGroup.trim(),
-      downloader: this.edDownloader,
-      sites: this.edSites,
-      filterGroups: this.edFilterGroups,
-      include: this.edInclude.trim(),
-      exclude: this.edExclude.trim(),
-      customWords: this.edCustomWords.trim(),
-      searchImdbid: this.edSearchImdb,
-      interval: this.edInterval,
-      rawJson: base.rawJson
-    };
-    const ok = await MoviePilotRepository.shared().saveSubscription(updated);
-    this.savingEditor = false;
-    this.showEditor = false;
-    this.feedbackMsg = ok ? `已保存订阅「${base.name}」` : '保存订阅失败，请稍后重试';
-    if (ok) { await this.loadSubscriptions(); }
-  }
-
-  private toggleEdSite(siteId: number): void {
-    if (this.edSites.includes(siteId)) {
-      this.edSites = this.edSites.filter((id: number) => id !== siteId);
-    } else {
-      this.edSites = [...this.edSites, siteId];
+  /** 只允许最近一次请求的完整详情进入表单，空列表仍可编辑全局默认规则。 */
+  private async openEditor(type: string, subId?: number): Promise<void> {
+    const isDefault = subId === undefined;
+    if (this.showEditor || (isDefault && !this.canAdmin) || (type === '音乐' && !this.musicEnabled)) { return; }
+    const request = ++this.editorRequest;
+    const repo = MoviePilotRepository.shared();
+    const auth = repo.authLifecycleGeneration();
+    this.feedbackMsg = '';
+    let detail: MpSubscribeItem | null = null;
+    try {
+      detail = subId === undefined ? await repo.fetchDefaultSubscribeConfig(type) : await repo.fetchSubscriptionDetail(subId);
+    } catch {
+      detail = null;
     }
-  }
-
-  private toggleEdGroup(groupName: string): void {
-    if (this.edFilterGroups.includes(groupName)) {
-      this.edFilterGroups = this.edFilterGroups.filter((g: string) => g !== groupName);
-    } else {
-      this.edFilterGroups = [...this.edFilterGroups, groupName];
+    if (request !== this.editorRequest || auth !== repo.authLifecycleGeneration() ||
+      (isDefault && !this.canAdmin) || (type === '音乐' && !this.musicEnabled)) { return; }
+    if (!detail || detail.id !== (subId ?? 0) || detail.type !== type) {
+      this.feedbackMsg = '读取订阅规则失败，请稍后重试';
+      return;
     }
+    this.editingDefault = isDefault;
+    this.editingSub = detail;
+    this.showEditor = true;
   }
 
+  /** 等待规则弹层实际关闭后再展开文件详情，避免同时请求两张系统弹层。 */
+  private finishEditing(): void {
+    const target = this.pendingFiles;
+    this.pendingFiles = null;
+    this.editingSub = null;
+    this.editingDefault = false;
+    if (target && MoviePilotRepository.allowsMediaType(target.type)) { this.openFilesSheet(target); }
+  }
+
+  /** 按当前媒体类型统计订阅数量。 */
   private countByType(t: string): number {
     if (t === '全部') { return this.items.length; }
     return this.items.filter((i: MpSubscribeItem) => i.type === t).length;
@@ -763,12 +726,13 @@ export struct HarmonySubscriptionsPage {
     if (this.initialMode === 'calendar') {
       return this.calendarFallbackTvItems();
     }
-    if (this.filter === '全部') { return this.items; }
+    if (this.filter === '全部') { return this.items.filter((item: MpSubscribeItem) => MoviePilotRepository.allowsMediaType(item.type)); }
     return this.items.filter((i: MpSubscribeItem) => i.type === this.filter);
   }
 
+  /** 显式为零的季号表示特别篇，不能映射到第一季。 */
   private episodeTag(ep: MpCalendarEpisodeItem): string {
-    const s = ep.seasonNumber > 0 ? `S${String(ep.seasonNumber).padStart(2, '0')}` : 'S01';
+    const s = ep.seasonNumber >= 0 ? `S${String(ep.seasonNumber).padStart(2, '0')}` : 'S01';
     const e = ep.episodeNumber > 0 ? `E${String(ep.episodeNumber).padStart(2, '0')}` : '';
     return `${s}${e}`;
   }
@@ -803,6 +767,7 @@ export struct HarmonySubscriptionsPage {
     }
   }
 
+  /** 卡片全部操作统一收纳长按菜单，保留既有确认及搜索策略。 */
   @Builder
   private subscribeCardMenuBuilder(sub: MpSubscribeItem) {
     Menu() {
@@ -812,16 +777,18 @@ export struct HarmonySubscriptionsPage {
       }
       MenuItem({ content: '查看关联文件' })
         .onClick(() => { this.openFilesSheet(sub); })
-      MenuItem({ content: '查看媒体详情' })
-        .onClick(() => { this.openSubMediaDetail(sub); })
+      if (sub.mediaSource && sub.mediaId && (sub.type === '电影' || sub.type === '电视剧')) {
+        MenuItem({ content: '查看媒体详情' })
+          .onClick(() => { this.openSubMediaDetail(sub); })
+      }
       MenuItem({ content: '编辑订阅规则' })
-        .onClick(() => { this.openEditor(sub); })
+        .onClick(() => { this.openEditor(sub.type, sub.id); })
       MenuItem({ content: sub.state === 'S' ? '恢复订阅' : '暂停订阅' })
         .onClick(async () => {
           await MoviePilotRepository.shared().toggleSubscribeState(sub);
           await this.loadSubscriptions();
         })
-      MenuItem({ content: '删除订阅' })
+      MenuItem({ content: '取消订阅' })
         .contentFontColor('#E84855')
         .onClick(() => {
           this.confirmDeleteSub = sub;
@@ -830,424 +797,34 @@ export struct HarmonySubscriptionsPage {
     }
   }
 
+  /** 列表与快捷订阅、设置入口使用同一套规则控件。 */
   @Builder
   editorSheetBuilder() {
-    Column({ space: 12 }) {
-      HarmonySheetHeader({
-        title: this.editingSub ? `编辑订阅 · ${this.editingSub.name}` : '编辑订阅',
-        cancelText: '取消',
-        actionText: this.savingEditor ? '保存中' : '保存',
-        actionEnabled: !this.savingEditor,
-        onCancel: () => { this.showEditor = false; },
-        onAction: () => { this.saveEditorChanges(); }
-      })
-
-      Scroll() {
-        Column({ space: 14 }) {
-          if (this.editingSub) {
-            Column() {
-              CinematicPanel({ panelPadding: 13, cornerRadius: 16, interactive: true }) {
-                Row({ space: 10 }) {
-                  SymbolGlyph($r('sys.symbol.folder'))
-                    .fontSize(17)
-                    .fontColor([this.accentHex])
-                  Column({ space: 2 }) {
-                    Text('查看订阅文件详情')
-                      .fontSize(14.5)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(mpPrimaryText(this.isDark))
-                    Text('查看各集已下载种子文件、媒体库入库路径与一键播放')
-                      .fontSize(11.5)
-                      .fontColor(mpSecondaryText(this.isDark))
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-                  SymbolGlyph($r('sys.symbol.chevron_forward'))
-                    .fontSize(14)
-                    .fontColor([mpSecondaryText(this.isDark)])
-                }
-                .width('100%')
-              }
-            }
-            .width('100%')
-            .onClick(() => {
-              const target = this.editingSub;
-              this.showEditor = false;
-              if (target) {
-                setTimeout(() => {
-                  this.openFilesSheet(target);
-                }, 140);
-              }
-            })
-          }
-
-          // 0. 搜索与集数范围（置顶对齐 Web 基础页）
-          if (this.resourceSearchEnable || this.editingSub?.type === '电视剧') {
-            Text(
-              this.editingSub?.type === '电视剧'
-                ? (this.resourceSearchEnable ? '搜索与集数范围' : '集数范围')
-                : '搜索关键词'
-            )
-              .fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-            CinematicPanel({ panelPadding: 14, cornerRadius: 18 }) {
-              Column({ space: 10 }) {
-                if (this.resourceSearchEnable) {
-                  Text('搜索关键词').fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                  TextInput({ placeholder: '默认使用片名', text: this.edKeyword })
-                    .fontColor(mpPrimaryText(this.isDark))
-                    .placeholderColor(mpSecondaryText(this.isDark))
-                    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                    .borderRadius(10)
-                    .onChange((v: string) => { this.edKeyword = v; })
-                }
-
-                if (this.editingSub && this.editingSub.type === '电视剧') {
-                  Row({ space: 8 }) {
-                    Column({ space: 4 }) {
-                      Text('总集数').fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                      TextInput({ placeholder: '自动', text: this.edTotalEp })
-                        .type(InputType.Number)
-                        .fontColor(mpPrimaryText(this.isDark))
-                        .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                        .borderRadius(10)
-                        .onChange((v: string) => { this.edTotalEp = v; })
-                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-
-                    Column({ space: 4 }) {
-                      Text('开始集数').fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                      TextInput({ placeholder: '1', text: this.edStartEp })
-                        .type(InputType.Number)
-                        .fontColor(mpPrimaryText(this.isDark))
-                        .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                        .borderRadius(10)
-                        .onChange((v: string) => { this.edStartEp = v; })
-                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-
-                    Column({ space: 4 }) {
-                      Text('指定季').fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                      TextInput({ placeholder: '0~100', text: this.edSeason })
-                        .type(InputType.Number)
-                        .fontColor(mpPrimaryText(this.isDark))
-                        .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                        .borderRadius(10)
-                        .onChange((v: string) => { this.edSeason = v; })
-                    }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  }.width('100%')
-
-                  Text('指定剧集组（可选）').fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                  TextInput({ placeholder: '留空使用默认剧集分组', text: this.edEpGroup })
-                    .fontColor(mpPrimaryText(this.isDark))
-                    .placeholderColor(mpSecondaryText(this.isDark))
-                    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                    .borderRadius(10)
-                    .onChange((v: string) => { this.edEpGroup = v; })
-                }
-              }
-            }
-          }
-
-          // 1. 画质与洗版 / 音质与洗版
-          Text(this.editingSub?.type === '音乐' ? '音质与洗版' : '画质与洗版')
-            .fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-          CinematicPanel({ panelPadding: 14, cornerRadius: 18 }) {
-            Column({ space: 12 }) {
-              if (this.editingSub?.type === '音乐') {
-                Text('音质等级').fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                  ForEach([
-                    { value: '', label: '全部' } as SubscribeFilterOption,
-                    { value: 'hires', label: 'Hi-Res' } as SubscribeFilterOption,
-                    { value: 'hires|lossless', label: '无损及以上' } as SubscribeFilterOption,
-                    { value: 'lossy', label: '有损' } as SubscribeFilterOption
-                  ], (aq: SubscribeFilterOption) => {
-                    NativeAdaptivePill({
-                      title: aq.label,
-                      selected: this.edAudioQuality === aq.value,
-                      onTap: () => { this.edAudioQuality = aq.value; }
-                    })
-                  }, (aq: SubscribeFilterOption) => `aq_${aq.value}`)
-                }
-              } else {
-                Text('质量').fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                  ForEach(QUALITY_OPTIONS, (q: SubscribeFilterOption) => {
-                    NativeAdaptivePill({
-                      title: q.label,
-                      selected: this.edQuality === q.value,
-                      onTap: () => { this.edQuality = q.value; }
-                    })
-                  }, (q: SubscribeFilterOption) => `q_${q.value}`)
-                  if (this.edQuality.length > 0 && !hasPresetOption(QUALITY_OPTIONS, this.edQuality)) {
-                    NativeAdaptivePill({
-                      title: `自定义 (${this.edQuality})`,
-                      selected: true,
-                      onTap: () => {}
-                    })
-                  }
-                }
-
-                Text('分辨率').fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                  ForEach(RESOLUTION_OPTIONS, (r: SubscribeFilterOption) => {
-                    NativeAdaptivePill({
-                      title: r.label,
-                      selected: this.edResolution === r.value,
-                      onTap: () => { this.edResolution = r.value; }
-                    })
-                  }, (r: SubscribeFilterOption) => `r_${r.value}`)
-                  if (this.edResolution.length > 0 && !hasPresetOption(RESOLUTION_OPTIONS, this.edResolution)) {
-                    NativeAdaptivePill({
-                      title: `自定义 (${this.edResolution})`,
-                      selected: true,
-                      onTap: () => {}
-                    })
-                  }
-                }
-
-                Text('特效').fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                  ForEach(EFFECT_OPTIONS, (e: SubscribeFilterOption) => {
-                    NativeAdaptivePill({
-                      title: e.label,
-                      selected: this.edEffect === e.value,
-                      onTap: () => { this.edEffect = e.value; }
-                    })
-                  }, (e: SubscribeFilterOption) => `e_${e.value}`)
-                  if (this.edEffect.length > 0 && !hasPresetOption(EFFECT_OPTIONS, this.edEffect)) {
-                    NativeAdaptivePill({
-                      title: `自定义 (${this.edEffect})`,
-                      selected: true,
-                      onTap: () => {}
-                    })
-                  }
-                }
-              }
-
-              Divider().color(HarmonyThemeColors.divider(this.isDark))
-              Row() {
-                Text('自动洗版').fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                Toggle({ type: ToggleType.Switch, isOn: this.edBestVersion })
-                  .selectedColor(this.accentHex)
-                  .onChange((v: boolean) => {
-                    this.edBestVersion = v;
-                    if (!v) { this.edBestVersionFull = false; }
-                  })
-              }.width('100%')
-
-              if (this.edBestVersion && this.editingSub?.type === '电视剧') {
-                Divider().color(HarmonyThemeColors.divider(this.isDark))
-                Row() {
-                  Text('全集洗版（仅整季合集）').fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.edBestVersionFull })
-                    .selectedColor(this.accentHex)
-                    .onChange((v: boolean) => { this.edBestVersionFull = v; })
-                }.width('100%')
-              }
-            }
-          }
-
-          // 3. 下载与保存（搭载真实下载器品牌图标）
-          if (this.resourceSearchEnable) {
-            Text('下载与保存').fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-            CinematicPanel({ panelPadding: 14, cornerRadius: 18 }) {
-              Column({ space: 10 }) {
-                Text('下载器').fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                  HarmonyEntityLogoPill({
-                    kind: 'downloader',
-                    value: 'downloader',
-                    title: '默认',
-                    selected: this.edDownloader.length === 0,
-                    onTap: () => { this.edDownloader = ''; }
-                  })
-                  ForEach(this.allDownloaders, (dl: MpServiceConfig) => {
-                    HarmonyEntityLogoPill({
-                      kind: 'downloader',
-                      value: dl.type || dl.name,
-                      title: dl.name,
-                      selected: this.edDownloader === dl.name,
-                      onTap: () => { this.edDownloader = dl.name; }
-                    })
-                  }, (dl: MpServiceConfig) => dl.name)
-                }
-
-                Text('保存路径').fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                TextInput({ placeholder: '留空遵循目录配置', text: this.edSavePath })
-                  .fontColor(mpPrimaryText(this.isDark))
-                  .placeholderColor(mpSecondaryText(this.isDark))
-                  .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                  .borderRadius(10)
-                  .onChange((v: string) => { this.edSavePath = v; })
-              }
-            }
-          }
-
-          // 4. 站点与优先级规则（搭载真实站点图标）
-          Text(this.resourceSearchEnable ? '站点与优先级规则' : '优先级规则')
-            .fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-          CinematicPanel({ panelPadding: 14, cornerRadius: 18 }) {
-            Column({ space: 10 }) {
-              if (this.resourceSearchEnable) {
-                Row() {
-                  Text('订阅站点').fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                  Text((this.edSites.length === 0 ? '跟随系统设置' : `已选 ${this.edSites.length} 站`) + (this.showSitePicker ? ' ⌄' : ' ›'))
-                    .fontSize(13).fontColor(this.accentHex)
-                }
-                .width('100%')
-                .onClick(() => { this.showSitePicker = !this.showSitePicker; })
-
-                if (this.showSitePicker) {
-                  Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                    NativeAdaptivePill({
-                      title: '跟随系统',
-                      selected: this.edSites.length === 0,
-                      onTap: () => { this.edSites = []; }
-                    })
-                    ForEach(this.allSites, (s: MpSiteItem) => {
-                      HarmonyEntityLogoPill({
-                        kind: 'site',
-                        value: s.name,
-                        dataUri: s.iconDataUri,
-                        title: s.name,
-                        selected: this.edSites.includes(s.id),
-                        onTap: () => this.toggleEdSite(s.id)
-                      })
-                    }, (s: MpSiteItem) => `sub_site_${s.id}`)
-                  }
-                }
-
-                Divider().color(HarmonyThemeColors.divider(this.isDark))
-              }
-
-              Row() {
-                Text('优先级规则组').fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                Text((this.edFilterGroups.length === 0 ? '跟随系统设置' : `已选 ${this.edFilterGroups.length} 组`) + (this.showGroupPicker ? ' ⌄' : ' ›'))
-                  .fontSize(13).fontColor(this.accentHex)
-              }
-              .width('100%')
-              .onClick(() => { this.showGroupPicker = !this.showGroupPicker; })
-
-              if (this.showGroupPicker) {
-                Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                  NativeAdaptivePill({
-                    title: '跟随系统',
-                    selected: this.edFilterGroups.length === 0,
-                    onTap: () => { this.edFilterGroups = []; }
-                  })
-                  ForEach(this.allRuleGroups, (g: MpFilterRuleGroup) => {
-                    NativeAdaptivePill({
-                      title: g.name,
-                      selected: this.edFilterGroups.includes(g.name),
-                      onTap: () => this.toggleEdGroup(g.name)
-                    })
-                  }, (g: MpFilterRuleGroup) => `sub_grp_${g.name}`)
-                }
-              }
-
-              if (this.resourceSearchEnable) {
-                Divider().color(HarmonyThemeColors.divider(this.isDark))
-
-                Row() {
-                  Text('使用 IMDB ID 精确搜索').fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                  Toggle({ type: ToggleType.Switch, isOn: this.edSearchImdb })
-                    .selectedColor(this.accentHex)
-                    .onChange((v: boolean) => { this.edSearchImdb = v; })
-                }.width('100%')
-
-                Divider().color(HarmonyThemeColors.divider(this.isDark))
-
-                Row({ space: 8 }) {
-                  Text('搜索间隔').fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1)
-                  Text(this.edInterval <= 0 ? '跟随系统' : `${this.edInterval} 小时`)
-                    .fontSize(13).fontColor(mpSecondaryText(this.isDark))
-                  Button('−')
-                    .height(30).width(34).borderRadius(15)
-                    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                    .fontColor(mpPrimaryText(this.isDark))
-                    .onClick(() => { this.edInterval = Math.max(0, this.edInterval - 6); })
-                  Button('+')
-                    .height(30).width(34).borderRadius(15)
-                    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                    .fontColor(mpPrimaryText(this.isDark))
-                    .onClick(() => { this.edInterval = Math.min(8760, this.edInterval + 6); })
-                }.width('100%')
-              }
-            }
-          }
-
-          // 5. 进阶过滤与识别规则
-          Text('进阶过滤与识别规则').fontSize(13).fontColor(mpSecondaryText(this.isDark)).width('100%')
-          CinematicPanel({ panelPadding: 14, cornerRadius: 18 }) {
-            Column({ space: 10 }) {
-              Text('包含（支持正则）').fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-              TextInput({ placeholder: '例如：中字|繁简|HDR', text: this.edInclude })
-                .fontColor(mpPrimaryText(this.isDark)).placeholderColor(mpSecondaryText(this.isDark))
-                .backgroundColor(HarmonyThemeColors.chipFill(this.isDark)).borderRadius(10)
-                .onChange((v: string) => { this.edInclude = v; })
-
-              Text('排除（支持正则）').fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-              TextInput({ placeholder: '例如：国语|CAM|抢先版', text: this.edExclude })
-                .fontColor(mpPrimaryText(this.isDark)).placeholderColor(mpSecondaryText(this.isDark))
-                .backgroundColor(HarmonyThemeColors.chipFill(this.isDark)).borderRadius(10)
-                .onChange((v: string) => { this.edExclude = v; })
-
-              Text('自定义类别').fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-              TextInput({ placeholder: '留空自动识别', text: this.edMediaCategory })
-                .fontColor(mpPrimaryText(this.isDark)).placeholderColor(mpSecondaryText(this.isDark))
-                .backgroundColor(HarmonyThemeColors.chipFill(this.isDark)).borderRadius(10)
-                .onChange((v: string) => { this.edMediaCategory = v; })
-
-              if (this.editingSub?.type !== '音乐') {
-                Text('自定义识别词').fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                TextInput({ placeholder: '针对本订阅生效的识别替换规则（支持 @global）', text: this.edCustomWords })
-                  .fontColor(mpPrimaryText(this.isDark)).placeholderColor(mpSecondaryText(this.isDark))
-                  .backgroundColor(HarmonyThemeColors.chipFill(this.isDark)).borderRadius(10)
-                  .onChange((v: string) => { this.edCustomWords = v; })
-              }
-            }
-          }
-
-          if (this.editingSub != null) {
-            // 底部独立危险操作按钮，避免与顶栏保存按钮挤在一起造成误触。
-            Row({ space: 8 }) {
-              SymbolGlyph($r('sys.symbol.trash'))
-                .fontSize(15)
-                .fontColor(['#E84855'])
-              Text('取消订阅')
-                .fontSize(15)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#E84855')
-            }
-            .width('100%')
-            .height(48)
-            .justifyContent(FlexAlign.Center)
-            .borderRadius(18)
-            .backgroundColor(this.isDark ? '#2A1F24' : '#FDECEC')
-            .border({ width: 1, color: this.isDark ? '#5A3038' : '#F3C7C7' })
-            .onClick(() => {
-              const target = this.editingSub;
-              this.showEditor = false;
-              if (target) {
-                setTimeout(() => {
-                  this.confirmDeleteSub = target;
-                  this.showDeleteConfirm = true;
-                }, 140);
-              }
-            })
-          }
+    if (this.editingSub) {
+      HarmonySubscribeEditorSheet({
+        item: this.editingSub,
+        isDefaultRule: this.editingDefault,
+        enableFiles: !this.editingDefault,
+        onOpenFiles: (target: MpSubscribeItem) => {
+          this.pendingFiles = target;
+          this.showEditor = false;
+        },
+        onDismiss: () => { this.showEditor = false; },
+        onSaved: (updated: MpSubscribeItem, message: string) => {
+          this.feedbackMsg = message || '订阅规则已更新';
+          if (updated.id > 0) { this.loadSubscriptions(); }
+        },
+        onDeleted: (deleted: MpSubscribeItem) => {
+          this.feedbackMsg = '已取消订阅「' + deleted.name + '」';
+          this.loadSubscriptions();
         }
-        .padding({ bottom: 32 })
-      }
-      .scrollBar(BarState.Off)
-      .layoutWeight(1)
+      })
     }
-    .padding(20)
-    .width('100%')
-    .height('100%')
   }
 
+  /** 显示文件统计与入库进度。 */
   @Builder
-  filesStatCardBuilder(label: string, valueText: string, tintHex: string) {
+  filesStatCardBuilder(label: string, valueText: string, tintHex: string, progressPct: number = -1) {
     Column({ space: 4 }) {
       Text(valueText)
         .fontSize(16)
@@ -1258,9 +835,25 @@ export struct HarmonySubscriptionsPage {
         .fontSize(11.5)
         .fontColor(mpSecondaryText(this.isDark))
         .maxLines(1)
+      if (progressPct >= 0) {
+        Stack({ alignContent: Alignment.Start }) {
+          Column()
+            .width('100%')
+            .height(3)
+            .borderRadius(1.5)
+            .backgroundColor(this.isDark ? '#24FFFFFF' : '#18000000')
+          Column()
+            .width(`${Math.max(0, Math.min(100, Math.round(progressPct)))}%`)
+            .height(3)
+            .borderRadius(1.5)
+            .backgroundColor(tintHex)
+        }
+        .width('100%')
+        .margin({ top: 2 })
+      }
     }
     .layoutWeight(1)
-    .padding({ top: 10, bottom: 10, left: 8, right: 8 })
+    .padding({ top: 10, bottom: 10, left: 10, right: 10 })
     .borderRadius(14)
     .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
     .alignItems(HorizontalAlign.Center)
@@ -1317,13 +910,12 @@ export struct HarmonySubscriptionsPage {
       }
 
       if (dl.filePath.length > 0) {
-        Row({ space: 8 }) {
+        Column({ space: 6 }) {
           Text(dl.filePath)
             .fontSize(11.5)
+            .lineHeight(16)
             .fontColor(mpSecondaryText(this.isDark))
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+            .width('100%')
 
           Row({ space: 4 }) {
             SymbolGlyph($r('sys.symbol.doc_text_on_doc_text'))
@@ -1339,6 +931,7 @@ export struct HarmonySubscriptionsPage {
           .backgroundColor(HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '24' : '16'))
           .onClick(() => this.copyPathToClipboard(dl.filePath))
         }
+        .alignItems(HorizontalAlign.Start)
         .width('100%')
       }
     }
@@ -1379,9 +972,8 @@ export struct HarmonySubscriptionsPage {
       if (lib.filePath.length > 0) {
         Text(lib.filePath)
           .fontSize(12)
+          .lineHeight(17)
           .fontColor(mpSecondaryText(this.isDark))
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
       }
 
@@ -1513,8 +1105,10 @@ export struct HarmonySubscriptionsPage {
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                       .width('100%')
 
-                    Row({ space: 6 }) {
-                      if ((this.filesInfo?.subscribe ?? this.filesTargetSub)!.season > 0) {
+                    Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
+                      if ((this.filesInfo?.subscribe ?? this.filesTargetSub)!.type === '电视剧' &&
+                        (this.filesInfo?.subscribe ?? this.filesTargetSub)!.hasSeason !== false &&
+                        (this.filesInfo?.subscribe ?? this.filesTargetSub)!.season >= 0) {
                         NativeAdaptiveBadge({
                           text: `S${String((this.filesInfo?.subscribe ?? this.filesTargetSub)!.season).padStart(2, '0')}`,
                           tintHex: this.accentHex,
@@ -1525,9 +1119,12 @@ export struct HarmonySubscriptionsPage {
                         NativeAdaptiveBadge({ text: (this.filesInfo?.subscribe ?? this.filesTargetSub)!.year })
                       }
                       NativeAdaptiveBadge({
-                        text: (this.filesInfo?.subscribe ?? this.filesTargetSub)!.state === 'S' ? '已暂停' : '订阅中',
-                        tintHex: (this.filesInfo?.subscribe ?? this.filesTargetSub)!.state === 'S' ? '#F29B38' : '#34C759'
+                        text: this.subscribeStateLabel((this.filesInfo?.subscribe ?? this.filesTargetSub)!.state),
+                        tintHex: this.subscribeStateTint((this.filesInfo?.subscribe ?? this.filesTargetSub)!.state)
                       })
+                      if ((this.filesInfo?.subscribe ?? this.filesTargetSub)!.bestVersion) {
+                        NativeAdaptiveBadge({ text: '洗版', tintHex: '#9333EA' })
+                      }
                     }
                   }
                   .alignItems(HorizontalAlign.Start)
@@ -1547,17 +1144,20 @@ export struct HarmonySubscriptionsPage {
                     this.filesStatCardBuilder(
                       '已下载',
                       `${this.filesInfo.downloadedCount}/${this.filesInfo.totalCount}`,
-                      this.accentHex
+                      this.accentHex,
+                      this.filesInfo.totalCount > 0 ? (this.filesInfo.downloadedCount * 100) / this.filesInfo.totalCount : 0
                     )
                     this.filesStatCardBuilder(
                       '已入库',
                       `${this.filesInfo.libraryCount}/${this.filesInfo.totalCount}`,
-                      '#34C759'
+                      '#34C759',
+                      this.filesInfo.totalCount > 0 ? (this.filesInfo.libraryCount * 100) / this.filesInfo.totalCount : 0
                     )
                     this.filesStatCardBuilder(
                       '缺失',
                       `${this.filesInfo.missingCount}`,
-                      '#F29B38'
+                      '#F29B38',
+                      this.filesInfo.totalCount > 0 ? (this.filesInfo.missingCount * 100) / this.filesInfo.totalCount : 0
                     )
                   }
                   .width('100%')
@@ -1586,7 +1186,9 @@ export struct HarmonySubscriptionsPage {
 
           // 2. 模式切换（下载文件 / 媒体库文件）与状态筛选胶囊
           HarmonySegmentedSwitch({
-            options: ['下载文件', '媒体库文件'],
+            options: this.filesInfo
+              ? [`下载文件 (${this.totalDownloadFileCount()})`, `媒体库文件 (${this.totalLibraryFileCount()})`]
+              : ['下载文件', '媒体库文件'],
             selectedIndex: this.filesModeIdx,
             onSelect: (idx: number) => { this.filesModeIdx = idx; }
           })
@@ -1612,6 +1214,32 @@ export struct HarmonySubscriptionsPage {
               showStatTiles: false,
               episodeCount: 3
             })
+          } else if (!this.filesInfo) {
+            CinematicPanel({ panelPadding: 20, cornerRadius: 18 }) {
+              Column({ space: 10 }) {
+                SymbolGlyph($r('sys.symbol.folder'))
+                  .fontSize(34)
+                  .fontColor([mpSecondaryText(this.isDark)])
+                Text('暂时无法加载订阅关联文件')
+                  .fontSize(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(mpPrimaryText(this.isDark))
+                Text('请检查网络连接或点击重试')
+                  .fontSize(12)
+                  .fontColor(mpSecondaryText(this.isDark))
+                NativeAdaptivePill({
+                  title: '重新加载',
+                  selected: true,
+                  onTap: () => {
+                    if (this.filesTargetSub) {
+                      this.reloadFilesSheet(this.filesTargetSub.id);
+                    }
+                  }
+                })
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Center)
+            }
           } else if (this.filteredFileEpisodes().length === 0) {
             Column({ space: 8 }) {
               SymbolGlyph($r('sys.symbol.folder'))
@@ -1628,25 +1256,52 @@ export struct HarmonySubscriptionsPage {
             ForEach(this.filteredFileEpisodes(), (ep: MpSubscribeEpisodeFiles) => {
               CinematicPanel({ panelPadding: 14, cornerRadius: 18 }) {
                 Column({ space: 10 }) {
-                  Row({ space: 8 }) {
-                    NativeAdaptiveBadge({
-                      text: ep.episodeKey === '0' ? '正片' : `E${String(ep.episodeNumber).padStart(2, '0')}`,
-                      tintHex: this.accentHex,
-                      filled: true
-                    })
-                    Text(ep.title || (ep.episodeKey === '0' ? '电影正片' : `第 ${ep.episodeNumber} 集`))
-                      .fontSize(14.5)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(mpPrimaryText(this.isDark))
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .layoutWeight(1)
-                    NativeAdaptiveBadge({
-                      text: this.episodeFileStatus(ep),
-                      tintHex: this.episodeFileStatusTint(this.episodeFileStatus(ep))
-                    })
+                  Row({ space: 10 }) {
+                    if (ep.backdropUrl.length > 0) {
+                      MpRemoteImage({
+                        src: ep.backdropUrl,
+                        imgWidth: 72,
+                        imgHeight: 42,
+                        imgRadius: 8,
+                        placeholderColor: HarmonyThemeColors.chipFill(this.isDark)
+                      })
+                    }
+                    Column({ space: 4 }) {
+                      Row({ space: 6 }) {
+                        NativeAdaptiveBadge({
+                          text: ep.episodeKey === '0' ? '正片' : `E${String(ep.episodeNumber).padStart(2, '0')}`,
+                          tintHex: this.accentHex,
+                          filled: true
+                        })
+                        Text(ep.title || (ep.episodeKey === '0' ? '电影正片' : `第 ${ep.episodeNumber} 集`))
+                          .fontSize(14.5)
+                          .fontWeight(FontWeight.Bold)
+                          .fontColor(mpPrimaryText(this.isDark))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .layoutWeight(1)
+                        NativeAdaptiveBadge({
+                          text: this.episodeFileStatus(ep),
+                          tintHex: this.episodeFileStatusTint(this.episodeFileStatus(ep))
+                        })
+                      }
+                      .width('100%')
+
+                      if (ep.description.length > 0) {
+                        Text(ep.description)
+                          .fontSize(11.5)
+                          .lineHeight(16)
+                          .fontColor(mpSecondaryText(this.isDark))
+                          .maxLines(2)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .width('100%')
+                      }
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
                   }
                   .width('100%')
+                  .alignItems(VerticalAlign.Top)
 
                   if (this.filesModeIdx === 0) {
                     if (ep.downloads.length > 0) {
@@ -1681,6 +1336,7 @@ export struct HarmonySubscriptionsPage {
         .padding({ bottom: 32 })
         .width('100%')
       }
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .layoutWeight(1)
       .width('100%')
@@ -1728,6 +1384,7 @@ export struct HarmonySubscriptionsPage {
       .padding(22)
       .width('100%')
     }
+    .align(Alignment.Top)
     .scrollBar(BarState.Off)
     .width('100%')
   }
@@ -1768,6 +1425,7 @@ export struct HarmonySubscriptionsPage {
       .padding(22)
       .width('100%')
     }
+    .align(Alignment.Top)
     .scrollBar(BarState.Off)
     .width('100%')
   }
@@ -1940,7 +1598,7 @@ export struct HarmonySubscriptionsPage {
                         })
                       }
                       Column({ space: 5 }) {
-                        Text(`${sub.name}${sub.season > 0 ? ' S' + String(sub.season).padStart(2, '0') : ''}`)
+                        Text(`${sub.name}${sub.type === '电视剧' && sub.hasSeason !== false && sub.season >= 0 ? ' S' + String(sub.season).padStart(2, '0') : ''}`)
                           .fontSize(14.5).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).maxLines(1).width('100%')
                         if (sub.totalEpisode > 0) {
                           Text(`已更新 ${RustCoreBridge.computeSubscribeProgress(sub.totalEpisode, sub.lackEpisode).label}`)
@@ -1962,6 +1620,7 @@ export struct HarmonySubscriptionsPage {
         }
         .padding({ left: 16, right: 16, top: 4, bottom: this.showBack ? 44 : 128 })
       }
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
       .layoutWeight(1)
     } else {
@@ -1980,7 +1639,7 @@ export struct HarmonySubscriptionsPage {
     Column({ space: 10 }) {
       Column() {
         HarmonySegmentedSwitch({
-          options: ['电影', '电视剧', '音乐'],
+          options: ['电影', '电视剧', '音乐'].filter((type: string) => this.musicEnabled || MoviePilotRepository.allowsMediaType(type)),
           selectedIndex: this.historyTypeIndex,
           onSelect: (idx: number) => {
             if (this.historyTypeIndex !== idx) {
@@ -2055,7 +1714,7 @@ export struct HarmonySubscriptionsPage {
                           .maxLines(2)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
                           .layoutWeight(1)
-                        if (sub.type === '电视剧' && sub.season > 0) {
+                        if (sub.type === '电视剧' && sub.hasSeason !== false && sub.season >= 0) {
                           NativeAdaptiveBadge({
                             text: `第 ${sub.season} 季`,
                             tintHex: this.accentHex
@@ -2238,6 +1897,9 @@ export struct HarmonySubscriptionsPage {
           leadingSecondaryAccessibility: '订阅广场',
           primarySymbol: 'sys.symbol.clock',
           primaryAccessibility: '订阅历史',
+          secondarySymbol: this.canAdmin ? 'sys.symbol.slider_horizontal_2' : '',
+          secondaryAccessibility: '默认订阅规则',
+          onSecondaryClick: () => { this.chooseDefaultRule(); },
           onLeadingPrimaryClick: () => {
             this.onOpenCalendar();
           },
@@ -2268,7 +1930,7 @@ export struct HarmonySubscriptionsPage {
         if (this.mainTabIndex === 0) {
           Scroll() {
             Row({ space: 8 }) {
-              ForEach(['全部', '电影', '电视剧', '音乐'], (tab: string) => {
+              ForEach(['全部', '电影', '电视剧', '音乐'].filter((type: string) => this.musicEnabled || MoviePilotRepository.allowsMediaType(type)), (tab: string) => {
                 NativeAdaptivePill({
                   title: (this.loading && this.items.length === 0) ? tab : `${tab} ${this.countByType(tab)}`,
                   selected: this.filter === tab,
@@ -2296,168 +1958,30 @@ export struct HarmonySubscriptionsPage {
             .layoutWeight(1)
             .justifyContent(FlexAlign.Center)
           } else {
+            Refresh({ refreshing: $$this.refreshing }) {
             Grid() {
               ForEach(this.filteredItems(), (sub: MpSubscribeItem) => {
                 GridItem() {
                   Column() {
-                    CinematicPanel({ panelPadding: 13, cornerRadius: 18, interactive: true }) {
-                      Row({ space: 12 }) {
-                        Column() {
-                          if (sub.posterUrl.length > 0) {
-                            MpRemoteImage({
-                              src: sub.posterUrl,
-                              imgWidth: 72,
-                              imgHeight: 106,
-                              imgRadius: 12,
-                              placeholderColor: HarmonyThemeColors.chipFill(this.isDark)
-                            })
-                          } else {
-                            Column()
-                              .width(72)
-                              .height(106)
-                              .borderRadius(12)
-                              .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                          }
-                        }
-
-                        Column({ space: 6 }) {
-                          Row({ space: 8 }) {
-                            Text(`${sub.name}${sub.season > 0 ? ' S' + String(sub.season).padStart(2, '0') : ''}`)
-                              .fontSize(15.5)
-                              .fontWeight(FontWeight.Bold)
-                              .fontColor(mpPrimaryText(this.isDark))
-                              .maxLines(1)
-                              .textOverflow({ overflow: TextOverflow.Ellipsis })
-                              .layoutWeight(1)
-                            NativeAdaptiveBadge({
-                              text: sub.state === 'S' ? '已暂停' : '订阅中',
-                              tintHex: sub.state === 'S' ? '#F29B38' : '#34C759'
-                            })
-                          }
-                          .width('100%')
-
-                        Row({ space: 6 }) {
-                          Text(`${sub.year ? sub.year + ' · ' : ''}${sub.type}`)
-                            .fontSize(12)
-                            .fontColor(mpSecondaryText(this.isDark))
-                          if (sub.vote > 0) {
-                            Text(`★ ${sub.vote.toFixed(1)}`)
-                              .fontSize(12)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor('#F2B830')
-                          }
-                          if (sub.downloader && sub.downloader.length > 0) {
-                            HarmonyEntityLogo({
-                              kind: 'downloader',
-                              value: sub.downloader,
-                              logoSize: 15,
-                              cornerRadius: 4
-                            })
-                          }
-                        }
-                        .width('100%')
-
-                        if (sub.totalEpisode > 0) {
-                          Text(`已更新 ${RustCoreBridge.computeSubscribeProgress(sub.totalEpisode, sub.lackEpisode).label}`)
-                            .fontSize(11.5)
-                            .fontColor(mpSecondaryText(this.isDark))
-                            .width('100%')
-                          Progress({
-                            value: RustCoreBridge.computeSubscribeProgress(sub.totalEpisode, sub.lackEpisode).completed,
-                            total: sub.totalEpisode,
-                            type: ProgressType.Linear
-                          })
-                            .color(this.accentHex)
-                            .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                        }
-
-                        Row({ space: 6 }) {
-                          Row({ space: 4 }) {
-                            if (sub.state === 'S') {
-                              SymbolGlyph($r('sys.symbol.play_fill'))
-                                .fontSize(13)
-                                .fontColor([mpPrimaryText(this.isDark)])
-                            } else {
-                              SymbolGlyph($r('sys.symbol.pause_fill'))
-                                .fontSize(13)
-                                .fontColor([mpPrimaryText(this.isDark)])
-                            }
-                            Text(sub.state === 'S' ? '恢复' : '暂停')
-                              .fontSize(12)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor(mpPrimaryText(this.isDark))
-                          }
-                          .padding({ left: 9, right: 10, top: 6, bottom: 6 })
-                          .borderRadius(14)
-                          .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                          .onClick(async () => {
-                            await MoviePilotRepository.shared().toggleSubscribeState(sub);
-                            await this.loadSubscriptions();
-                          })
-
-                          Row({ space: 4 }) {
-                            SymbolGlyph($r('sys.symbol.folder'))
-                              .fontSize(13)
-                              .fontColor([mpPrimaryText(this.isDark)])
-                            Text('文件')
-                              .fontSize(12)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor(mpPrimaryText(this.isDark))
-                          }
-                          .padding({ left: 9, right: 10, top: 6, bottom: 6 })
-                          .borderRadius(14)
-                          .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                          .accessibilityText(`查看 ${sub.name} 文件详情`)
-                          .onClick(() => { this.openFilesSheet(sub); })
-
-                          Row({ space: 4 }) {
-                            SymbolGlyph($r('sys.symbol.square_and_pencil'))
-                              .fontSize(13)
-                              .fontColor([this.accentHex])
-                            Text('编辑')
-                              .fontSize(12)
-                              .fontWeight(FontWeight.Medium)
-                              .fontColor(this.accentHex)
-                          }
-                          .padding({ left: 9, right: 10, top: 6, bottom: 6 })
-                          .borderRadius(14)
-                          .backgroundColor(HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '24' : '16'))
-                          .onClick(() => this.openEditor(sub))
-
-                          Blank()
-
-                          Button({ type: ButtonType.Circle }) {
-                            SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
-                              .fontSize(14)
-                              .fontColor([mpSecondaryText(this.isDark)])
-                          }
-                          .width(32)
-                          .height(32)
-                          .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                          .accessibilityText('更多订阅操作')
-                          .bindMenu(this.subscribeCardMenuBuilder(sub))
-                        }
-                        .width('100%')
-                        .margin({ top: 4 })
-                      }
-                      .layoutWeight(1)
-                      .alignItems(HorizontalAlign.Start)
-                    }
-                    .width('100%')
-                  }
+                    HarmonySubscribeRowCard({
+                      sub: sub,
+                      airRefreshToken: this.airRefreshToken
+                    })
                   }
                   .width('100%')
                   .onClick(() => { this.openFilesSheet(sub); })
                   .bindContextMenu(this.subscribeCardMenuBuilder(sub), ResponseType.LongPress)
-                  .bindContextMenu(this.subscribeCardMenuBuilder(sub), ResponseType.LongPress)
                 }
-              }, (sub: MpSubscribeItem) => `${sub.id}_${sub.state}_${sub.lackEpisode}`)
+              }, (sub: MpSubscribeItem) => `${sub.id}_${sub.state}_${sub.season}_${sub.hasSeason ? 1 : 0}_${sub.totalEpisode}_${sub.lackEpisode}_${sub.completedEpisode ?? -1}_${sub.startEpisode ?? 0}_${sub.bestVersion ? 1 : 0}_${sub.episodeGroup ?? ''}_${sub.posterUrl}_${sub.backdropUrl}_${(sub.note ?? []).join(',')}`)
             }
             .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(this.windowWidthVp))
             .columnsGap(12)
             .rowsGap(12)
             .padding({ left: 16, right: 16, top: 4, bottom: this.showBack ? 40 : 128 })
             .scrollBar(BarState.Off)
+            .height('100%')
+            }
+            .onRefreshing(() => { this.refreshSubscriptions(); })
             .layoutWeight(1)
           }
         } else if (this.mainTabIndex === 1) {
@@ -2623,6 +2147,7 @@ export struct HarmonySubscriptionsPage {
         backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
       })
       Blank().width(0).height(0).bindSheet($$this.showEditor, this.editorSheetBuilder(), {
+        onDisappear: () => { this.finishEditing(); },
         detents: [SheetSize.LARGE],
         preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
         blurStyle: BlurStyle.COMPONENT_REGULAR,
@@ -2663,5 +2188,396 @@ export struct HarmonySubscriptionsPage {
     }
     .width('100%')
     .height('100%')
+  }
+}
+
+/** 进程内订阅海报主色缓存：直接复用首帧 PixelMap 抽样，列表滚动零重复解码与网络请求。 */
+class HarmonySubscribePosterToneCache {
+  private static readonly MAX_ENTRIES: number = 256;
+  private static readonly MAX_BUFFER_BYTES: number = 4 * 1024 * 1024;
+  private static cache: Map<string, SubscribePosterTone | null> = new Map<string, SubscribePosterTone | null>();
+  private static inflight: Map<string, Promise<SubscribePosterTone | null>> = new Map<string, Promise<SubscribePosterTone | null>>();
+
+  /** 同步命中主色缓存。 */
+  static getCached(key: string): SubscribePosterTone | null | undefined {
+    return HarmonySubscribePosterToneCache.cache.get(key);
+  }
+
+  /** 异步从已解码 PixelMap 采样主色并写入有界缓存。 */
+  static async resolveFromPixelMap(key: string, pixelMap: image.PixelMap | null): Promise<SubscribePosterTone | null> {
+    if (!key || !pixelMap) {
+      return null;
+    }
+    const cached = HarmonySubscribePosterToneCache.cache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const pending = HarmonySubscribePosterToneCache.inflight.get(key);
+    if (pending) {
+      return pending;
+    }
+    const task = HarmonySubscribePosterToneCache.extractAsync(key, pixelMap);
+    HarmonySubscribePosterToneCache.inflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (HarmonySubscribePosterToneCache.inflight.get(key) === task) {
+        HarmonySubscribePosterToneCache.inflight.delete(key);
+      }
+    }
+  }
+
+  private static remember(key: string, tone: SubscribePosterTone | null): void {
+    if (HarmonySubscribePosterToneCache.cache.has(key)) {
+      HarmonySubscribePosterToneCache.cache.delete(key);
+    }
+    while (HarmonySubscribePosterToneCache.cache.size >= HarmonySubscribePosterToneCache.MAX_ENTRIES) {
+      const oldest = HarmonySubscribePosterToneCache.cache.keys().next().value as string | undefined;
+      if (!oldest) { break; }
+      HarmonySubscribePosterToneCache.cache.delete(oldest);
+    }
+    HarmonySubscribePosterToneCache.cache.set(key, tone);
+  }
+
+  private static async extractAsync(key: string, pixelMap: image.PixelMap): Promise<SubscribePosterTone | null> {
+    try {
+      const info = await pixelMap.getImageInfo();
+      const byteCount = pixelMap.getPixelBytesNumber();
+      if (byteCount <= 0 || byteCount > HarmonySubscribePosterToneCache.MAX_BUFFER_BYTES) {
+        HarmonySubscribePosterToneCache.remember(key, null);
+        return null;
+      }
+      const buffer = new ArrayBuffer(byteCount);
+      await pixelMap.readPixelsToBuffer(buffer);
+      const stride = pixelMap.getBytesNumberPerRow();
+      const extracted = SubscribeCardBackdropSpec.extractPosterToneFromPixels(
+        new Uint8Array(buffer),
+        info.size.width,
+        info.size.height,
+        info.pixelFormat as number,
+        stride
+      );
+      HarmonySubscribePosterToneCache.remember(key, extracted);
+      return extracted;
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * 鸿蒙原生订阅影院暗卡：深浅主题均采用海报主色深底 + 右侧 82% 增强可读性横版画窗，
+ * 无独立横图回退竖版海报时自动柔焦氛围化防套娃，并配压图高对比状态胶囊与上线时间条。
+ */
+@Component
+struct HarmonySubscribeRowCard {
+  @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
+  @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
+  @Prop @Watch('onSubUpdated') sub: MpSubscribeItem = {
+    id: 0,
+    name: '',
+    year: '',
+    type: '电影',
+    season: 0,
+    totalEpisode: 0,
+    lackEpisode: 0,
+    state: 'R',
+    posterUrl: '',
+    backdropUrl: '',
+    vote: 0,
+    description: '',
+    savePath: '',
+    quality: '',
+    resolution: ''
+  };
+  @Prop airRefreshToken: number = 0;
+  @State private posterTone: SubscribePosterTone | null = null;
+  @State private backdropReady: boolean = false;
+  @State private cardHeightVp: number = 134;
+
+  aboutToAppear(): void {
+    this.syncCachedTone();
+  }
+
+  private onSubUpdated(): void {
+    this.syncCachedTone();
+  }
+
+  private syncCachedTone(): void {
+    const key = SubscribeCardBackdropSpec.preferredToneUrl(this.sub.backdropUrl, this.sub.posterUrl);
+    if (!key) {
+      this.posterTone = null;
+      return;
+    }
+    const hit = HarmonySubscribePosterToneCache.getCached(key);
+    if (hit !== undefined) {
+      this.posterTone = hit;
+    }
+  }
+
+  private isPaused(): boolean {
+    return this.sub.state === 'S';
+  }
+
+  private resolvedToneHex(): string {
+    if (!this.backdropReady) {
+      return SubscribeCardBackdropSpec.FALLBACK_TONE_HEX;
+    }
+    return SubscribeCardBackdropSpec.toneToHex(this.posterTone, this.isPaused());
+  }
+
+  private badgeText(): string {
+    if (this.isPaused()) { return '已暂停'; }
+    if (this.sub.bestVersion) { return '洗版'; }
+    return '订阅中';
+  }
+
+  private badgeTintHex(): string {
+    if (this.isPaused()) { return '#CBD5E1'; }
+    if (this.sub.bestVersion) { return '#FFD070'; }
+    return '#6EE7A8';
+  }
+
+  private shadeGradientColors(toneHex: string): Array<[ResourceColor, number]> {
+    const result: Array<[ResourceColor, number]> = [];
+    const stops = SubscribeCardBackdropSpec.ROW_WINDOW_SHADE_STOPS;
+    for (let i = 0; i < stops.length; i++) {
+      result.push([SubscribeCardBackdropSpec.hexWithAlpha(toneHex, stops[i].alpha), stops[i].position]);
+    }
+    return result;
+  }
+
+  private bottomGradientColors(): Array<[ResourceColor, number]> {
+    const result: Array<[ResourceColor, number]> = [];
+    const stops = SubscribeCardBackdropSpec.ROW_WINDOW_BOTTOM_STOPS;
+    for (let i = 0; i < stops.length; i++) {
+      result.push([SubscribeCardBackdropSpec.hexWithAlpha('#000000', stops[i].alpha), stops[i].position]);
+    }
+    return result;
+  }
+
+  private handleTonePixelMap(pixelMap: image.PixelMap | null, src: string): void {
+    const targetKey = SubscribeCardBackdropSpec.preferredToneUrl(this.sub.backdropUrl, this.sub.posterUrl);
+    if (!pixelMap || !targetKey || src !== targetKey) {
+      return;
+    }
+    HarmonySubscribePosterToneCache.resolveFromPixelMap(targetKey, pixelMap).then((tone: SubscribePosterTone | null) => {
+      if (SubscribeCardBackdropSpec.preferredToneUrl(this.sub.backdropUrl, this.sub.posterUrl) === targetKey && tone) {
+        this.posterTone = tone;
+      }
+    }).catch(() => {});
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      // 底层影院暗卡与右侧 82% 横版画窗，高度跟随前景 Row 实测尺寸。
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor(this.resolvedToneHex())
+          .animation({ duration: 280, curve: Curve.EaseOut })
+
+        if (SubscribeCardBackdropSpec.preferredBackdropUrl(this.sub.backdropUrl, this.sub.posterUrl).length > 0) {
+          Stack() {
+            MpRemoteImage({
+              src: SubscribeCardBackdropSpec.preferredBackdropUrl(this.sub.backdropUrl, this.sub.posterUrl),
+              imgWidth: '100%',
+              imgHeight: '100%',
+              fit: ImageFit.Cover,
+              placeholderColor: Color.Transparent,
+              onPixelMapReady: (pixelMap: image.PixelMap | null, src: string) => {
+                this.backdropReady = pixelMap !== null;
+                if (SubscribeCardBackdropSpec.normalizedArtworkUrl(this.sub.posterUrl).length === 0) {
+                  this.handleTonePixelMap(pixelMap, src);
+                }
+              }
+            })
+              .saturate(this.isPaused() ? SubscribeCardBackdropSpec.ROW_PAUSED_SATURATION : SubscribeCardBackdropSpec.ROW_IMAGE_SATURATION)
+              .brightness(this.isPaused() ? SubscribeCardBackdropSpec.ROW_PAUSED_BRIGHTNESS : SubscribeCardBackdropSpec.ROW_IMAGE_BRIGHTNESS)
+              .scale(SubscribeCardBackdropSpec.usesPosterFallbackAsBackdrop(this.sub.backdropUrl, this.sub.posterUrl)
+                ? { x: SubscribeCardBackdropSpec.ROW_FALLBACK_SCALE, y: SubscribeCardBackdropSpec.ROW_FALLBACK_SCALE }
+                : { x: 1, y: 1 })
+              .blur(SubscribeCardBackdropSpec.usesPosterFallbackAsBackdrop(this.sub.backdropUrl, this.sub.posterUrl)
+                ? SubscribeCardBackdropSpec.ROW_FALLBACK_BLUR
+                : 0)
+
+            if (SubscribeCardBackdropSpec.usesPosterFallbackAsBackdrop(this.sub.backdropUrl, this.sub.posterUrl)) {
+              Column()
+                .width('100%')
+                .height('100%')
+                .backgroundColor(SubscribeCardBackdropSpec.hexWithAlpha(
+                  this.resolvedToneHex(),
+                  SubscribeCardBackdropSpec.ROW_FALLBACK_EXTRA_SHADE_ALPHA
+                ))
+            }
+
+            Column()
+              .width('100%')
+              .height('100%')
+              .linearGradient({
+                angle: 90,
+                colors: this.shadeGradientColors(this.resolvedToneHex())
+              })
+          }
+          .width('82%')
+          .height('100%')
+          .clip(true)
+          .opacity(this.backdropReady ? 1 : 0)
+          .animation({ duration: 280, curve: Curve.EaseOut })
+
+          // 底部暗渐变托住进度条与上线时间条
+          Column()
+            .width('100%')
+            .height('100%')
+            .linearGradient({
+              angle: 180,
+              colors: this.bottomGradientColors()
+            })
+            .opacity(this.backdropReady ? 1 : 0)
+
+          // 右上角柔光暗角护住状态胶囊
+          Column()
+            .width('100%')
+            .height('100%')
+            .radialGradient({
+              center: ['100%', '0%'],
+              radius: 108,
+              colors: [['#8F000000', 0.0], ['#00000000', 1.0]]
+            })
+            .opacity(this.backdropReady ? 1 : 0)
+        } else {
+          Column()
+            .width('100%')
+            .height('100%')
+            .linearGradient({
+              angle: 180,
+              colors: [['#A61F2937', 0.0], ['#FF17181C', 1.0]]
+            })
+        }
+      }
+      .width('100%')
+      .height(this.cardHeightVp)
+      .hitTestBehavior(HitTestMode.None)
+
+      // 前景内容：固定压图高对比浅色字体系，深浅模式均保持清晰锐利。
+      Row({ space: 12 }) {
+        Column() {
+          if (this.sub.posterUrl.length > 0) {
+            MpRemoteImage({
+              src: this.sub.posterUrl,
+              imgWidth: 72,
+              imgHeight: 106,
+              imgRadius: 12,
+              placeholderColor: '#26FFFFFF',
+              onPixelMapReady: (pixelMap: image.PixelMap | null, src: string) => {
+                this.handleTonePixelMap(pixelMap, src);
+              }
+            })
+          } else {
+            Column()
+              .width(72)
+              .height(106)
+              .borderRadius(12)
+              .backgroundColor('#26FFFFFF')
+          }
+        }
+        .borderRadius(12)
+        .border({ width: 0.75, color: '#2EFFFFFF' })
+        .shadow({ radius: 10, color: '#73000000', offsetX: 0, offsetY: 4 })
+
+        Column({ space: 6 }) {
+          Row({ space: 8 }) {
+            Text(`${this.sub.name}${this.sub.type === '电视剧' && this.sub.hasSeason !== false && this.sub.season >= 0 ? ' S' + String(this.sub.season).padStart(2, '0') : ''}`)
+              .fontSize(15.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#F8FAFC')
+              .textShadow({ radius: 4, color: '#8C000000', offsetX: 0, offsetY: 1 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+
+            Text(this.badgeText())
+              .fontSize(11)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.badgeTintHex())
+              .padding({ left: 8.5, right: 8.5, top: 3.5, bottom: 3.5 })
+              .borderRadius(999)
+              .backgroundColor('#9E0A0F18')
+              .border({
+                width: 0.75,
+                color: SubscribeCardBackdropSpec.hexWithAlpha(this.badgeTintHex(), 0.48)
+              })
+          }
+          .width('100%')
+
+          Row({ space: 6 }) {
+            Text(`${this.sub.year ? this.sub.year + ' · ' : ''}${this.sub.type}`)
+              .fontSize(12)
+              .fontColor('#CCF8FAFC')
+              .textShadow({ radius: 3, color: '#73000000', offsetX: 0, offsetY: 1 })
+            if (this.sub.vote > 0) {
+              Text(`★ ${this.sub.vote.toFixed(1)}`)
+                .fontSize(12)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFD166')
+            }
+            if (this.sub.downloader && this.sub.downloader.length > 0) {
+              HarmonyEntityLogo({
+                kind: 'downloader',
+                value: this.sub.downloader,
+                logoSize: 15,
+                cornerRadius: 4
+              })
+            }
+          }
+          .width('100%')
+
+          if (this.sub.totalEpisode > 0) {
+            Text(`已更新 ${RustCoreBridge.computeSubscribeProgress(this.sub.totalEpisode, this.sub.lackEpisode).label}`)
+              .fontSize(11.5)
+              .fontColor('#DBF8FAFC')
+              .textShadow({ radius: 3, color: '#73000000', offsetX: 0, offsetY: 1 })
+              .width('100%')
+            Progress({
+              value: RustCoreBridge.computeSubscribeProgress(this.sub.totalEpisode, this.sub.lackEpisode).completed,
+              total: this.sub.totalEpisode,
+              type: ProgressType.Linear
+            })
+              .color(this.isPaused() ? '#75FFFFFF' : SubscribeCardBackdropSpec.luminousAccentHex(this.accentHex))
+              .backgroundColor('#38FFFFFF')
+              .style({ strokeWidth: 4 })
+          }
+
+          SubscribeAirTimeLine({
+            sub: this.sub,
+            refreshToken: this.airRefreshToken,
+            onDarkMedia: true
+          })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding(13)
+      .alignItems(VerticalAlign.Center)
+      .onAreaChange((_oldArea: Area, newArea: Area) => {
+        const measured = Number(newArea.height);
+        if (measured > 0 && Math.abs(measured - this.cardHeightVp) > 0.5) {
+          this.cardHeightVp = measured;
+        }
+      })
+    }
+    .width('100%')
+    .borderRadius(18)
+    .clip(true)
+    .border({
+      width: 0.75,
+      color: this.isDark ? '#1CFFFFFF' : '#24000000'
+    })
+    .shadow(this.isDark
+      ? { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 }
+      : { radius: 12, color: '#24000000', offsetX: 0, offsetY: 4 })
+    .hoverEffect(HoverEffect.Highlight)
   }
 }
