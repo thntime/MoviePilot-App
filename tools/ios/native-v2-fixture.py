@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import subprocess
 import threading
 import time
 import zlib
@@ -78,6 +79,48 @@ def agent_processing_parallel_history(session_id):
     value["messages"].append(parallel)
     value["message_count"] = 2
     return value
+
+
+def system_environment():
+    """启动和用例重置使用同一份合成配置，每次生成独立的模块开关。"""
+    return {
+        **site_environment(),
+        "DB_TYPE": "postgresql", "DB_WAL_ENABLE": False,
+        "MODULE_ENABLE": {"test": True, "old": False},
+        "MOVIEPILOT_AUTO_UPDATE": True, "APP_DOMAIN": "https://example.test",
+        "RECOGNIZE_SOURCE": "themoviedb", "SCRAP_SOURCE": "themoviedb",
+        "MOVIE_RENAME_FORMAT": "{{title}}-{{year}}{{fileExt}}",
+        "TV_RENAME_FORMAT": "{{title}}/{{season_episode}}{{fileExt}}",
+        "MUSIC_RENAME_FORMAT": "{{artist}}/{{title}}{{fileExt}}",
+        "SEARCH_SOURCE": "themoviedb",
+        "SCRAP_FOLLOW_TMDB": True,
+        "SUBSCRIBE_MODE": "spider",
+        "SUBSCRIBE_RSS_INTERVAL": 30,
+        "SUBSCRIBE_SEARCH": False,
+        "SUBSCRIBE_SEARCH_INTERVAL": 24,
+        "LOCAL_EXISTS_SEARCH": True,
+        "SEARCH_MULTIPLE_NAME": False,
+        "DOWNLOAD_SUBTITLE": True,
+        "TORRENT_TAG": "MOVIEPILOT",
+        "MEDIASERVER_SYNC_INTERVAL": 6,
+        "GLOBAL_IMAGE_CACHE": True,
+        "DEBUG": False,
+        "LOG_LEVEL": "INFO",
+        "TZ": "Asia/Shanghai",
+        "VERSION": "v3.0.0-synthetic",
+    }
+
+
+def site_environment():
+    """合成站点选项仅用于回环测试，不同步外部服务。"""
+    return {
+        "SITE_MESSAGE": True, "SITEDATA_REFRESH_INTERVAL": 6, "SEARCH_RESOURCE_PAGES": 3,
+        "BROWSER_EMULATION": "cloakbrowser", "FLARESOLVERR_URL": None,
+        "SITE_USER_AGENT": None, "OCR_HOST": "https://ocr.example.test",
+        "COOKIECLOUD_ENABLE_LOCAL": False, "COOKIECLOUD_HOST": "https://sync.example.test",
+        "COOKIECLOUD_KEY": None, "COOKIECLOUD_PASSWORD": None, "COOKIECLOUD_AUTH_HEADER": None,
+        "COOKIECLOUD_INTERVAL": 1440, "COOKIECLOUD_BLACKLIST": "",
+    }
 
 
 class NativeFixture(ThreadingHTTPServer):
@@ -172,25 +215,7 @@ class NativeFixture(ThreadingHTTPServer):
                         ],
                     }
                 ],
-                "env": {
-                    "RECOGNIZE_SOURCE": "themoviedb",
-                    "SEARCH_SOURCE": "themoviedb",
-                    "SCRAP_FOLLOW_TMDB": True,
-                    "SUBSCRIBE_MODE": "spider",
-                    "SUBSCRIBE_RSS_INTERVAL": 30,
-                    "SUBSCRIBE_SEARCH": False,
-                    "SUBSCRIBE_SEARCH_INTERVAL": 24,
-                    "LOCAL_EXISTS_SEARCH": True,
-                    "SEARCH_MULTIPLE_NAME": False,
-                    "DOWNLOAD_SUBTITLE": True,
-                    "TORRENT_TAG": "MOVIEPILOT",
-                    "MEDIASERVER_SYNC_INTERVAL": 6,
-                    "GLOBAL_IMAGE_CACHE": True,
-                    "DEBUG": False,
-                    "LOG_LEVEL": "INFO",
-                    "TZ": "Asia/Shanghai",
-                    "VERSION": "v3.0.0-synthetic",
-                },
+                "env": system_environment(),
                 "users": [
                     {
                         "id": 10, "name": "native-a", "email": "admin@example.test",
@@ -354,6 +379,12 @@ class NativeHandler(BaseHTTPRequestHandler):
             self.reply(413, {"success": False})
             return
         body = self.rfile.read(length)
+        if path.startswith("/synthetic-emby/"):
+            self.emby_quality_endpoint(path.removeprefix("/synthetic-emby/"))
+            return
+        if path == "/a/synthetic-avatar" and self.command == "GET":
+            self.reply_image(path)
+            return
         if path == "/__native/stats" and self.command == "GET":
             with self.server.lock:
                 value = {
@@ -402,13 +433,13 @@ class NativeHandler(BaseHTTPRequestHandler):
                 name, mode = config["profile"], config["mode"]
                 if name not in self.server.profiles or mode not in {
                     "task-settings", "ready", "new", "otp", "expired", "unavailable", "slow", "native-passkey",
-                    "discovery-only", "resource-search-only", "search-failed", "storage-failed",
+                    "discovery-only", "resource-search-only", "search-failed", "storage-failed", "downloader-partial",
                     "schedule-updated", "schedule-failed",
-                    "partial-discovery-failed", "subscribe-failed", "mediaserver", "multipart",
+                    "partial-discovery-failed", "subscribe-failed", "mediaserver", "emby-quality", "multipart",
                     "logs-empty", "logs-failed", "pet-cookie-refresh-once", "animated-images", "plugin-images",
                     "watch-state", "watch-state-refreshed", "vue-no-close", "cookie-artwork", "storage-instances",
                     "file-recognition", "file-recognition-empty", "file-recognition-rejected",
-                    "agent-disabled", "agent-entry-hidden", "resource-search-disabled", "music-ready", "music-disabled",
+                    "dashboard-mixed", "agent-disabled", "agent-entry-hidden", "resource-search-disabled", "music-ready", "music-disabled",
                     "music-disabled-refreshed", "music-subscription",
                     "agent-message-replacement", "agent-bootstrap-delayed", "agent-v2-existing", "agent-v2-new",
                     "agent-callback-success", "agent-callback-rejected", "agent-callback-malformed",
@@ -435,7 +466,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                     "agent-processing-false-eof-ack-direct-done", "agent-processing-false-eof-ack-direct-error",
                     "agent-processing-true-stop-alias",
                     "settings-read-failed", "settings-malformed", "settings-save-failed", "settings-partial-save-failed",
-                    "workflow-conflict", "workflow-incomplete", "workflow-malformed", "workflow-duplicate",
+                    "workflow-conflict", "workflow-incomplete", "workflow-malformed", "workflow-duplicate", "site-duplicate",
                 }:
                     raise ValueError()
             except (KeyError, ValueError, TypeError):
@@ -550,25 +581,10 @@ class NativeHandler(BaseHTTPRequestHandler):
                             ],
                         }
                     ]
-                    profile["env"] = {
-                        "RECOGNIZE_SOURCE": "themoviedb",
-                        "SEARCH_SOURCE": "themoviedb",
-                        "SCRAP_FOLLOW_TMDB": True,
-                        "SUBSCRIBE_MODE": "spider",
-                        "SUBSCRIBE_RSS_INTERVAL": 30,
-                        "SUBSCRIBE_SEARCH": False,
-                        "SUBSCRIBE_SEARCH_INTERVAL": 24,
-                        "LOCAL_EXISTS_SEARCH": True,
-                        "SEARCH_MULTIPLE_NAME": False,
-                        "DOWNLOAD_SUBTITLE": True,
-                        "TORRENT_TAG": "MOVIEPILOT",
-                        "MEDIASERVER_SYNC_INTERVAL": 6,
-                        "GLOBAL_IMAGE_CACHE": True,
-                        "DEBUG": False,
-                        "LOG_LEVEL": "INFO",
-                        "TZ": "Asia/Shanghai",
-                        "VERSION": "v3.0.0-synthetic",
-                    }
+                    profile.pop("classification", None)
+                    profile.pop("reviewed", None)
+                    profile.pop("validated", None)
+                    profile["env"] = system_environment()
                     profile["user_configs"] = {}
                     profile["mediaserver_bindings"] = {}
                     profile["market_plugins"] = [
@@ -616,6 +632,47 @@ class NativeHandler(BaseHTTPRequestHandler):
         parts = [unquote(segment) for segment in path.strip("/").split("/") if segment]
         name = parts[0] if parts else ""
         endpoint = "/".join(parts[1:])
+        if name in self.server.profiles and (endpoint.startswith("api/v1/system/notification/template/")
+                or endpoint in {"api/v1/notification/channels", "api/v1/notification/channels/probe/connection",
+                                "api/v1/notification/channels/probe/notification", "api/v1/system/setting/NotificationTemplates",
+                                "api/v1/system/setting/NotificationSwitchs", "api/v1/system/setting/NotificationSendTime"}):
+            self.notice_endpoint(name, endpoint, body)
+            return
+        if name in self.server.profiles and endpoint.startswith("api/v1/media/classification/"):
+            self.classification_endpoint(name, endpoint, body)
+            return
+        if name in self.server.profiles and (self.command, endpoint) in {
+            ("GET", "api/v1/site/3"), ("PUT", "api/v1/site"), ("POST", "api/v1/site"),
+        }:
+            self.site_editor_endpoint(name, endpoint, body)
+            return
+        if endpoint == "api/v1/site/userdata/3" and self.command in {"GET", "POST"}:
+            if name != "a" or self.headers.get("Authorization") != "Bearer synthetic-native-a":
+                self.reply(403, {"success": False})
+                return
+            with self.server.lock:
+                profile = self.server.profiles[name]
+                profile["counts"][f"{self.command} {endpoint}"] += 1
+                accepted = profile["mode"] != "settings-save-failed"
+            if self.command == "GET":
+                expected = {"page": ["1"], "count": ["90"], "latest_seeding_only": ["true"]}
+                if parse_qs(urlsplit(self.path).query) != expected:
+                    self.reply(422, {"success": False})
+                    return
+            row = {"domain": "synthetic.test", "updated_day": "2026-12-01", "updated_time": "09:00:00",
+                   "upload": 123456789, "download": 200000, "ratio": 617.28, "seeding": 3}
+            self.reply(200, {"success": accepted, "message": "", "data": [row] if self.command == "GET" else row})
+            return
+        if self.command == "POST" and endpoint in {"api/v1/site/reset", "api/v1/site/cookiecloud"}:
+            if name != "a" or self.headers.get("Authorization") != "Bearer synthetic-native-a":
+                self.reply(403, {"success": False})
+                return
+            with self.server.lock:
+                profile = self.server.profiles[name]
+                profile["counts"][f"POST {endpoint}"] += 1
+                allowed = profile["mode"] == "ready"
+            self.reply(200, {"success": allowed, "data": None, "message": ""})
+            return
         task_path = "api/v1/download/" + "a" * 40
         if name in self.server.profiles and (self.command, endpoint) in {
             ("PATCH", task_path), ("POST", task_path + "/classify-source")
@@ -710,7 +767,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 "api/v1/system/global/user",
                 "api/v1/media/recognize",
             } or re.fullmatch(
-                r"api/v1/system/(?:setting(?:/public)?|moduletest)/[A-Za-z0-9_]+", endpoint
+                r"api/v1/system/(?:setting(?:/public)?|settings/describe|moduletest)/[A-Za-z0-9_]+", endpoint
             ):
                 self.system_setting_read_endpoint(name, endpoint)
                 return
@@ -760,9 +817,16 @@ class NativeHandler(BaseHTTPRequestHandler):
             if endpoint == "api/v1/message/agent/stream":
                 self.agent_stream_endpoint(name, body)
                 return
+            if endpoint == "api/v1/mediaserver/notexists":
+                self.media_coverage_endpoint(name, body)
+                return
             if endpoint == "api/v1/mediaserver/progress":
                 with self.server.lock:
                     self.server.profiles[name]["counts"]["POST api/v1/mediaserver/progress"] += 1
+                    if self.server.profiles[name]["mode"] == "emby-quality":
+                        payload = json.loads(body)
+                        if payload.get("play_method") == "Transcode":
+                            self.server.profiles[name]["counts"]["quality-transcode"] += 1
                 self.reply(200, {"success": True, "message": "", "data": {"reported": True}})
                 return
             if endpoint == "api/v1/mediaserver/account-bindings":
@@ -919,6 +983,7 @@ class NativeHandler(BaseHTTPRequestHandler):
             "api/v1/storage/catalog",
             "api/v1/storage/options",
             "api/v1/system/env",
+            "api/v1/system/module-settings",
             "api/v1/subscribe/calendar",
             "api/v1/subscribe/popular",
             "api/v1/subscribe/shares",
@@ -972,7 +1037,7 @@ class NativeHandler(BaseHTTPRequestHandler):
         if requires_discovery and not self.permissions(mode)["discovery"]:
             self.reply(403, {"success": False})
             return
-        if (endpoint.startswith("api/v1/dashboard/") or endpoint in {"api/v1/system/env", "api/v1/user"}) and name != "a":
+        if (endpoint.startswith("api/v1/dashboard/") or endpoint in {"api/v1/system/env", "api/v1/system/module-settings", "api/v1/user"}) and name != "a":
             self.reply(403, {"success": False})
             return
         if (mode, endpoint) in {
@@ -1155,6 +1220,8 @@ class NativeHandler(BaseHTTPRequestHandler):
             value = [{"name": "电影库", "save_path": "local:/downloads/movies", "download_path": "/downloads/movies"}]
         elif endpoint in {"api/v1/site", "api/v1/site/rss", "api/v1/site/media/music"}:
             value = [{"id": 3, "name": "合成站", "domain": "syn.example.test", "is_active": True, "pri": 1}]
+            if mode == "site-duplicate" and endpoint == "api/v1/site":
+                value = value * 2
         elif re.fullmatch(r"api/v1/site/test/[0-9]+", endpoint):
             value = None
         elif re.fullmatch(r"api/v1/site/icon/[0-9]+", endpoint):
@@ -1197,6 +1264,10 @@ class NativeHandler(BaseHTTPRequestHandler):
         elif endpoint == "api/v1/workflow":
             with self.server.lock:
                 value = list(self.server.profiles[name]["workflows"])
+        elif endpoint == "api/v1/system/module-settings":
+            with self.server.lock:
+                enabled = self.server.profiles[name]["env"]["MODULE_ENABLE"].get("test", True)
+            value = {"modules": [{"id": "test", "name": "合成模块", "enabled": enabled}]}
         elif endpoint == "api/v1/system/env":
             with self.server.lock:
                 value = dict(self.server.profiles[name]["env"])
@@ -1297,6 +1368,8 @@ class NativeHandler(BaseHTTPRequestHandler):
             value = {"total": 8_589_934_592, "used": 4_294_967_296, "cached": 0, "available": 4_294_967_296}
         elif endpoint == "api/v1/dashboard/downloader":
             value = {"download_speed": 1024, "upload_speed": 512, "download_size": 4096, "upload_size": 8192, "free_space": 1_073_741_824}
+            if mode == "downloader-partial":
+                value = {"download_speed": False, "upload_speed": 0}
         elif endpoint == "api/v1/dashboard/system":
             value = {"hostname": "synthetic", "operating_system": "Fixture", "runtime": 600, "version": "v3-synthetic"}
         elif endpoint == "api/v1/dashboard/transfer":
@@ -1355,6 +1428,26 @@ class NativeHandler(BaseHTTPRequestHandler):
             item_id = int(digits[-3:]) if len(digits) > 3 else int(digits)
             value = self.media(item_id, media_type, media_source=media_src, raw_id=raw_id)
         self.reply(200, {"success": True, "message": "", "data": value}, self.resource_headers(name))
+
+    def media_coverage_endpoint(self, name, body):
+        """核对原生剧、季、集详情的缺集查询，返回已完整入库的清单。"""
+        with self.server.lock:
+            mode = self.server.profiles[name]["mode"]
+        if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
+            self.reply(401, {"success": False})
+            return
+        try:
+            data = json.loads(body)
+        except (ValueError, TypeError):
+            data = None
+        if (not isinstance(data, dict) or data.get("media_source") != "themoviedb"
+                or data.get("media_id") != "103516" or data.get("type") != "电视剧"
+                or data.get("season") != 1 or not data.get("title")):
+            self.reply(422, {"success": False})
+            return
+        with self.server.lock:
+            self.server.profiles[name]["counts"]["POST api/v1/mediaserver/notexists"] += 1
+        self.reply(200, {"success": True, "message": "", "data": []})
 
     def media_status_endpoint(self, name, body):
         """按当前实例内存订阅集合回传轻量入库与订阅状态，不访问外部服务。"""
@@ -1688,7 +1781,17 @@ class NativeHandler(BaseHTTPRequestHandler):
             self.reply(422, {"success": False})
             return
         if endpoint == "api/v1/storage/manage":
-            # 仅本地实例已配置。其它目标或非容量操作仍视为未预期的请求。
+            targets = {"local", "account-SMB-A", "account-SMB-a"} if mode == "storage-instances" else {"local"}
+            target = payload.get("target")
+            if name == "a" and target in targets and payload == {"target": target, "action": "support_transtype", "params": {}}:
+                with self.server.lock:
+                    self.server.profiles[name]["counts"][f"TRANSFERS {target}"] += 1
+                choices = {"copy": "复制", "link": "硬链接"}
+                if target != "account-SMB-a":
+                    choices["move"] = "移动"
+                self.reply(200, {"success": True, "message": "", "data": {"transtype": choices}})
+                return
+            # 仅本地实例已配置容量查询。
             if name != "a" or payload != {"target": "local", "action": "usage", "params": {}}:
                 with self.server.lock:
                     self.server.unexpected["POST storage/manage unexpected operation"] += 1
@@ -1965,6 +2068,8 @@ class NativeHandler(BaseHTTPRequestHandler):
             self.reply(422, {"success": False})
             return
         with self.server.lock:
+            if "MOVIE_RENAME_FORMAT" in updates and updates["MOVIE_RENAME_FORMAT"] is None:
+                updates["MOVIE_RENAME_FORMAT"] = "{{title}}{{fileExt}}"
             self.server.profiles[name]["env"].update(updates)
             for key in updates:
                 self.server.profiles[name]["counts"][f"ENV {key}"] += 1
@@ -1981,6 +2086,11 @@ class NativeHandler(BaseHTTPRequestHandler):
             return
         if name != "a" and not endpoint.startswith("api/v1/system/setting/public/"):
             self.reply(403, {"success": False})
+            return
+        if endpoint == "api/v1/system/settings/describe/MOVIE_RENAME_FORMAT":
+            self.reply(200, {"success": True, "message": "", "data": {
+                "setting_key": "MOVIE_RENAME_FORMAT", "definition": {"default": "{{title}}{{fileExt}}"},
+            }})
             return
         if endpoint == "api/v1/system/update/status":
             self.reply(200, {
@@ -2071,6 +2181,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 {
                     "name": "默认电影目录", "storage": "local", "download_path": "/downloads/movies",
                     "library_path": "/media/movies", "media_type": "电影", "media_category": "院线",
+                    "extension": {"size": 9007199254740993},
                     "transfer_type": "link", "monitor_type": "downloader",
                 }
             ],
@@ -2080,11 +2191,15 @@ class NativeHandler(BaseHTTPRequestHandler):
                 "config": {"host": "http://fixture.test", "custom": "keep", "incomplete_files_ext": True},
                 "path_mapping": [["smb:/data:a", "D:/movies"]], "extension": 17,
             }],
-            "MediaServers": [{"name": "Emby 主库", "type": "emby", "enabled": True, "default": True}],
+            "MediaServers": [{
+                "name": "Emby 主库", "type": "emby", "enabled": True, "default": True, "extension": 17,
+                "config": {"host": "https://fixture.test", "play_host": "https://play.test", "custom": "keep"},
+                "sync_interval": 0, "sync_libraries": ["all"],
+            }],
             "Notifications": [{"name": "合成推送", "type": "wechat", "enabled": True, "switchs": ["整理入库", "订阅通知"]}],
             "UserFilterRuleGroups": [{"name": "4K 优先", "media_type": "电影", "rule_string": "4K > 1080P"}],
             "CustomIdentifiers": ["合成剧集 => 合成追剧"],
-            "ScrapingSwitchs": {"movie_nfo": True, "movie_poster": True, "tv_nfo": True},
+            "ScrapingSwitchs": {"movie_nfo": True, "movie_poster": "always", "tv_nfo": False, "extension": True},
             "IndexerSites": [3],
             "DefaultMusicSubscribeConfig": {
                 "audio_format": "CUSTOM", "min_sample_rate": 88200, "sites": [3],
@@ -2295,6 +2410,191 @@ class NativeHandler(BaseHTTPRequestHandler):
                     },
                 },
             )
+
+    def notice_endpoint(self, name, endpoint, body):
+        """隔离模板写入和试发。首次写模拟另一管理员修改其他场景，复核后才能保存。"""
+        if name != "a" or self.headers.get("Authorization") != "Bearer synthetic-native-a":
+            self.reply(403, {"success": False, "message": "请求不匹配"})
+            return
+        request = json.loads(body) if body else {}
+        query = parse_qs(urlsplit(self.path).query)
+        command = (self.command, endpoint.removeprefix("api/v1/"))
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"][f"{self.command} {endpoint}"] += 1
+            state = profile.setdefault("notice", {"value": None, "revision": "initial"})
+            expected = {"downloadAdded": {"text": "并发写入"}, "organizeSuccess": {"title": "合成标题"}}
+            rendered = {"valid": True, "empty": False, "errors": [], "message": {"format": "plain", "title": "合成预览"},
+                        "variables": ["title"], "variable_values": {"title": "合成影片"}, "encoded_chunks": [{"text": "合成预览"}]}
+            preview = {"template_type": "organizeSuccess", "template": expected["organizeSuccess"], "channel": "telegram",
+                       "format": "plain", "context": {"record_id": "17"}}
+            connection = {"id": "probe", "name": "合成渠道", "provider": "telegram", "mode": "standard",
+                          "identity_namespace": "test:1", "enabled": True, "revision": 3}
+            route = profile.setdefault("probe_route", {"connection_id": "probe", "identity_namespace": "test:1",
+                                                       "enabled": True, "message_types": ["订阅", "扩展事件"], "revision": 4})
+            if command == ("GET", "notification/channels"):
+                value = {"connections": [connection], "notifications": [route], "interactions": [], "admission_modes": {}}
+            elif command == ("GET", "notification/channels/probe/connection"):
+                value = {"revision": 3, "values": {}, "editable_fields": []}
+            elif command == ("PUT", "notification/channels/probe/notification"):
+                if request != {"enabled": False, "message_types": ["订阅", "扩展事件"], "expected_revision": 4}:
+                    self.reply(400, {"success": False, "message": "范围或版本不符"})
+                    return
+                attempt = profile["counts"][f"PUT {endpoint}"]
+                if attempt == 1:
+                    value = dict(route, connection_id="other", revision=5, enabled=False)
+                elif attempt == 2:
+                    value = dict(route, revision=2, enabled=False)
+                else:
+                    route.update(revision=5, enabled=False)
+                    value = route
+            elif command == ("GET", "system/setting/NotificationSwitchs"):
+                value = {"value": profile.get("notice_switches")}
+            elif command == ("GET", "system/setting/NotificationSendTime"):
+                if profile["counts"][f"GET {endpoint}"] == 1:
+                    self.reply(200, {"success": False, "message": "读取失败"})
+                    return
+                value = {"value": profile.get("notice_time", [{"start": "08:30", "end": "07:00"}, {"start": "12:00:30", "end": "13:00"}])}
+            elif command == ("POST", "system/setting/NotificationSwitchs"):
+                if len(request) != 9 or request[0] != {"type": "资源下载", "action": "user,admin", "missing_user": "admin"}:
+                    self.reply(400, {"success": False, "message": "范围不匹配"})
+                    return
+                profile["notice_switches"] = request
+                value = None
+            elif command == ("POST", "system/setting/NotificationSendTime"):
+                if profile["counts"][f"POST {endpoint}"] == 1 or request != [{"start": "22:00", "end": "07:00"}, {"start": "12:00:30", "end": "13:00"}]:
+                    self.reply(200, {"success": False, "message": "写入失败"})
+                    return
+                profile["notice_time"] = request
+                value = None
+            elif command == ("GET", "system/notification/template/organizeSuccess/context"):
+                value = {"template_type": "organizeSuccess", "configuration": state, "defaults": {"title": "合成标题"},
+                         "source_label": "整理历史", "variables": ["title"]}
+            elif command == ("GET", "system/notification/template/organizeSuccess/context/options") and query == {"page": ["1"], "count": ["20"]}:
+                value = {"items": [{"id": "17", "label": "合成影片", "media_type": "电影"}], "count": 20, "page": 1, "total": 1}
+            elif command == ("POST", "system/setting/NotificationTemplates"):
+                if query != {"expected_revision": [state["revision"]]}:
+                    self.reply(400, {"success": False, "message": "请求不匹配"})
+                    return
+                if state["revision"] == "initial" and request == {"organizeSuccess": expected["organizeSuccess"]}:
+                    state.update(value={"downloadAdded": expected["downloadAdded"]}, revision="remote")
+                    self.reply(409, {"success": False, "message": "请求不匹配"})
+                    return
+                if request != expected or state["revision"] != "remote" or profile.get("notice_previewed"):
+                    self.reply(400, {"success": False, "message": "请求不匹配"})
+                    return
+                state.update(value=request, revision="saved")
+                value = {"previous_revision": "remote", "revision": "saved", "values_redacted": False, "changed": True, "saved_value": request}
+            elif command == ("POST", "system/notification/template/preview") and request == preview and state["revision"] == "saved":
+                profile["notice_previewed"] = True
+                value = rendered
+            elif command == ("POST", "system/notification/template/test") and request == dict(preview, target="all") and profile.pop("notice_previewed", False):
+                value = {"accepted": True, "preview": rendered}
+            else:
+                self.reply(400, {"success": False, "message": "请求不匹配"})
+                return
+            self.reply(200, {"success": True, "message": "", "data": value})
+
+    def classification_endpoint(self, name, endpoint, body):
+        """要求先校验再分析同一份策略，模拟有基线修订号的真实分类接口。"""
+        if name != "a" or self.headers.get("Authorization") != "Bearer synthetic-native-a":
+            self.reply(403, {"success": False})
+            return
+        request = json.loads(body) if body else {}
+        command = (self.command, endpoint.removeprefix("api/v1/media/classification/"))
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"][f"{self.command} {endpoint}"] += 1
+            policy = profile.setdefault("classification", {
+                "schema_version": 2, "revision": 4, "mode": "first_match", "enrichment_mode": "primary_only",
+                "rules": [], "fallbacks": {}, "field_aliases": {"media.genre": {"SF": "科幻"}},
+                "categories": [
+                    {"id": "Movie.Main", "name": "院线", "path": ["院线"], "enabled": True, "media_type": "电影", "labels": []},
+                    {"id": "Movie.Off", "name": "已停用", "path": ["已停用"], "enabled": False, "media_type": "电影", "labels": []},
+                    {"id": "TV.Chinese", "name": "国产剧", "path": ["国产剧"], "enabled": True, "media_type": "电视剧", "labels": []},
+                ],
+            })
+            candidate = request.get("policy")
+            if command == ("GET", "policy"):
+                value = policy
+            elif command == ("GET", "fields"):
+                value = {"fields": [{"id": "media.year", "label": "年份", "group": "通用", "value_type": "year",
+                                    "operators": ["equals", "between"], "media_types": ["电影", "电视剧"], "options": [],
+                                    "source_support": {}, "allow_custom_values": True}],
+                         "limits": {"max_category_depth": 6, "max_category_segment_length": 100,
+                                    "max_category_path_length": 500, "max_condition_depth": 5,
+                                    "max_conditions_per_rule": 30, "max_rules": 100, "max_total_conditions": 500}}
+            elif command == ("POST", "validate") and candidate and set(request) == {"policy"}:
+                profile["validated"] = candidate
+                profile.pop("reviewed", None)
+                value = {"valid": True, "issues": []}
+            elif command == ("POST", "preview") and request.get("input") == {"kind": "media", "media": self.media(121, "电影")}:
+                result = {"category_path": ["院线" if candidate else "活动分类"]}
+                value = {"result": {"recommended": result, "effective": result, "policy_revision": policy["revision"],
+                                     "labels": ["科幻"], "state": "complete"}, "trace": [], "warnings": []}
+            elif request.get("expected_revision") != policy["revision"]:
+                self.reply(409, {"success": False})
+                return
+            elif command == ("POST", "impact") and candidate and candidate == profile.get("validated"):
+                profile["reviewed"] = candidate
+                value = {"estimated": True, "sample_count": 2, "changed_count": 1, "skipped_count": 1,
+                         "unresolved_count": 0, "degraded_count": 0, "baseline_revision": policy["revision"],
+                         "candidate_revision": policy["revision"] + 1, "warnings": [],
+                         "changes": [{"title": "合成电影", "media_type": "电影", "changed_fields": ["category_id"]}]}
+            elif command == ("PUT", "policy") and candidate and candidate == profile.get("reviewed") and (
+                candidate.get("field_aliases") == policy["field_aliases"] and candidate["categories"][-1]["path"] == ["Festival"]
+                and candidate["enrichment_mode"] == "enrich_missing"
+            ):
+                value = {**candidate, "revision": policy["revision"] + 1}
+                profile["classification"] = value
+                profile.pop("reviewed")
+            else:
+                self.server.unexpected[f"{self.command} {endpoint}"] += 1
+                self.reply(422, {"success": False})
+                return
+        self.reply(200, {"success": True, "message": "", "data": value})
+
+    def site_editor_endpoint(self, name, endpoint, body):
+        """站点列表只含摘要，编辑必须先读完整详情且按业务回执确认保存。"""
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"][f"{self.command} {endpoint}"] += 1
+            mode = profile["mode"]
+            row = profile.setdefault("setting_values", {}).get("SiteDetail", {
+                "id": 3, "name": "合成站", "url": "https://syn.example.test", "domain": "syn.example.test",
+                "pri": 1, "is_active": True, "timeout": 0, "cookie": "fixture", "ua": "demo", "apikey": "demo",
+                "token": "fixture", "filter": "custom", "rss": None, "proxy": 1, "render": 0, "public": 1,
+                "note": {"id": 9007199254740993}, "limit_interval": 60, "limit_count": 3, "limit_seconds": 0,
+                "downloader": "Offline", "extension": 42,
+            })
+        if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
+            self.reply(401, {"success": False})
+            return
+        if self.command == "GET":
+            if mode == "settings-read-failed":
+                self.reply(503, {"success": False})
+                return
+            self.reply(200, {"success": True, "message": "", "data": row})
+            return
+        if mode == "settings-save-failed":
+            self.reply(200, {"success": False, "message": "合成保存失败", "data": None})
+            return
+        try:
+            value = json.loads(body)
+            if not isinstance(value, dict) or not value.get("url") or not urlsplit(self.path).path.endswith("/"):
+                raise ValueError()
+            if self.command == "PUT" and (value.get("id") != 3 or not row.keys() <= value.keys()):
+                raise ValueError()
+            if self.command == "POST" and any(key in value for key in ("name", "id", "domain")):
+                raise ValueError()
+        except (ValueError, TypeError):
+            self.reply(422, {"success": False})
+            return
+        key = "SiteDetail" if self.command == "PUT" else "SiteNew"
+        with self.server.lock:
+            profile.setdefault("setting_values", {})[key] = value
+            profile.setdefault("setting_writes", []).append({"key": key, "value": value})
+        self.reply(200, {"success": True, "message": "", "data": None})
 
     def site_userdata_endpoint(self, name):
         """返回站点最新非敏感上/下载量与做种数，供站点卡片展示流量比例图示。"""
@@ -2931,14 +3231,13 @@ export async function get(moduleName) {
         if name != "a":
             self.reply(403, {"success": False})
             return
-        self.reply(
-            200,
-            {
-                "success": True,
-                "message": "",
-                "data": [{"id": "DemoPlugin", "name": "合成插件统计", "key": ""}],
-            },
-        )
+        cards = [{"id": "DemoPlugin", "name": "合成插件统计", "key": ""}]
+        if mode == "dashboard-mixed":
+            cards[:0] = [
+                {"id": "VueCompatDemo", "name": "远程空卡", "key": ""},
+                {"id": "VueCompatDemo", "name": "远程参数卡", "key": "extra"},
+            ]
+        self.reply(200, {"success": True, "message": "", "data": cards})
 
     def plugin_dashboard_endpoint(self, name, endpoint):
         """返回原生 Vuetify 图表格式的插件仪表板卡片。"""
@@ -2951,6 +3250,15 @@ export async function get(moduleName) {
             return
         if name != "a":
             self.reply(403, {"success": False})
+            return
+        if mode == "dashboard-mixed" and "/VueCompatDemo" in endpoint:
+            extra = endpoint.endswith("/extra")
+            self.reply(200, {"success": True, "data": {
+                "id": "VueCompatDemo", "key": "extra" if extra else "",
+                "name": "远程参数卡" if extra else "远程空卡",
+                "render_mode": " Vue " if extra else "vue",
+                "elements": [{"component": "VChip", "text": "远程参数"}] if extra else [],
+            }})
             return
         if mode == "plugin-images":
             page = json.loads((Path(__file__).resolve().parents[2] / "shared/fixtures/plugin-dashboard-images.json").read_text())["page"]
@@ -3785,6 +4093,9 @@ export async function get(moduleName) {
     @staticmethod
     def mediaserver_fixture(endpoint, query, mode):
         """在 mediaserver 验收模式下返回多维 Emby 风格媒体库浏览、三层详情与播前选轨夹具。"""
+        if endpoint == "api/v1/mediaserver/library" and query.get("server") == ["Emby 主库"]:
+            return [{"id": "lib-tv", "item_id": "browser-tv", "name": "电视剧集"},
+                    {"id": 71, "item_id": "browser-movies", "name": "精选电影"}]
         if mode == "multipart":
             if endpoint == "api/v1/mediaserver/clients":
                 return [{"name": "Emby", "type": "emby"}]
@@ -3820,7 +4131,7 @@ export async function get(moduleName) {
                 kind = endpoint.rsplit("/", 1)[-1]
                 return [{"id": kind, "title": "飞牛鉴权封面", "type": "Movie", "percent": 42,
                          "image": image_base + kind + ".png", "use_cookies": True}]
-        if mode not in {"mediaserver", "watch-state", "watch-state-refreshed"}:
+        if mode not in {"mediaserver", "emby-quality", "watch-state", "watch-state-refreshed"}:
             if endpoint == "api/v1/mediaserver/browse":
                 return {"items": [], "total_count": 0, "start_index": 0, "limit": 30, "has_more": False}
             if endpoint == "api/v1/mediaserver/filters":
@@ -4143,6 +4454,16 @@ export async function get(moduleName) {
             f"http://127.0.0.1:{self.server.server_port}/{name}/api/v1/mediaserver/stream?"
             + urlencode(params)
         )
+        session_id = f"sess-{item_id}"
+        routes = []
+        if mode == "emby-quality":
+            with self.server.lock:
+                count = profile["counts"]["GET api/v1/mediaserver/stream-info"]
+            session_id = f"quality-{count}"
+            root = f"http://127.0.0.1:{self.server.server_port}/synthetic-emby"
+            routes = [{"kind": "server_lan", "priority": 20, "probe_url": f"{root}/probe",
+                       "url": f"{root}/Videos/fixture/stream?MediaSourceId={media_source_id or 'src-1080p'}&PlaySessionId={session_id}",
+                       "headers": {"X-Emby-Token": "synthetic-emby"}}]
         self.reply(
             200,
             {
@@ -4156,7 +4477,7 @@ export async function get(moduleName) {
                     "content_url": content_url,
                     "media_type": "video",
                     "media_source_id": media_source_id or "src-1080p",
-                    "play_session_id": f"sess-{item_id}",
+                    "play_session_id": session_id, "playback_routes": routes,
                     "progress_sync_mode": "proxy",
                     "duration_ms": 40000,
                     "resume_position_ms": 0,
@@ -4173,6 +4494,67 @@ export async function get(moduleName) {
             },
         )
 
+    def emby_quality_endpoint(self, path):
+        """合成直连和 HLS，验证同源媒体头、分片、重申请会话与精确结束。"""
+        with self.server.lock:
+            profile = self.server.profiles["a"]
+            if profile["mode"] != "emby-quality":
+                self.reply(404, {})
+                return
+        with self.server.lock:
+            if path in {"probe", "Videos/fixture/stream", "Videos/fixture/master.m3u8", "Videos/fixture/sample.ts", "Videos/ActiveEncodings"}:
+                profile["counts"]["quality-request-" + path.split("/")[-1]] += 1
+        if path == "probe":
+            self.reply(200, {})
+            return
+        query = parse_qs(urlsplit(self.path).query)
+        if self.headers.get("X-Emby-Token") != "synthetic-emby" and query.get("api_key") != ["synthetic-emby"]:
+            self.reply(403, {})
+            return
+        if path == "Videos/fixture/stream":
+            self.serve_sample_video()
+            return
+        if self.headers.get("Authorization") or self.headers.get("Cookie"):
+            with self.server.lock:
+                profile["counts"]["quality-unexpected-headers"] += 1
+            self.reply(403, {})
+            return
+        if path == "Videos/ActiveEncodings" and self.command == "DELETE":
+            with self.server.lock:
+                if set(query) == {"DeviceId", "PlaySessionId"} and query["PlaySessionId"][0] in profile.get("quality_sessions", set()):
+                    profile["counts"]["quality-stop"] += 1
+                    profile["quality_sessions"].remove(query["PlaySessionId"][0])
+                    self.reply(200, {})
+                    return
+            self.reply(400, {})
+            return
+        if path == "Videos/fixture/master.m3u8":
+            height = query.get("MaxHeight", [""])[0]
+            with self.server.lock:
+                profile.setdefault("quality_sessions", set()).add(query["PlaySessionId"][0])
+                profile["counts"]["quality-" + height] += 1
+            if height == "480":
+                self.reply(400, {})
+                return
+            data = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:40\n#EXTINF:40,\nsample.ts\n#EXT-X-ENDLIST\n"
+            mime = "application/vnd.apple.mpegurl"
+        elif path == "Videos/fixture/sample.ts":
+            with self.server.lock:
+                profile["counts"]["quality-segment"] += 1
+            data = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-vf", "scale=256:144",
+                                   "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "copy", "-f", "mpegts", "pipe:1"],
+                                  input=self._sample_mp4_bytes(), capture_output=True, check=True, timeout=10).stdout
+            mime = "video/mp2t"
+        else:
+            self.reply(404, {})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(data)
+
     def mediaserver_stream_endpoint(self, name):
         """按同源令牌或签发 Cookie 提供支持 HTTP Range 的合成 MP4 测试视频流。"""
         with self.server.lock:
@@ -4186,6 +4568,10 @@ export async function get(moduleName) {
         if mode == "expired" or not (auth_ok or cookie_ok):
             self.reply(401, {"success": False})
             return
+        self.serve_sample_video()
+
+    def serve_sample_video(self):
+        """向已校验的合成直连或中转请求返回相同的测试视频。"""
         payload = self._sample_mp4_bytes()
         total = len(payload)
         range_header = self.headers.get("Range")

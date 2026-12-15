@@ -309,7 +309,10 @@ struct NativeDashboardPage: View {
     .onDisappear { isPageVisible = false }
     .task(id: reloadID) { await load(forceRefresh: false) }
     .task(id: scheduleCoordinator.isActive) {
-      guard scheduleCoordinator.isActive else { return }
+      guard scheduleCoordinator.isActive else {
+        realtime.invalidateRates()
+        return
+      }
       var tick = 0
       while !Task.isCancelled && scheduleCoordinator.isActive {
         try? await Task.sleep(nanoseconds: 5_000_000_000)
@@ -321,7 +324,8 @@ struct NativeDashboardPage: View {
         }
       }
     }
-    .onChange(of: policyStore.isResourceSearchEnabled) { enabled in
+    .onChange(of: downloaderEnabled) { enabled in
+      if !enabled { realtime.invalidateRates() }
       if enabled, isPageVisible, hasLoadedOnce {
         Task { await loadDownloaderTelemetryIfNeeded() }
       }
@@ -747,7 +751,7 @@ struct NativeDashboardPage: View {
     VStack(alignment: .leading, spacing: 10) {
       sectionTitle(
         "下载器",
-        detail: activeDownloads.isEmpty ? "空闲" : "\(activeDownloads.count) 个任务"
+        detail: activeDownloads.isEmpty ? "" : "\(activeDownloads.count) 个任务"
       )
       CinematicPanel(padding: 15) {
         VStack(alignment: .leading, spacing: 12) {
@@ -1060,23 +1064,11 @@ struct NativeDashboardPage: View {
 
   // MARK: - 12. 插件 JSON 动态仪表盘卡片
 
+  /// 只接收已解析的原生卡片，边框与标题由插件控制。
   private func pluginDashboardCard(_ widget: NativeDashboardPluginWidget) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       if widget.showBorder {
         sectionTitle(widget.displayTitle, detail: widget.subtitle ?? "插件组件")
-      }
-      if widget.isVueRemote {
-        CinematicPanel(padding: 13) {
-          HStack(spacing: 10) {
-            Image(systemName: "puzzlepiece.extension.fill")
-              .foregroundStyle(NativeTheme.brand)
-            Text("「\(widget.displayTitle)」为 Vue 远程仪表板组件，可从底部菜单「插件」查看完整页面。")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .frame(maxWidth: .infinity, alignment: .leading)
-          }
-        }
-      } else if widget.showBorder {
         CinematicPanel(padding: 14) {
           NativePluginJSONRenderer(session: session, nodes: widget.nodes)
         }
@@ -1169,13 +1161,14 @@ struct NativeDashboardPage: View {
     loading = true
     defer { loading = false }
 
-    let allowDownloaderFetch = policyStore.isResourceSearchEnabled
+    let allowDownloaderFetch = downloaderEnabled
+    let rateRequest = allowDownloaderFetch ? realtime.beginRates() : nil
     async let statsTask = readDashboard("statistic", as: NativeDashboardStatistics.self)
     async let storageTask = readDashboard("storage", as: NativeDashboardStorage.self)
     async let recentTask = loadRecentImports()
-    async let downloaderTask: NativeDashboardDownloaderInfo? =
+    async let downloaderTask: DashboardDownloaderInfo? =
       allowDownloaderFetch
-      ? readDashboard("downloader", as: NativeDashboardDownloaderInfo.self) : nil
+      ? readDashboard("downloader", as: DashboardDownloaderInfo.self) : nil
     async let downloadsTask: [NativeDashboardDownloadTask]? =
       allowDownloaderFetch ? loadActiveDownloads() : nil
     async let cpuTask = readDashboard("cpu", as: Double.self)
@@ -1203,7 +1196,9 @@ struct NativeDashboardPage: View {
     if let newStorage { storage = newStorage } else if !hadContent { failedSections.append("存储空间") }
     if let newRecent { recentImports = newRecent }
     if let newDownloads { activeDownloads = newDownloads }
-    realtime.apply(cpu: newCPU, network: newNet, downloader: newDownloader, memory: newMem)
+    realtime.apply(
+      cpu: newCPU, network: newNet, downloader: newDownloader, memory: newMem,
+      rateRequest: rateRequest)
     syncRealtimePresence()
     if let newTrend { transferTrend = newTrend }
     if let newSys { systemInfo = newSys }
@@ -1214,23 +1209,31 @@ struct NativeDashboardPage: View {
     saveCache(cacheKey)
   }
 
+  /// 只有允许资源搜索且启用了下载器组件时才加载下载器统计。
+  private var downloaderEnabled: Bool {
+    policyStore.isResourceSearchEnabled
+      && widgetItems.contains { $0.enabled && $0.id == "downloader" }
+  }
+
   /// 策略重新开启时补拉下载器遥测与活跃任务，确保卡片即时恢复而无需等待下轮全量刷新。
   private func loadDownloaderTelemetryIfNeeded() async {
     guard scheduleCoordinator.isActive, session.user.isSuperuser,
-      policyStore.isResourceSearchEnabled, !Task.isCancelled
+      downloaderEnabled, !Task.isCancelled, (try? session.checkActive()) != nil
     else {
       return
     }
-    async let downloaderTask = readDashboard("downloader", as: NativeDashboardDownloaderInfo.self)
+    let rateRequest = realtime.beginRates()
+    async let downloaderTask = readDashboard("downloader", as: DashboardDownloaderInfo.self)
     async let downloadsTask = loadActiveDownloads()
     let (newDownloader, newDownloads) = await (downloaderTask, downloadsTask)
     guard scheduleCoordinator.isActive, session.user.isSuperuser,
-      policyStore.isResourceSearchEnabled, !Task.isCancelled
+      downloaderEnabled, !Task.isCancelled, (try? session.checkActive()) != nil
     else {
       return
     }
     if let newDownloads { activeDownloads = newDownloads }
-    realtime.apply(cpu: nil, network: nil, downloader: newDownloader, memory: nil)
+    realtime.apply(
+      cpu: nil, network: nil, downloader: newDownloader, memory: nil, rateRequest: rateRequest)
     syncRealtimePresence()
   }
 
@@ -1246,14 +1249,16 @@ struct NativeDashboardPage: View {
 
     async let cpuVal: Double? = needCPU ? readDashboard("cpu", as: Double.self) : nil
     async let netVal: [Double]? = needNet ? readDashboard("network", as: [Double].self) : nil
-    async let dlVal: NativeDashboardDownloaderInfo? =
-      needDL ? readDashboard("downloader", as: NativeDashboardDownloaderInfo.self) : nil
+    let rateRequest = needDL ? realtime.beginRates() : nil
+    async let dlVal: DashboardDownloaderInfo? =
+      needDL ? readDashboard("downloader", as: DashboardDownloaderInfo.self) : nil
     async let memVal: NativeDashboardMemoryInfo? =
       needMem ? readDashboard("memory", as: NativeDashboardMemoryInfo.self) : nil
 
     let (cpu, net, dl, mem) = await (cpuVal, netVal, dlVal, memVal)
-    guard scheduleCoordinator.isActive, !Task.isCancelled else { return }
-    realtime.apply(cpu: cpu, network: net, downloader: dl, memory: mem)
+    guard scheduleCoordinator.isActive, !Task.isCancelled, (try? session.checkActive()) != nil
+    else { return }
+    realtime.apply(cpu: cpu, network: net, downloader: dl, memory: mem, rateRequest: rateRequest)
     syncRealtimePresence()
   }
 
@@ -1294,6 +1299,7 @@ struct NativeDashboardPage: View {
     }
   }
 
+  /// 读取管理员仪表盘的一项统计，保留失败与合法零值的区别。
   private func readDashboard<Value: Decodable & Sendable>(
     _ path: String, as type: Value.Type
   ) async -> Value? {
@@ -1363,7 +1369,8 @@ struct NativeDashboardPage: View {
         requiring: PermissionRequirement(category: .admin)
       ).value
       var loaded: [NativeDashboardPluginWidget] = []
-      for meta in metas.prefix(16) where !meta.id.isEmpty {
+      for meta in metas where !meta.id.isEmpty {
+        if loaded.count == 16 { break }
         try Task.checkCancellation()
         let path: [String] =
           if let key = meta.key, !key.isEmpty {
@@ -1378,11 +1385,13 @@ struct NativeDashboardPage: View {
             requiring: PermissionRequirement(category: .admin)
           ).value
         else { continue }
+        // 「我的」只渲染原生节点，Vue 的 elements 可能包含远程组件参数。
+        let mode = payload.renderMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard mode != "vue" else { continue }
         var budget = 1200
         let nodes = NativePluginJSONNode.parseArray(
           payload.elements ?? [], depth: 0, budget: &budget)
-        let isVue = (payload.renderMode ?? "vuetify").lowercased() == "vue"
-        guard isVue || !nodes.isEmpty else { continue }
+        guard !nodes.isEmpty else { continue }
         let title =
           if let name = payload.name, !name.isEmpty {
             name
@@ -1399,7 +1408,6 @@ struct NativeDashboardPage: View {
             attrTitle: payload.attrs?.title,
             subtitle: payload.attrs?.subtitle,
             showBorder: payload.attrs?.border ?? true,
-            isVueRemote: isVue,
             nodes: nodes
           ))
       }
@@ -1409,6 +1417,7 @@ struct NativeDashboardPage: View {
     }
   }
 
+  /// 手动刷新仪表盘，避免重复触发在途任务。
   private func refresh() {
     guard !loading else { return }
     reloadID = UUID()
@@ -1424,6 +1433,7 @@ struct NativeDashboardPage: View {
     return ByteCountFormatter.string(fromByteCount: value, countStyle: .binary)
   }
 
+  /// 统一使用按秒的字节单位显示速率。
   fileprivate static func speedText(_ bytesPerSecond: Double) -> String {
     let clamped = max(0, bytesPerSecond)
     if clamped < 1024 { return String(format: "%.0f B/s", clamped) }
@@ -1471,7 +1481,23 @@ private final class NativeDashboardRealtimeModel: ObservableObject {
   @Published private(set) var cpuSamples: [Double] = []
   @Published private(set) var memory: NativeDashboardMemoryInfo?
   @Published private(set) var networkSamples: [(up: Double, down: Double)] = []
-  @Published private(set) var downloader: NativeDashboardDownloaderInfo?
+  @Published private(set) var downloader: DashboardDownloaderInfo?
+  @Published private(set) var down = DownloaderReading()
+  @Published private(set) var up = DownloaderReading()
+  private var rateRevision = 0
+
+  /// 全量刷新、手动重试和轮询并发时以最近发起的一次为准。
+  func beginRates() -> Int {
+    rateRevision += 1
+    return rateRevision
+  }
+
+  /// 离页或关闭策略后撤销尚未返回的采样，旧值不再显示为实时值。
+  func invalidateRates() {
+    rateRevision += 1
+    down = DownloaderReading(cached: down.value)
+    up = DownloaderReading(cached: up.value)
+  }
 
   /// 当前各实时卡片是否已有可展示的数据。
   var presence: NativeDashboardRealtimePresence {
@@ -1483,18 +1509,21 @@ private final class NativeDashboardRealtimeModel: ObservableObject {
   /// 从会话级缓存整体恢复，切换标签返回时直接沿用上次的曲线。
   func restore(
     cpuSamples: [Double], memory: NativeDashboardMemoryInfo?,
-    networkSamples: [(up: Double, down: Double)], downloader: NativeDashboardDownloaderInfo?
+    networkSamples: [(up: Double, down: Double)], downloader: DashboardDownloaderInfo?
   ) {
     self.cpuSamples = cpuSamples
     self.memory = memory
     self.networkSamples = networkSamples
     self.downloader = downloader
+    rateRevision += 1
+    down = DownloaderReading(cached: downloader?.downloadSpeedValue)
+    up = DownloaderReading(cached: downloader?.uploadSpeedValue)
   }
 
-  /// 写入一轮接口结果：为 nil 的项保持原值，CPU 保留最近 30 个采样、网络保留最近 24 个采样。
+  /// 更新图表和同一轮下载器读数。失败时保留旧值并标记对应方向。
   func apply(
-    cpu: Double?, network: [Double]?, downloader: NativeDashboardDownloaderInfo?,
-    memory: NativeDashboardMemoryInfo?
+    cpu: Double?, network: [Double]?, downloader: DashboardDownloaderInfo?,
+    memory: NativeDashboardMemoryInfo?, rateRequest: Int?
   ) {
     if let cpu {
       var samples = cpuSamples
@@ -1508,7 +1537,11 @@ private final class NativeDashboardRealtimeModel: ObservableObject {
       if samples.count > 24 { samples.removeFirst(samples.count - 24) }
       networkSamples = samples
     }
-    if let downloader { self.downloader = downloader }
+    if let rateRequest, rateRequest == rateRevision {
+      down.accept(downloader?.downloadSpeedValue)
+      up.accept(downloader?.uploadSpeedValue)
+      self.downloader = DashboardDownloaderInfo(latest: downloader, previous: self.downloader)
+    }
     if let memory { self.memory = memory }
   }
 }
@@ -1540,6 +1573,7 @@ private struct NativeDashboardSpeedTile: View {
   let value: String
   let symbol: String
   let tint: Color
+  var status: String? = nil
 
   var body: some View {
     HStack(spacing: 10) {
@@ -1555,6 +1589,9 @@ private struct NativeDashboardSpeedTile: View {
         Text(title)
           .font(.caption2)
           .foregroundStyle(.secondary)
+        if let status {
+          Text(status).font(.caption2).foregroundStyle(.orange)
+        }
       }
       Spacer(minLength: 0)
     }
@@ -1572,24 +1609,30 @@ private struct NativeDashboardDownloaderRates: View {
     if let dl = model.downloader {
       HStack(spacing: 12) {
         NativeDashboardSpeedTile(
-          title: "实时下载", value: NativeDashboardPage.speedText(dl.downloadSpeed),
-          symbol: "arrow.down.circle.fill", tint: NativeTheme.success)
+          title: "实时下载", value: model.down.value.map(NativeDashboardPage.speedText) ?? "—",
+          symbol: "arrow.down.circle.fill", tint: NativeTheme.success, status: model.down.status)
         NativeDashboardSpeedTile(
-          title: "实时上传", value: NativeDashboardPage.speedText(dl.uploadSpeed),
-          symbol: "arrow.up.circle.fill", tint: NativeTheme.info)
+          title: "实时上传", value: model.up.value.map(NativeDashboardPage.speedText) ?? "—",
+          symbol: "arrow.up.circle.fill", tint: NativeTheme.info, status: model.up.status)
       }
-      HStack(spacing: 10) {
-        Label(
-          "累计下载 \(NativeDashboardPage.storageSize(dl.downloadSize))",
-          systemImage: "tray.and.arrow.down"
-        )
-        .font(.caption2.monospacedDigit())
-        .foregroundStyle(.secondary)
-        Spacer(minLength: 6)
-        if dl.freeSpace > 0 {
-          Text("可用 \(NativeDashboardPage.storageSize(dl.freeSpace))")
-            .font(.caption2.monospacedDigit().weight(.medium))
-            .foregroundStyle(NativeTheme.brand)
+      if dl.downloadSizeValue != nil || dl.uploadSizeValue != nil || dl.freeSpace > 0 {
+        HStack(spacing: 10) {
+          VStack(alignment: .leading, spacing: 3) {
+            if dl.downloadSizeValue != nil {
+              Text("累计下载 \(NativeDashboardPage.storageSize(dl.downloadSize))")
+            }
+            if dl.uploadSizeValue != nil {
+              Text("累计上传 \(NativeDashboardPage.storageSize(dl.uploadSize))")
+            }
+          }
+          .font(.caption2.monospacedDigit())
+          .foregroundStyle(.secondary)
+          Spacer(minLength: 6)
+          if dl.freeSpace > 0 {
+            Text("可用 \(NativeDashboardPage.storageSize(dl.freeSpace))")
+              .font(.caption2.monospacedDigit().weight(.medium))
+              .foregroundStyle(NativeTheme.brand)
+          }
         }
       }
     }
@@ -2018,28 +2061,7 @@ private struct NativeDashboardRecentImport: Decodable, Sendable, Identifiable {
   }
 }
 
-private struct NativeDashboardDownloaderInfo: Decodable, Sendable {
-  let downloadSpeedValue: Double?
-  let uploadSpeedValue: Double?
-  let downloadSizeValue: Double?
-  let uploadSizeValue: Double?
-  let freeSpaceValue: Double?
-
-  var downloadSpeed: Double { max(0, downloadSpeedValue ?? 0) }
-  var uploadSpeed: Double { max(0, uploadSpeedValue ?? 0) }
-  var downloadSize: Double { max(0, downloadSizeValue ?? 0) }
-  var uploadSize: Double { max(0, uploadSizeValue ?? 0) }
-  var freeSpace: Double { max(0, freeSpaceValue ?? 0) }
-
-  private enum CodingKeys: String, CodingKey {
-    case downloadSpeedValue = "download_speed"
-    case uploadSpeedValue = "upload_speed"
-    case downloadSizeValue = "download_size"
-    case uploadSizeValue = "upload_size"
-    case freeSpaceValue = "free_space"
-  }
-}
-
+/// 下载任务的名称、进度和状态。
 private struct NativeDashboardDownloadTask: Decodable, Sendable, Identifiable {
   let hash: String?
   let title: String?
@@ -2209,13 +2231,16 @@ struct NativeDashboardSchedule: Decodable, Sendable {
   }
 }
 
+/// 仪表板目录只提供插件身份和分区，渲染模式需读取详情。
 private struct NativeDashboardPluginMeta: Decodable, Sendable {
   let id: String
   let name: String?
   let key: String?
 }
 
+/// 仪表板详情，旧版服务可省略渲染模式。
 private struct NativeDashboardPluginPayload: Decodable, Sendable {
+  /// 插件声明的仪表板展示参数。
   struct Attrs: Decodable, Sendable {
     let border: Bool?
     let title: String?
@@ -2234,6 +2259,7 @@ private struct NativeDashboardPluginPayload: Decodable, Sendable {
   }
 }
 
+/// 仅缓存可在「我的」和组件编排页使用的原生仪表板。
 private struct NativeDashboardPluginWidget: Identifiable, Sendable {
   let id: String
   let pluginID: String
@@ -2241,7 +2267,6 @@ private struct NativeDashboardPluginWidget: Identifiable, Sendable {
   let attrTitle: String?
   let subtitle: String?
   let showBorder: Bool
-  let isVueRemote: Bool
   let nodes: [NativePluginJSONNode]
 
   var displayTitle: String {
@@ -2282,6 +2307,7 @@ private struct NativeDashboardWidgetConfig: Identifiable, Codable, Equatable, Se
       id: "systemInfo", title: "系统信息", symbol: "info.circle", enabled: false),
   ]
 
+  /// 仅恢复本次可用的组件，避免旧编排重新引入无法渲染的卡片。
   static func merged(
     saved: [NativeDashboardWidgetConfig], plugins: [NativeDashboardPluginWidget]
   ) -> [NativeDashboardWidgetConfig] {
@@ -2428,7 +2454,7 @@ private struct NativeDashboardCacheSnapshot {
   let statistics: NativeDashboardStatistics?
   let storage: NativeDashboardStorage?
   let recentImports: [NativeDashboardRecentImport]
-  let downloader: NativeDashboardDownloaderInfo?
+  let downloader: DashboardDownloaderInfo?
   let activeDownloads: [NativeDashboardDownloadTask]
   let cpuSamples: [Double]
   let memory: NativeDashboardMemoryInfo?

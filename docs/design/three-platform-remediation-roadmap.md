@@ -12,6 +12,32 @@
 
 **最高优先级是 Web 与三端的功能对齐和各端内部的布局一致性。** 先按[功能、表单与布局对照表](three-platform-parity.md)逐页补齐，首批 F01 从音乐默认订阅规则与单条订阅开始。每个功能同时核对入口、可选值、读写、结果和端内同类页面。R 编号保持可追溯，执行顺序以此处为准。
 
+### 2026-12-15 播放信息、画质与下载器读数
+
+- F11 随 [#227](https://github.com/jxxghp/MoviePilot-App/pull/227) 合入，[08858000 的四个 CI 作业](https://github.com/jxxghp/MoviePilot-App/actions/runs/49419346578) 通过，完整 iOS 界面测试按配置跳过。
+- F12 对齐 Android 播放信息、直连转码和下载器读数。详见[播放和速率回归](three-platform-parity.md#f12-播放和速率回归)。
+- 本地 Swift Testing 692 项、XCTest 34 项、Android 媒体及设置 199 项与应用编译、鸿蒙主机 1154 项与未签名 HAP 校验、工具 191 项、共享合同及同步检查通过。iOS 模拟器分组通过六条路径。仪表盘布局尺寸警告与测试结束时的 simctl 诊断报错保留至 R22 追踪，设备和真实服务待验。
+
+### 2026-12-15 通知渠道和模板
+
+- F10 分类策略已随 [#226](https://github.com/jxxghp/MoviePilot-App/pull/226) 合入，[820897d7 的四项 CI](https://github.com/jxxghp/MoviePilot-App/actions/runs/49399210730) 通过。真实服务和设备待核对。
+- F11 处理四个通知场景、模板冲突和试发、全局通知范围和发送时段、渠道修订号与标签草稿隔离。详见[功能对照与验证记录](three-platform-parity.md#f11-通知回归)。
+- Swift 五组 683 项、Android 桥接与设置 761 项和应用编译、鸿蒙主机 1142 项与未签名 HAP 内容校验、工具 191 项、共享合同和同步检查均通过。iOS 模拟器三条 UI 路径通过，保留 R22 尺寸警告和测试后诊断收集的 simctl 报错。鸿蒙设备及真实服务待验，Android 设备按安排暂缓。
+
+### 2026-12-15 整理目录、重命名和刮削
+
+- F09 与「我的」Vue 仪表板过滤已随 [#221](https://github.com/jxxghp/MoviePilot-App/pull/221) 合入。[fd3e9dd9 四项 CI](https://github.com/jxxghp/MoviePilot-App/actions/runs/49337302092) 通过。后端 [#7883](https://github.com/jxxghp/MoviePilot/pull/7883) 合入 6f1a649ba，设置契约使用 overwrite 并兼容旧值 always。
+- F10 目录设置阶段覆盖 28 项刮削策略、三类重命名模板、刮削来源、挂载盘空目录清理、目录分类引用、监控与覆盖模式、两侧子目录和存储整理能力交集。仅同类型且路径唯一的旧记录可迁移，不能把失效 ID 绑定到同名新分类。写前读取最新记录，保存后核对结果。无条件修订号的目录整表接口仍有读写间隙。
+- Swift 五组 672 项、Android 桥接和设置 754 项及应用编译、鸿蒙主机 1127 项及未签名 HAP、工具 191 项、共享合同与同步校验通过。iPhone 17 模拟器 iOS 26.1 合成管理员实测切换与清空分类、跨账号目录、刮削、模板和来源共四条路径。接入整理方式查询后，目录两条再次通过。已核对截图，仍有 R22 尺寸警告和执行后诊断收集的 simctl 报错。
+- F10 分类策略管理的后续进展见上方 #226。真实服务端交叉读写和鸿蒙设备仍待验，Android 设备按既有安排暂缓。
+
+### 2026-12-15 高级系统设置与仪表板
+
+- F08 已随 [#220](https://github.com/jxxghp/MoviePilot-App/pull/220) 合入，合并提交 [fb654bab 的四个作业](https://github.com/jxxghp/MoviePilot-App/actions/runs/49293550981) 通过，完整 iOS UI 套件按配置跳过。
+- F09 与 R12 的 B06 已接入三端管理员菜单、共享字段清单和动态模块。两个入口为 moviepilot://system-settings 和 moviepilot://settings/system。高级页不再覆盖有序来源。保存前比对服务端，写后回读，失败可保留草稿。专用 GitHub 授权、跨端实际回读和设备验收仍待跟进。
+- iOS 26.1 的 iPhone 17 模拟器使用合成管理员，三条用例通过。经菜单只改全局图片缓存，验证模块、来源没有随写，再从深链重新读取关闭状态。「我的」和编辑列表均过滤不能渲染的 Vue 卡片，原生图表和插件管理独立页面仍可用。四张截图已核对。仍有尺寸警告和结束后诊断收集的 simctl 提示。
+- 本地通过 Android 桥接、插件宿主、设置、仪表板 1014 项及 5 项路由测试，Swift Testing 五组 665 项，鸿蒙主机 1122 项和未签名 HAP 校验，Rust 模型 41 项、共享合同和同步检查。鸿蒙设备待验，Android 设备按既有安排暂缓。
+
 ### 2026-12-14 复核
 
 - App v2 基线 68ecf515 包含三端选择中断恢复 [#206](https://github.com/jxxghp/MoviePilot-App/pull/206)、[#207](https://github.com/jxxghp/MoviePilot-App/pull/207)、[#208](https://github.com/jxxghp/MoviePilot-App/pull/208) 和 Android 播放信息面板。[四项 CI 均通过](https://github.com/jxxghp/MoviePilot-App/actions/runs/49175842538)，常规流程未运行可选的完整 iOS UI 套件。#206 合并提交的 iOS 作业曾取消。
@@ -19,9 +45,12 @@
 - C05 App 已合入 [#196](https://github.com/jxxghp/MoviePilot-App/pull/196)，Web 的 09f1f8d4 与本地 6208fb29 的四个文件内容相同。R09 重开慢任务的三端修改保留在独立分支，尚未交付。后续采用主题分支与 PR，保留工作区已有修改。
 - F01–F03 的三端方案已合入 v2。音乐规则 [d2194943](https://github.com/jxxghp/MoviePilot-App/actions/runs/49190358435)、快捷入口和搜索间隔 [cfc8acab](https://github.com/jxxghp/MoviePilot-App/actions/runs/49193057487)、电视剧集选项 [4026e873](https://github.com/jxxghp/MoviePilot-App/actions/runs/49195218883)、全局策略 [4430dd65](https://github.com/jxxghp/MoviePilot-App/actions/runs/49209910996) 各自合并后的四项 CI 均通过。后端新增订阅周期继承已合入 v3 的 3d295ae25。待用真实服务复核跨端默认值和单条覆盖。
 - F04 用户表单 [#216](https://github.com/jxxghp/MoviePilot-App/pull/216) 已合入 v2，[5a960f33 四项 CI](https://github.com/jxxghp/MoviePilot-App/actions/runs/49215840375) 均通过。常规 CI 跳过可选的 iOS 完整界面测试。Android 八个模块共 988 项测试，Swift 五组共 648 项，鸿蒙 1096 项主机测试和未签名 HAP 校验，工具测试 191 项。iOS 模拟器验证两次编辑保存和隐藏字段回读。新增、删除和设备验收仍需逐项核对。
-- F05 下载器配置已通过本地验证。Android 桥接和设置模块 741 项、Swift 650 项、鸿蒙 1101 项和未签名 HAP 校验、工具测试 191 项通过。iPhone 17 模拟器验证失败保留草稿、重试与重新进入后回读。未连接真实下载器，设备操作及后缀同步效果待核。
-- F06 已接入 iOS 任务编辑器、同哈希跨下载器的复合身份、权限校验、逐项回执、只重试失败项及来源归类快照确认。本地 iPhone 17 模拟器 2 项 UI 回归、Swift 72 项和工具 191 项通过。鸿蒙高级编辑、设备验收与剩余属性覆盖尚未完成，Android 设备验收继续按用户安排暂缓。
-- R22 已将 dashboard、library、media、subscribe 纳入 Android 常规单测任务（089c0425）。iOS 目录用例已修复并通过（a07604b7）。设置、用户管理和下载器编辑器仍有无效尺寸警告，继续定位。
+- F05 下载器配置 [#217](https://github.com/jxxghp/MoviePilot-App/pull/217) 已合入，[78336698 CI](https://github.com/jxxghp/MoviePilot-App/actions/runs/49234301432) 成功。Android 桥接和设置模块 741 项、Swift 650 项、鸿蒙 1101 项和未签名 HAP 校验、工具测试 191 项通过。iPhone 17 模拟器验证失败保留草稿、重试与重新进入后回读。未连接真实下载器，设备操作及后缀同步效果待核。
+- F06 [#218](https://github.com/jxxghp/MoviePilot-App/pull/218) 已合入，[cf747b5d CI](https://github.com/jxxghp/MoviePilot-App/actions/runs/49248890540) 成功。已接入 iOS 任务编辑器、同哈希跨下载器的复合身份、权限校验、逐项回执、只重试失败项及来源归类快照确认。本地 iPhone 17 模拟器 2 项 UI 回归、Swift 72 项和工具 191 项通过。鸿蒙已接入高级编辑、来源归类和删除确认。主机用例覆盖重复任务、过期回执、部分失败重试、权限变化及确认路径漂移。设备验收与剩余属性覆盖尚未完成，Android 设备验收继续按用户安排暂缓。
+- F07 三端媒体服务器表单已接入八类服务、同步周期和多库选择。Android 桥接及设置 744 项通过，本地使用 NDK 27.2。Swift 五组 658 项和工具 191 项通过。鸿蒙与 F06 合计 1114 项主机测试及未签名 HAP 校验通过。iPhone 17 模拟器验证清空、失败重试、库 ID 回读及剧、季、集与播前选轨。下拉刷新后筛选和浏览均重新请求，未看集数从 8 更新到 7。真实同步与播放、鸿蒙设备待验。
+- F06 鸿蒙和 F07 已合入 [#219](https://github.com/jxxghp/MoviePilot-App/pull/219)。合并提交 [9e7496bd](https://github.com/jxxghp/MoviePilot-App/actions/runs/49277919939) 的四个作业均通过，未运行可选的完整 iOS 界面测试。
+- F08 三端已补站点详情编辑、管理员设置、站点搜索、列表失败重试和历史流量刷新。Android 四个模块 826 项通过，自动化页面编译通过。Swift 五组 663 项、工具 191 项、鸿蒙主机 1121 项及未签名 HAP 校验通过。iOS 27.0 的 iPhone 17 模拟器两条站点用例使用合成管理员，验证重复 ID 拒绝、失败后保留草稿、清空和回读、仅地址新增、流量刷新、手动同步与取消和确认重置。截图复核同步提示与单条趋势。运行仍有无效尺寸警告，测试结束后的诊断收集报告 simctl 不可用。真实站点和 CookieCloud、鸿蒙设备待验，Android 设备按既有安排暂缓。
+- R22 已将 dashboard、library、media、subscribe 纳入 Android 常规单测任务（089c0425）。iOS 目录用例已修复并通过（a07604b7）。设置、用户管理、下载器编辑器及媒体库仍有无效尺寸警告，继续定位。
 
 ### 既有交付与证据边界
 
@@ -50,7 +79,7 @@
 | 2 AI 与共享合同 | R09 AI 历史任务与内容操作 | B02、B03 | 运行任务恢复、附件操作、消息顺序、链接与格式、删除反馈及朗读能力准确 | 已有分段展示及历史恢复，重开轮询修正在途，内容操作见 F13 |
 | 3 主要业务 | R10 完整分页与消息分类 | B04、B13、B14 | 历史 / 社区 / 会话可翻页，筛选搜索不受首批截断，空分类仍可查后续 | 待开始 |
 | 3 主要业务 | R11 鸿蒙日期日历 | B05 | 可见范围、周切换、日期定位与时区一致 | 待开始 |
-| 3 主要业务 | R12 导航入口与独立栈 | B06、B10 | 高级设置菜单与深链落点正确；鸿蒙 Tab 二级栈独立 | 待开始 |
+| 3 主要业务 | R12 导航入口与独立栈 | B06、B10 | 高级设置菜单与深链落点正确，鸿蒙 Tab 二级栈独立 | B06 已做本地回归，B10 待实施 |
 | 3 主要业务 | R13 运行时多语言 | B11 | 语言按钮真实有效，选择和持久化正确，业务文案实际消费翻译资源 | 待开始 |
 | 3 系统能力 | R14 卡片后台拉新 | D01 | 系统回调在允许条件下拉新，有真实时间和过期状态；依赖 R06 身份边界 | 待开始 |
 | 3 系统能力 | R15 鸿蒙业务通知 | D03 | 注册 / 撤销、权限、增量 / 去重、系统通知、点击深链与测试闭环；独立记录真机交付证据 | 待开始 |

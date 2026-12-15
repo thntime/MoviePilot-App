@@ -336,12 +336,6 @@ data class SiteItemDto(
     val joinAt: String = "",
     val updatedDay: String = "",
     val iconUrl: String? = null,
-    val cookie: String = "",
-    val ua: String = "",
-    val rss: String = "",
-    val proxy: Boolean = false,
-    val render: Boolean = false,
-    val rawJson: String = "",
 )
 
 /** 系统配置项：下载器 / 媒体服务器 / 目录映射 / 存储 / 通知渠道 / 规则组。 */
@@ -376,6 +370,15 @@ data class DirectoryConfigDto(
     val renaming: Boolean = true,
     val scraping: Boolean = true,
     val notify: Boolean = true,
+    val mediaType: String = "",
+    val mediaCategoryId: String = "",
+    val mediaCategory: String = "",
+    val monitorMode: String = "fast",
+    val overwriteMode: String = "size",
+    val downloadTypeFolder: Boolean = false,
+    val downloadCategoryFolder: Boolean = false,
+    val libraryTypeFolder: Boolean = false,
+    val libraryCategoryFolder: Boolean = false,
     val rawJson: String = "",
 )
 

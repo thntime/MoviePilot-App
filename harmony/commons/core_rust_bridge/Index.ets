@@ -107,6 +107,7 @@ export {
   MpSeasonInfo,
   MpMediaDetailBundle,
   MpDashboardStats,
+  MpDownloaderSample,
   MpSystemUpdateStatus,
   MpSystemUpdateItem,
   MpCommunityMedal,
@@ -186,8 +187,10 @@ export {
   MpMusicTrackItem,
   MpMusicAlbumDetail,
   MpMusicArtistDetail,
-  MpServiceConfig,
+  MpServiceConfig, MpMediaServerOptions, mediaServerOptions, validMediaServerOptions,
   downloaderOptions, validDownloaderMapping, MpDownloaderOptions, MpDownloaderMapping,
+  MpDirectoryCategory,
+  resolveDirectoryCategory,
   MpDirectoryConfig,
   MpStorageConfig,
   storageReference,
@@ -301,3 +304,15 @@ export { NativePasskeyAuthenticator } from './src/main/ets/api/NativePasskeyAuth
 export { NativePasskeyProtocol, NativePasskeyInfo, NativePasskeyAvailability } from './src/main/ets/api/NativePasskeyProtocol';
 
 export { userChannels, userCategories, userFeatures } from './src/main/ets/api/UserFormOptions';
+
+export { SiteDraft, SiteEditor } from './src/main/ets/api/SiteEditor';
+export { DownloadClient, DownloadTarget, DownloadTaskSettings, DownloadSourcePlan, editableDownload }
+  from './src/main/ets/api/DownloadTaskSettings';
+export { DirectoryPolicy } from './src/main/ets/api/DirectoryPolicy';
+export { ScrapingPolicy } from './src/main/ets/api/ScrapingPolicy';
+export { ScrapingField } from './src/main/ets/api/ScrapingField';
+export { scrapingFields } from './src/main/ets/api/ScrapingForm';
+export { SystemPolicy } from './src/main/ets/api/SystemPolicy';
+export { SystemField } from './src/main/ets/api/SystemField';
+export { SitePolicy } from './src/main/ets/api/SitePolicy';
+export { siteFields } from './src/main/ets/api/SiteFormOptions';

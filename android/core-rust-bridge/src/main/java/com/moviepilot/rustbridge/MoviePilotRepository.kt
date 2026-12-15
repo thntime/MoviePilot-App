@@ -387,6 +387,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 pendingLoginCookies = null
             }
             sessionGeneration++
+            siteIconCache.clear()
             // 这里只排队撤销，不在认证锁内跨调度器等待；固定 service 资格立即失效。
             cachedAgentConversation?.second?.revokeScope()
             cachedAgentConversation = null
@@ -577,6 +578,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 isOtp = dataObj.bool("is_otp") ?: false,
                 level = dataObj.int("level") ?: parseJwtLevel(auth.token) ?: auth.identity.level,
                 avatar = dataObj.str("avatar") ?: auth.identity.avatar,
+                permissions = dataObj["permissions"].asObj().orEmpty(),
             )
             val perms = RustCoreBridge.evaluatePermissions(
                 dataObj["permissions"]?.toString() ?: "{}",
@@ -774,7 +776,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 return LoginOutcome.Failure("无法确认当前实例账号身份，请重新登录。")
             }
 
-            var identity = UserIdentity(name = userName, isSuperuser = superUser, level = userLevel, avatar = avatar)
+            var identity = UserIdentity(name = userName, isSuperuser = superUser, level = userLevel, avatar = avatar,
+                permissions = (root["permissions"].asObj()).orEmpty())
             var permissions = RustCoreBridge.evaluatePermissions(permsJson, superUser)
 
             if (identityResp != null && identityResp.status == 200) {
@@ -790,6 +793,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                         isOtp = dataObj.bool("is_otp") ?: false,
                         level = dataObj.int("level") ?: userLevel,
                         avatar = dataObj.str("avatar") ?: avatar,
+                        permissions = dataObj["permissions"].asObj() ?: identity.permissions,
                     )
                     permissions = RustCoreBridge.evaluatePermissions(
                         dataObj["permissions"]?.toString() ?: permsJson,
@@ -1094,7 +1098,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         }
 
         var nativeIdentityConfirmed = false
-        var identity = UserIdentity(name = userName, isSuperuser = superUser, level = userLevel, avatar = avatar)
+        var identity = UserIdentity(name = userName, isSuperuser = superUser, level = userLevel, avatar = avatar,
+            permissions = (payloadObj["permissions"].asObj() ?: root["permissions"].asObj()).orEmpty())
         var permissions = RustCoreBridge.evaluatePermissions(permsJson, superUser)
         if (identityResp != null && identityResp.status == 200) {
             extractObject(identityResp.body)?.let { dataObj ->
@@ -1109,6 +1114,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                     isOtp = dataObj.bool("is_otp") ?: false,
                     level = dataObj.int("level") ?: userLevel,
                     avatar = dataObj.str("avatar") ?: avatar,
+                    permissions = dataObj["permissions"].asObj() ?: identity.permissions,
                 )
                 permissions = RustCoreBridge.evaluatePermissions(
                     dataObj["permissions"]?.toString() ?: permsJson, isSu,
@@ -1639,8 +1645,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     }
 
     /** 拉取后端已启用的媒体搜索数据源目录（`GET /api/v1/media/source`）。 */
-    suspend fun fetchMediaSearchSources(): List<MediaSearchSourceDto> {
-        val resp = authedRequest(listOf("media", "source")).getOrNull() ?: return emptyList()
+    suspend fun fetchMediaSearchSources(owner: Any? = null): List<MediaSearchSourceDto> {
+        val resp = authedRequest(listOf("media", "source"), expectedSettingsOwner = owner).getOrNull() ?: return emptyList()
         if (resp.status !in 200..299) return emptyList()
         resourceCookiePrimed = true
         return extractArray(resp.body).mapNotNull { el ->
@@ -4913,20 +4919,45 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     // ==================== 站点管理 + 实时流量聚合 + 单站历史趋势 + 图标 ====================
 
     /** 音乐订阅编辑使用服务端过滤的启用站点，保留站点管理页的完整目录。 */
-    suspend fun fetchSites(musicSubscription: Boolean = false): List<SiteItemDto> {
+    suspend fun fetchSites(musicSubscription: Boolean = false): List<SiteItemDto> =
+        loadSiteDirectory(musicSubscription, captureGlobalSearchSession(), managing = false).getOrDefault(emptyList())
+
+    /** 管理页面区分真实空目录、权限撤销和读取失败，拒绝无法安全定位的卡片。 */
+    suspend fun fetchManagedSites(owner: Any): Result<List<SiteItemDto>> =
+        loadSiteDirectory(musicSubscription = false, owner = owner, managing = true)
+
+    /** 站点摘要与最新流量绑定同一登录实例，流量请求单独失败不阻断管理。 */
+    private suspend fun loadSiteDirectory(musicSubscription: Boolean, owner: Any, managing: Boolean): Result<List<SiteItemDto>> = runCatching {
+        require(!managing || canManageSites(owner))
         val siteResp = if (musicSubscription) {
-            authedRequest(listOf("site", "rss"), query = listOf("media_type" to "music")).getOrNull()
+            authedRequest(listOf("site", "rss"), query = listOf("media_type" to "music"), expectedSettingsOwner = owner).getOrThrow()
         } else {
-            authedRequest(listOf("site"), trailingSlash = true).getOrNull()
+            authedRequest(listOf("site"), trailingSlash = true, expectedSettingsOwner = owner).getOrThrow()
         }
-        val udResp = authedRequest(listOf("site", "userdata", "latest")).getOrNull()
+        require(siteResp.status in 200..299 && owner === captureGlobalSearchSession())
+        val source = json.parseToJsonElement(siteResp.body)
+        val envelope = source.asObj()
+        require(envelope == null || "success" !in envelope || envelope.strictBoolean("success") == true)
+        val rows = if (managing) {
+            require(canManageSites(owner))
+            val data = requireNotNull((envelope?.get("data") ?: source).asArr())
+            val ids = mutableSetOf<Int>()
+            for (row in data) {
+                val item = requireNotNull(row.asObj())
+                val id = requireNotNull(item["id"].asPrim()?.takeUnless { it.isString }?.intOrNull)
+                require(id > 0 && ids.add(id) && item["name"].asPrim()?.isString == true)
+            }
+            data
+        } else extractArray(siteResp.body)
+        val udResp = authedRequest(listOf("site", "userdata", "latest"), expectedSettingsOwner = owner).getOrNull()
+        require(owner === captureGlobalSearchSession() && (!managing || canManageSites(owner)))
         val udMap = mutableMapOf<String, SiteUserDataPointDto>()
         extractArray(udResp?.body).forEach { el ->
             val obj = el.asObj() ?: return@forEach
             val domain = obj.str("domain") ?: return@forEach
             udMap[domain.lowercase()] = parseSiteUserDataPoint(obj)
         }
-        return extractArray(siteResp?.body).mapNotNull { el ->
+        rows.mapNotNull { el ->
             val obj = el.asObj() ?: return@mapNotNull null
             val id = obj.int("id") ?: 0
             val domain = obj.str("domain") ?: ""
@@ -4949,79 +4980,253 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 joinAt = ud?.joinAt ?: "",
                 updatedDay = ud?.updatedDay ?: "",
                 iconUrl = siteIconCache[id],
-                cookie = obj.str("cookie") ?: "",
-                ua = obj.str("ua") ?: "",
-                rss = obj.str("rss") ?: "",
-                proxy = obj.bool("proxy") ?: false,
-                render = obj.bool("render") ?: false,
-                rawJson = obj.toString(),
             )
         }.sortedBy { it.pri }
     }
 
-    /** 新增或编辑站点（`POST /api/v1/site/` 或 `PUT /api/v1/site/`，无损保留其余字段）。 */
-    suspend fun saveSite(site: SiteItemDto, isCreate: Boolean): Pair<Boolean, String> {
-        val baseMap = runCatching {
-            if (site.rawJson.isNotBlank()) json.parseToJsonElement(site.rawJson).asObj()?.toMutableMap() else null
-        }.getOrNull() ?: mutableMapOf()
-        if (!isCreate && site.id > 0) baseMap["id"] = JsonPrimitive(site.id)
-        baseMap["name"] = JsonPrimitive(site.name.trim())
-        baseMap["url"] = JsonPrimitive(site.url.trim())
-        val domainClean = site.domain.trim().ifBlank {
-            site.url.trim().substringAfter("://").substringBefore("/").substringBefore(":")
-        }
-        baseMap["domain"] = JsonPrimitive(domainClean)
-        baseMap["pri"] = JsonPrimitive(site.pri)
-        baseMap["is_active"] = JsonPrimitive(site.isActive)
-        baseMap["cookie"] = JsonPrimitive(site.cookie.trim())
-        baseMap["ua"] = JsonPrimitive(site.ua.trim())
-        baseMap["rss"] = JsonPrimitive(site.rss.trim())
-        baseMap["proxy"] = JsonPrimitive(site.proxy)
-        baseMap["render"] = JsonPrimitive(site.render)
-        val resp = authedRequest(
-            segments = listOf("site"),
-            method = if (isCreate) "POST" else "PUT",
-            body = JsonObject(baseMap).toString(),
-            trailingSlash = true,
-        ).getOrNull() ?: return false to "网络请求失败"
-        val obj = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
-        val ok = obj?.bool("success") ?: (resp.status in 200..299)
-        val msg = obj?.str("message") ?: if (ok) (if (isCreate) "已新增站点" else "已保存站点配置") else "保存失败（HTTP ${resp.status}）"
-        return ok to msg
+    /** 站点管理页同时遵守资源搜索策略、当前登录代次及站点细分权限。 */
+    fun canManageSites(owner: Any): Boolean = synchronized(sessionLock) {
+        val auth = _session.value as? SessionState.Authenticated ?: return@synchronized false
+        if (owner !== _globalSearchSession.value || !_resourceSearchEnabled.value) return@synchronized false
+        if (auth.identity.isSuperuser) return@synchronized true
+        if (!auth.permissions.manage) return@synchronized false
+        val features = auth.identity.permissions["features"] ?: return@synchronized true
+        val flags = features.asObj() ?: return@synchronized false
+        "manage.site" !in flags || flags.strictBoolean("manage.site") == true
     }
 
-    /** 删除站点（`DELETE /api/v1/site/{id}`）。 */
-    suspend fun deleteSite(siteId: Int): Boolean {
-        val resp = authedRequest(listOf("site", siteId.toString()), method = "DELETE").getOrNull()
-        return resp != null && resp.status in 200..299
+    /** 高级设置独立于资源搜索开关，要求当前实例的超级管理员身份。 */
+    fun canConfigureSystem(owner: Any): Boolean = synchronized(sessionLock) {
+        owner === _globalSearchSession.value && (_session.value as? SessionState.Authenticated)?.identity?.isSuperuser == true
+    }
+
+    /** 严格解包管理员配置，防止串用旧会话与失败信封。 */
+    private suspend fun systemObject(owner: Any, vararg path: String): JsonObject {
+        require(canConfigureSystem(owner))
+        val reply = authedRequest(listOf("system", *path), expectedSettingsOwner = owner).getOrThrow()
+        require(canConfigureSystem(owner) && reply.status in 200..299)
+        val root = json.parseToJsonElement(reply.body) as JsonObject
+        require(root.strictBoolean("success") == true)
+        return root.getValue("data") as JsonObject
+    }
+
+    /** 限定在当前管理员身份读取整理配置，未知来源保留原值。 */
+    suspend fun readDirectoryPolicy(owner: Any): Result<DirectoryPolicy> = runCatching {
+        val env = systemObject(owner, "env")
+        val cleanup = systemObject(owner, "setting", DirectoryPolicy.CLEANUP).getValue("value")
+        val sources = fetchMediaSearchSources(owner).filter {
+            allowsMediaSource(it.id) && it.mediaTypes.any(::allowsMediaType)
+        }.associate { it.id to it.displayName }
+        require(canConfigureSystem(owner))
+        DirectoryPolicy(owner, env, cleanup, sources)
+    }
+
+    /** 两个接口共享严格的业务回执判断，任何一次失败都保留原草稿。 */
+    private suspend fun writeSystemValue(owner: Any, path: List<String>, value: JsonElement) {
+        require(canConfigureSystem(owner))
+        val reply = authedRequest(listOf("system") + path, method = "POST", body = value.toString(),
+            expectedSettingsOwner = owner).getOrThrow()
+        require(canConfigureSystem(owner) && reply.status in 200..299)
+        require(json.parseToJsonElement(reply.body).asObj()?.strictBoolean("success") == true)
+    }
+
+    /** 恢复默认前取得当前服务端的模板描述，按环境项和挂载盘开关分别提交并回读。 */
+    suspend fun saveDirectoryPolicy(policy: DirectoryPolicy, draft: Map<String, String>): Result<DirectoryPolicy> = runCatching {
+        val owner = policy.owner
+        val defaults = policy.resets(draft, musicEnabled.value).associateWith { key ->
+            val description = systemObject(owner, "settings", "describe", key)
+            require(description.str("setting_key") == key)
+            val default = description.getValue("definition").asObj()?.get("default")
+            require(default is JsonPrimitive && default.isString)
+            default.content
+        }
+        val latest = readDirectoryPolicy(owner).getOrThrow()
+        val music = musicEnabled.value
+        val changes = policy.changes(draft, latest, defaults, music).toMutableMap()
+        if (changes.isEmpty()) return@runCatching latest
+        val cleanup = changes.remove(DirectoryPolicy.CLEANUP)
+        if (changes.isNotEmpty()) writeSystemValue(owner, listOf("env"), JsonObject(changes))
+        if (cleanup != null) writeSystemValue(owner, listOf("setting", DirectoryPolicy.CLEANUP), cleanup)
+        val saved = readDirectoryPolicy(owner).getOrThrow()
+        check(policy.changes(draft, saved, defaults, music).isEmpty())
+        saved
+    }
+
+    /** 解包显式空值和真实策略表，缺少 value 或损坏响应时禁止写入。 */
+    suspend fun readScrapingPolicy(owner: Any): Result<ScrapingPolicy> = runCatching {
+        val raw = systemObject(owner, "setting", "ScrapingSwitchs").getValue("value")
+        ScrapingPolicy(owner, if (raw == JsonNull) JsonObject(emptyMap()) else raw as JsonObject)
+    }
+
+    /** 回写前核对最新值和管理员身份，部分保存后仅重试尚未生效的行。 */
+    suspend fun saveScrapingPolicy(policy: ScrapingPolicy, draft: Map<String, String>): Result<ScrapingPolicy> = runCatching {
+        val owner = policy.owner
+        val latest = readScrapingPolicy(owner).getOrThrow()
+        val music = musicEnabled.value
+        val payload = policy.update(draft, latest, music) ?: return@runCatching latest
+        writeSystemValue(owner, listOf("setting", "ScrapingSwitchs"), payload)
+        val saved = readScrapingPolicy(owner).getOrThrow()
+        check(policy.update(draft, saved, music) == null)
+        saved
+    }
+
+    /** 模块标识由服务端返回，旧后端缺少模块配置时只编辑已提供的环境项。 */
+    suspend fun readSystemPolicy(owner: Any): Result<SystemPolicy> = runCatching {
+        val env = systemObject(owner, "env")
+        val catalog = if ("MODULE_ENABLE" in env) systemObject(owner, "module-settings").getValue("modules") as JsonArray
+            else JsonArray(emptyList())
+        SystemPolicy(owner, env, catalog)
+    }
+
+    /** 仅发一次差量，再读回确认。失败时保留原基线以便重试未生效字段。 */
+    suspend fun saveSystemPolicy(policy: SystemPolicy, draft: Map<String, String>): Result<SystemPolicy> = runCatching {
+        val owner = policy.owner
+        val latest = readSystemPolicy(owner).getOrThrow()
+        val patch = policy.patch(draft, latest, resourceSearchEnabled.value)
+        if (patch.isEmpty()) return@runCatching latest
+        require(canConfigureSystem(owner))
+        val reply = authedRequest(listOf("system", "env"), method = "POST", body = patch.toString(),
+            expectedSettingsOwner = owner).getOrThrow()
+        require(canConfigureSystem(owner) && reply.status in 200..299)
+        require(json.parseToJsonElement(reply.body).asObj()?.strictBoolean("success") == true)
+        val saved = readSystemPolicy(owner).getOrThrow()
+        check(policy.patch(draft, saved, resourceSearchEnabled.value).isEmpty())
+        saved
+    }
+
+    /** 站点系统配置仅供当前实例的超级管理员使用。 */
+    fun canConfigureSites(owner: Any): Boolean = synchronized(sessionLock) {
+        canManageSites(owner) && (_session.value as? SessionState.Authenticated)?.identity?.isSuperuser == true
+    }
+
+    /** 严格解包并仅保存表单所需的十四项设置。 */
+    suspend fun readSitePolicy(owner: Any): Result<SitePolicy> = runCatching {
+        require(canConfigureSites(owner))
+        val reply = authedRequest(listOf("system", "env"), expectedSettingsOwner = owner).getOrThrow()
+        require(canConfigureSites(owner) && reply.status in 200..299)
+        val root = json.parseToJsonElement(reply.body) as JsonObject
+        require(root.strictBoolean("success") == true)
+        SitePolicy(owner, root.getValue("data") as JsonObject)
+    }
+
+    /** 仅提交有变化的字段，部分成功时允许用原草稿重试。 */
+    suspend fun saveSitePolicy(policy: SitePolicy, draft: Map<String, String>): Pair<Boolean, String> {
+        val latest = readSitePolicy(policy.owner).getOrNull() ?: return false to "无法核对当前站点设置"
+        val patch = try { policy.patch(draft, latest) } catch (_: IllegalStateException) {
+            return false to "站点设置已变化，请重新打开"
+        } catch (_: IllegalArgumentException) { return false to "请检查站点设置" }
+        if (!canConfigureSites(policy.owner)) return false to "当前会话不可配置站点"
+        if (patch.isNotEmpty()) {
+            val reply = authedRequest(listOf("system", "env"), method = "POST", body = patch.toString(),
+                expectedSettingsOwner = policy.owner).getOrNull()
+            if (!canConfigureSites(policy.owner) || !siteOperationSucceeded(reply)) return false to "未能保存全部设置，请重试"
+        }
+        return true to "站点设置已保存"
+    }
+
+    /** 显式执行已保存配置的同步或经用户确认的重置，禁止失败后自动重发。 */
+    suspend fun runSiteMaintenance(owner: Any, reset: Boolean): Boolean {
+        if (!canConfigureSites(owner)) return false
+        val reply = authedRequest(listOf("site", if (reset) "reset" else "cookiecloud"), method = "POST",
+            body = "{}", expectedSettingsOwner = owner).getOrNull()
+        if (!canConfigureSites(owner) || !siteOperationSucceeded(reply)) return false
+        if (reset) siteIconCache.clear()
+        return true
+    }
+
+    /** 详情读取失败或身份不一致时禁止编辑，新增站点由后端按地址识别名称。 */
+    suspend fun openSiteEditor(owner: Any, id: Int): Result<SiteEditor> = runCatching {
+        require(canManageSites(owner) && id >= 0)
+        if (id == 0) return@runCatching SiteEditor(owner, 0, null, SiteDraft())
+        val response = authedRequest(listOf("site", id.toString()), expectedSettingsOwner = owner).getOrThrow()
+        require(response.status in 200..299 && canManageSites(owner))
+        val root = requireNotNull(json.parseToJsonElement(response.body).asObj())
+        val row = if ("success" in root) {
+            require(root.strictBoolean("success") == true)
+            requireNotNull(root["data"].asObj())
+        } else root
+        SiteEditor.read(owner, id, row)
+    }
+
+    /** 下载器只读公开名称和类型，列表离线时保留草稿原本的引用。 */
+    suspend fun siteDownloaderOptions(owner: Any): Result<Map<String, String>> = runCatching {
+        require(canManageSites(owner))
+        val response = authedRequest(listOf("download", "clients"), expectedSettingsOwner = owner).getOrThrow()
+        require(response.status in 200..299 && canManageSites(owner))
+        val root = json.parseToJsonElement(response.body)
+        val rows = root.asArr() ?: root.asObj()?.takeIf { it.strictBoolean("success") == true }?.get("data").asArr()
+            ?: error("下载器列表格式错误")
+        rows.associate { row ->
+            val obj = requireNotNull(row.asObj())
+            requireNotNull(obj.str("name")?.takeIf { it.isNotBlank() }) to obj.str("type").orEmpty()
+        }.also { require(it.size == rows.size) }
+    }
+
+    /** 详情在编辑期间变化时停止写入，避免整行更新覆盖其它客户端的修改。 */
+    suspend fun saveSite(editor: SiteEditor, draft: SiteDraft): Pair<Boolean, String> {
+        val owner = editor.owner
+        if (!canManageSites(owner)) return false to "当前会话不可编辑站点"
+        val create = editor.source == null
+        draft.validationError(create)?.let { return false to it }
+        if (!create) {
+            val latest = openSiteEditor(owner, editor.id).getOrNull() ?: return false to "无法核对站点详情，请重试"
+            if (latest.source != editor.source) return false to "站点配置已变化，请重新打开"
+        }
+        if (!canManageSites(owner)) return false to "当前会话不可编辑站点"
+        val response = authedRequest(listOf("site"), method = if (create) "POST" else "PUT",
+            body = editor.payload(draft).toString(), trailingSlash = true, expectedSettingsOwner = owner).getOrNull()
+        if (!canManageSites(owner) || !siteOperationSucceeded(response)) return false to "站点保存失败，请检查配置后重试"
+        return true to if (create) "已新增站点" else "已保存站点配置"
+    }
+
+    /** 站点的写操作与连接检查必须同时满足 HTTP 和业务成功。 */
+    private fun siteOperationSucceeded(response: NativeHttpResponse?): Boolean = response != null &&
+        response.status in 200..299 && runCatching { json.parseToJsonElement(response.body).asObj()?.strictBoolean("success") }.getOrNull() == true
+
+    /** 仅删除确认时所属实例内的指定站点。 */
+    suspend fun deleteSite(siteId: Int, owner: Any): Boolean {
+        if (!canManageSites(owner) || siteId <= 0) return false
+        val response = authedRequest(listOf("site", siteId.toString()), method = "DELETE", expectedSettingsOwner = owner).getOrNull()
+        return canManageSites(owner) && siteOperationSucceeded(response)
     }
 
     /** 读取站点图标。 */
-    suspend fun fetchSiteIcon(siteId: Int): String? {
+    suspend fun fetchSiteIcon(siteId: Int, owner: Any = captureGlobalSearchSession()): String? {
+        if (owner !== captureGlobalSearchSession()) return null
         siteIconCache[siteId]?.let { return it }
-        val resp = authedRequest(listOf("site", "icon", siteId.toString())).getOrNull() ?: return null
+        val resp = authedRequest(listOf("site", "icon", siteId.toString()), expectedSettingsOwner = owner).getOrNull() ?: return null
         val icon = extractObject(resp.body)?.str("icon") ?: return null
-        siteIconCache[siteId] = icon
+        synchronized(sessionLock) {
+            if (owner !== _globalSearchSession.value) return null
+            siteIconCache[siteId] = icon
+        }
         return icon
     }
 
-    /** 查询指定站点的用户数据历史。 */
-    suspend fun fetchSiteUserDataHistory(siteId: Int): List<SiteUserDataPointDto> {
-        val resp = authedRequest(listOf("site", "userdata", siteId.toString())).getOrNull()
-        return extractArray(resp?.body).mapNotNull { el ->
-            val obj = el.asObj() ?: return@mapNotNull null
-            parseSiteUserDataPoint(obj)
+    /** 仅显式刷新才触发后台更新，历史读取失败保留旧记录。 */
+    suspend fun fetchSiteUserDataHistory(siteId: Int, owner: Any, refresh: Boolean): Result<List<SiteUserDataPointDto>> = runCatching {
+        require(canManageSites(owner) && siteId > 0)
+        val path = listOf("site", "userdata", siteId.toString())
+        if (refresh) {
+            val receipt = authedRequest(path, method = "POST", body = "{}", expectedSettingsOwner = owner).getOrThrow()
+            require(canManageSites(owner) && siteOperationSucceeded(receipt))
         }
+        val response = authedRequest(path, query = listOf("page" to "1", "count" to "90", "latest_seeding_only" to "true"),
+            expectedSettingsOwner = owner).getOrThrow()
+        require(canManageSites(owner) && response.status in 200..299)
+        val root = requireNotNull(json.parseToJsonElement(response.body).asObj())
+        val rows = requireNotNull(root["data"].asArr())
+        require(root.strictBoolean("success") == true || (rows.isEmpty() && !refresh && root.strictBoolean("success") == false))
+        rows.map { parseSiteUserDataPoint(requireNotNull(it.asObj())) }
+            .sortedWith(compareBy({ it.updatedDay }, { it.updatedTime }))
     }
 
     /** 检查站点连接并返回测试结果。 */
-    suspend fun testSiteConnection(siteId: Int): Pair<Boolean, String> {
-        val resp = authedRequest(listOf("site", "test", siteId.toString())).getOrNull()
-            ?: return false to "请求失败"
-        val obj = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
-        val ok = obj?.bool("success") ?: (resp.status in 200..299)
-        val msg = obj?.str("message") ?: if (ok) "连通正常" else "连接失败"
-        return ok to msg
+    suspend fun testSiteConnection(siteId: Int, owner: Any = captureGlobalSearchSession()): Pair<Boolean, String> {
+        if (!canManageSites(owner) || siteId <= 0) return false to "当前会话不可操作站点"
+        val response = authedRequest(listOf("site", "test", siteId.toString()), expectedSettingsOwner = owner).getOrNull()
+        val ok = canManageSites(owner) && siteOperationSucceeded(response)
+        return ok to if (ok) "连通正常" else "连接失败"
     }
 
     /** 解析站点用户数据的单个采样点。 */
@@ -5314,84 +5519,178 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         }
     }
 
-    /** 保存媒体服务器配置。 */
-    suspend fun saveMediaServer(item: ServiceConfigDto, originalName: String? = null): Boolean {
-        val existing = fetchSettingValue("MediaServers").asArr()?.mapNotNull { it.asObj() }.orEmpty().toMutableList()
-        val matchIdx = originalName?.let { orig -> existing.indexOfFirst { it.str("name") == orig } } ?: -1
-        val baseMap = if (matchIdx >= 0) existing[matchIdx].toMutableMap() else mutableMapOf()
-        val cfgMap = (baseMap["config"].asObj() ?: JsonObject(emptyMap())).toMutableMap()
-        cfgMap["host"] = JsonPrimitive(item.host.trim())
-        if (item.apikey.isNotBlank() || cfgMap.containsKey("apikey")) {
-            val keyField = if (item.type.equals("plex", ignoreCase = true) && !cfgMap.containsKey("apikey")) "token" else "apikey"
-            cfgMap[keyField] = JsonPrimitive(item.apikey.trim())
-        }
-        if (item.playHost.isNotBlank() || cfgMap.containsKey("play_host")) cfgMap["play_host"] = JsonPrimitive(item.playHost.trim())
-        if (item.username.isNotBlank() || cfgMap.containsKey("username")) cfgMap["username"] = JsonPrimitive(item.username.trim())
-        baseMap["name"] = JsonPrimitive(item.name.trim())
-        baseMap["type"] = JsonPrimitive(item.type.trim().ifBlank { "emby" })
-        baseMap["enabled"] = JsonPrimitive(item.enabled)
-        baseMap["config"] = JsonObject(cfgMap)
-        val updatedObj = JsonObject(baseMap)
-        if (matchIdx >= 0) existing[matchIdx] = updatedObj else existing.add(updatedObj)
-        return saveSettingValue("MediaServers", JsonArray(existing).toString())
-    }
+    /** 媒体服务器配置仅允许当前实例管理员操作。 */
+    private fun canManageMediaServers(owner: Any): Boolean = isGlobalSearchSessionCurrent(owner) &&
+        (_session.value as? SessionState.Authenticated)?.identity?.isSuperuser == true
 
-    /** 删除指定媒体服务器配置。 */
-    suspend fun deleteMediaServer(name: String): Boolean {
-        val remaining = fetchSettingValue("MediaServers").asArr()?.mapNotNull { it.asObj() }
-            ?.filterNot { it.str("name") == name } ?: return false
-        return saveSettingValue("MediaServers", JsonArray(remaining).toString())
-    }
-
-    /** 读取目录配置列表。 */
-    suspend fun fetchDirectories(): List<DirectoryConfigDto> {
-        val arr = fetchSettingValue("Directories").asArr() ?: return emptyList()
-        return arr.mapNotNull { el ->
-            val obj = el.asObj() ?: return@mapNotNull null
-            DirectoryConfigDto(
-                name = obj.str("name") ?: "默认目录",
-                priority = obj.int("priority") ?: 1,
-                storage = obj.str("storage") ?: "local",
-                downloadPath = obj.str("download_path") ?: "",
-                libraryStorage = obj.str("library_storage") ?: "local",
-                libraryPath = obj.str("library_path") ?: "",
-                transferType = obj.str("transfer_type") ?: "copy",
-                monitorType = obj.str("monitor_type") ?: "",
-                renaming = obj.bool("renaming") ?: true,
-                scraping = obj.bool("scraping") ?: true,
-                notify = obj.bool("notify") ?: true,
-                rawJson = obj.toString(),
-            )
+    /** 设置页需要全部媒体库并按库 id 同步，浏览页的 hidden 和 item_id 不能用于此处。 */
+    suspend fun mediaServerLibraryOptions(server: String, owner: Any): Map<String, String> {
+        if (server.isBlank() || !canManageMediaServers(owner)) return emptyMap()
+        val response = authedRequest(listOf("mediaserver", "library"), query = listOf("server" to server),
+            expectedSettingsOwner = owner).getOrNull() ?: return emptyMap()
+        if (response.status !in 200..299 || !canManageMediaServers(owner)) return emptyMap()
+        val root = runCatching { json.parseToJsonElement(response.body) }.getOrNull() ?: return emptyMap()
+        val rows = root.asArr() ?: root.asObj()?.takeIf { it.strictBoolean("success") == true }?.get("data").asArr()
+        return buildMap {
+            rows.orEmpty().forEach { value ->
+                val item = value.asObj() ?: return@forEach
+                val id = item["id"]?.takeUnless { it == JsonNull } ?: item["item_id"]
+                if (id is JsonPrimitive && id != JsonNull && (id.isString || id.booleanOrNull == null) && id.content.isNotBlank()) {
+                    put(id.content, item.str("name")?.takeIf { it.isNotBlank() } ?: id.content)
+                }
+            }
         }
     }
 
-    /** 保存目录及其整理规则。 */
-    suspend fun saveDirectory(item: DirectoryConfigDto, originalName: String? = null): Boolean {
-        val existing = fetchSettingValue("Directories").asArr()?.mapNotNull { it.asObj() }.orEmpty().toMutableList()
-        val matchIdx = originalName?.let { orig -> existing.indexOfFirst { it.str("name") == orig } } ?: -1
-        val baseMap = if (matchIdx >= 0) existing[matchIdx].toMutableMap() else mutableMapOf()
-        baseMap["name"] = JsonPrimitive(item.name.trim())
-        baseMap["priority"] = JsonPrimitive(item.priority)
-        baseMap["storage"] = JsonPrimitive(item.storage.ifBlank { "local" })
-        baseMap["download_path"] = JsonPrimitive(item.downloadPath.trim())
-        baseMap["library_storage"] = JsonPrimitive(item.libraryStorage.ifBlank { "local" })
-        baseMap["library_path"] = JsonPrimitive(item.libraryPath.trim())
-        baseMap["transfer_type"] = JsonPrimitive(item.transferType.ifBlank { "copy" })
-        baseMap["monitor_type"] = JsonPrimitive(item.monitorType)
-        baseMap["renaming"] = JsonPrimitive(item.renaming)
-        baseMap["scraping"] = JsonPrimitive(item.scraping)
-        baseMap["notify"] = JsonPrimitive(item.notify)
-        val updatedObj = JsonObject(baseMap)
-        if (matchIdx >= 0) existing[matchIdx] = updatedObj else existing.add(updatedObj)
-        return saveSettingValue("Directories", JsonArray(existing).toString())
+    /** 完整配置的编辑入口只接受当前登录下明确成功的设置快照。 */
+    suspend fun mediaServerSettings(owner: Any): Result<List<MediaServerDraft>> = runCatching {
+        require(canManageMediaServers(owner))
+        val response = authedRequest(listOf("system", "setting", "MediaServers"), expectedSettingsOwner = owner).getOrThrow()
+        require(response.status in 200..299 && canManageMediaServers(owner))
+        val root = requireNotNull(json.parseToJsonElement(response.body).asObj())
+        require(root.strictBoolean("success") == true)
+        MediaServerDraft.parse(requireNotNull(root["data"].asObj()?.get("value")))
     }
 
-    /** 删除指定目录配置。 */
-    suspend fun deleteDirectory(name: String): Boolean {
-        val remaining = fetchSettingValue("Directories").asArr()?.mapNotNull { it.asObj() }
-            ?.filterNot { it.str("name") == name } ?: return false
-        return saveSettingValue("Directories", JsonArray(remaining).toString())
+    /** 修改前核对原始行与实例，禁止关闭音乐后改写隐藏的 Navidrome。 */
+    suspend fun updateMediaServer(owner: Any, original: MediaServerDraft, draft: MediaServerDraft?): Boolean {
+        val rows = mediaServerSettings(owner).getOrNull() ?: return false
+        val next = runCatching { MediaServerDraft.replace(rows, original, draft) }.getOrNull() ?: return false
+        if (!canManageMediaServers(owner)) return false
+        if (!musicEnabled.value && (original.service.type == "navidrome" || draft?.service?.type == "navidrome")) return false
+        val response = authedRequest(listOf("system", "setting", "MediaServers"), method = "POST",
+            body = next.toString(), expectedSettingsOwner = owner).getOrNull() ?: return false
+        return response.status in 200..299 && canManageMediaServers(owner) &&
+            runCatching { json.parseToJsonElement(response.body).asObj()?.strictBoolean("success") }.getOrNull() == true
     }
+
+    /** 按精确存储实例查询共同的整理方式，缺少能力与服务端读取失败分开处理。 */
+    suspend fun directoryTransfers(owner: Any, source: String, target: String): Result<Map<String, String>> = runCatching {
+        require(canConfigureSystem(owner) && source.isNotBlank() && target.isNotBlank())
+        /** 仅接受服务端成功回执里的完整键名与展示文本。 */
+        suspend fun catalog(reference: String): Map<String, String> {
+            val result = manageStorage(reference, "support_transtype", expectedSettingsOwner = owner).getOrThrow()
+            require(result.success && canConfigureSystem(owner))
+            return ((result.data as JsonObject).getValue("transtype") as JsonObject).mapValues { (key, label) ->
+                require(key.isNotBlank() && label is JsonPrimitive && label.isString && label.content.isNotBlank())
+                label.content
+            }
+        }
+        val origin = catalog(source)
+        val destination = if (source == target) origin else catalog(target)
+        mapOf("" to "不整理") + origin.filterKeys { mode ->
+            mode in destination && (source == target || mode !in setOf("link", "softlink", "reflink"))
+        }
+    }
+
+    /** 目录分类直接读取活动策略，失败与一个没有可选分类的有效策略分开处理。 */
+    suspend fun directoryCategories(owner: Any): Result<List<DirectoryCategory>> = runCatching {
+        require(canConfigureSystem(owner))
+        val reply = authedRequest(listOf("media", "classification", "policy"), expectedSettingsOwner = owner).getOrThrow()
+        require(canConfigureSystem(owner) && reply.status in 200..299)
+        val envelope = json.parseToJsonElement(reply.body) as JsonObject
+        require(envelope.strictBoolean("success") == true)
+        DirectoryCategory.parse(envelope.getValue("data") as JsonObject)
+    }
+
+    /** 读取普通功能使用的目录选择项，管理入口另行执行严格读取。 */
+    suspend fun fetchDirectories(): List<DirectoryConfigDto> = fetchSettingValue("Directories").asArr().orEmpty()
+        .mapNotNull { it.asObj()?.let(::parseDirectory) }
+
+    /** 管理员只能编辑完整读取且名称唯一的目录表，空配置必须有明确的空值回执。 */
+    suspend fun readAdminDirectories(owner: Any): Result<List<DirectoryConfigDto>> = runCatching {
+        val raw = systemObject(owner, "setting", "Directories").getValue("value")
+        if (raw == JsonNull) return@runCatching emptyList()
+        val names = mutableSetOf<String>()
+        (raw as JsonArray).map {
+            val obj = it as JsonObject
+            val name = obj.getValue("name") as JsonPrimitive
+            require(name.isString && name.content.isNotBlank() && names.add(name.content.trim()))
+            parseDirectory(obj)
+        }
+    }
+
+    /** 原始记录用于写前比对和保留未识别的扩展字段。 */
+    private fun parseDirectory(obj: JsonObject) = DirectoryConfigDto(
+        name = obj.str("name") ?: "默认目录",
+        priority = obj.int("priority") ?: 1,
+        storage = obj.str("storage") ?: "local",
+        downloadPath = obj.str("download_path").orEmpty(),
+        libraryStorage = obj.str("library_storage") ?: "local",
+        libraryPath = obj.str("library_path").orEmpty(),
+        transferType = obj.str("transfer_type").orEmpty(),
+        monitorType = obj.str("monitor_type").orEmpty(),
+        renaming = obj.bool("renaming") ?: false,
+        scraping = obj.bool("scraping") ?: false,
+        notify = obj.bool("notify") ?: true,
+        mediaType = obj.str("media_type").orEmpty(),
+        mediaCategoryId = obj.str("media_category_id").orEmpty(),
+        mediaCategory = obj.str("media_category").orEmpty(),
+        monitorMode = obj.str("monitor_mode") ?: "fast",
+        overwriteMode = obj.str("overwrite_mode").orEmpty(),
+        downloadTypeFolder = obj.bool("download_type_folder") ?: false,
+        downloadCategoryFolder = obj.bool("download_category_folder") ?: false,
+        libraryTypeFolder = obj.bool("library_type_folder") ?: false,
+        libraryCategoryFolder = obj.bool("library_category_folder") ?: false,
+        rawJson = obj.toString(),
+    )
+
+    /** 只替换确认过的原始目录，写后允许服务端按稳定 ID 刷新路径。 */
+    suspend fun saveDirectory(item: DirectoryConfigDto, originalName: String?, owner: Any): Boolean = runCatching {
+        val name = item.name.trim()
+        require(name.isNotEmpty() && allowsMediaType(item.mediaType))
+        require(item.transferType !in setOf("link", "softlink", "reflink") || item.storage == item.libraryStorage)
+        val selected = if (item.mediaCategoryId.isNotBlank() || item.mediaCategory.isNotBlank()) {
+            requireNotNull(DirectoryCategory.resolve(directoryCategories(owner).getOrThrow(), item.mediaType,
+                item.mediaCategoryId, item.mediaCategory))
+        } else null
+        val existing = readAdminDirectories(owner).getOrThrow()
+        val current = existing.singleOrNull { it.name == originalName }
+        require(originalName == null || current != null)
+        val before = current?.let { json.parseToJsonElement(it.rawJson) as JsonObject }
+        val fields = before.orEmpty().toMutableMap()
+        fields["name"] = JsonPrimitive(name)
+        fields["priority"] = JsonPrimitive(item.priority)
+        fields["storage"] = JsonPrimitive(item.storage.ifBlank { "local" })
+        fields["download_path"] = JsonPrimitive(item.downloadPath.trim())
+        fields["library_storage"] = JsonPrimitive(item.libraryStorage.ifBlank { "local" })
+        fields["library_path"] = JsonPrimitive(item.libraryPath.trim())
+        fields["transfer_type"] = JsonPrimitive(item.transferType)
+        fields["monitor_type"] = JsonPrimitive(item.monitorType)
+        fields["monitor_mode"] = JsonPrimitive(item.monitorMode)
+        fields["overwrite_mode"] = JsonPrimitive(item.overwriteMode)
+        fields["media_type"] = JsonPrimitive(item.mediaType)
+        fields["media_category_id"] = selected?.let { JsonPrimitive(it.id) } ?: JsonNull
+        fields["media_category"] = selected?.let { JsonPrimitive(it.path) } ?: JsonNull
+        fields["download_type_folder"] = JsonPrimitive(item.downloadTypeFolder)
+        fields["download_category_folder"] = JsonPrimitive(item.downloadCategoryFolder)
+        fields["library_type_folder"] = JsonPrimitive(item.libraryTypeFolder)
+        fields["library_category_folder"] = JsonPrimitive(item.libraryCategoryFolder)
+        fields["renaming"] = JsonPrimitive(item.renaming)
+        fields["scraping"] = JsonPrimitive(item.scraping)
+        fields["notify"] = JsonPrimitive(item.notify)
+        val updated = JsonObject(fields)
+        if (before == updated) return@runCatching true
+        require(existing.none { it !== current && it.name.trim() == name })
+        if (current != null) require(before == json.parseToJsonElement(item.rawJson))
+        val next = existing.map { if (it === current) updated else json.parseToJsonElement(it.rawJson) }.toMutableList()
+        if (current == null) next.add(updated)
+        writeSystemValue(owner, listOf("setting", "Directories"), JsonArray(next))
+        val saved = readAdminDirectories(owner).getOrThrow().single { it.name == name }
+        val actual = json.parseToJsonElement(saved.rawJson) as JsonObject
+        fields.all { (key, value) -> if (key == "media_category" && selected != null) saved.mediaCategory == selected.path
+            else (actual[key] ?: JsonNull) == value }
+    }.getOrDefault(false)
+
+    /** 按确认时的记录删除，拒绝同名替换、失效账号及未生效的成功回执。 */
+    suspend fun deleteDirectory(target: DirectoryConfigDto, owner: Any): Boolean = runCatching {
+        val existing = readAdminDirectories(owner).getOrThrow()
+        val current = existing.single { it.name == target.name }
+        require(json.parseToJsonElement(current.rawJson) == json.parseToJsonElement(target.rawJson))
+        val remaining = existing.filterNot { it === current }.map { json.parseToJsonElement(it.rawJson) }
+        writeSystemValue(owner, listOf("setting", "Directories"), JsonArray(remaining))
+        readAdminDirectories(owner).getOrThrow().none { it.name == target.name }
+    }.getOrDefault(false)
 
     /** 读取普通用户可用的脱敏选项，不加载包含存储凭据的管理员设置。 */
     suspend fun fetchStorages(): List<StorageConfigDto> {
@@ -5485,6 +5784,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         target: String,
         action: String,
         params: Map<String, JsonElement> = emptyMap(),
+        expectedSettingsOwner: Any? = null,
     ): Result<StorageManageResultDto> = runCatching {
         val body = buildJsonObject {
             put("target", target)
@@ -5495,6 +5795,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             segments = listOf("storage", "manage"),
             method = "POST",
             body = body,
+            expectedSettingsOwner = expectedSettingsOwner,
         ).getOrThrow()
         if (resp.status !in 200..299) {
             val errObj = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
@@ -5504,7 +5805,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         val root = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
             ?: error("存储管理响应格式错误")
         StorageManageResultDto(
-            success = root.bool("success") ?: false,
+            success = root.strictBoolean("success") ?: false,
             message = root.str("message").orEmpty(),
             data = root["data"],
         )
@@ -5600,13 +5901,13 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     /** 解析共享连接摘要对象。 */
     private fun parseChannelConnectionInfo(obj: JsonObject): ChannelConnectionInfoDto =
         ChannelConnectionInfoDto(
-            id = obj.str("id").orEmpty(),
-            name = obj.str("name").orEmpty(),
-            provider = obj.str("provider").orEmpty(),
+            id = obj.text("id"),
+            name = obj.text("name"),
+            provider = obj.text("provider"),
             mode = obj.str("mode") ?: "standard",
-            identityNamespace = obj.str("identity_namespace").orEmpty(),
-            enabled = obj.bool("enabled") ?: true,
-            revision = obj.int("revision") ?: 1,
+            identityNamespace = obj.text("identity_namespace"),
+            enabled = obj.flag("enabled"),
+            revision = obj.integer("revision").also { require(it > 0) },
             credentialStatus = obj.str("credential_status") ?: "ready",
             inboundTokenConfigured = obj.bool("inbound_token_configured") ?: false,
             canRotateCredential = obj.bool("can_rotate_credential") ?: false,
@@ -5614,25 +5915,26 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
 
     /** 解析单条通知投递规则对象。 */
     private fun parseNotificationRule(obj: JsonObject): NotificationRuleDto {
-        val sendTimeObj = obj["send_time"].asObj()
-        val sendTime = if (sendTimeObj != null) {
-            val start = sendTimeObj.str("start")
-            val end = sendTimeObj.str("end")
-            if (!start.isNullOrBlank() && !end.isNullOrBlank()) NotificationSendTimeDto(start, end) else null
-        } else null
-        val audiences = obj["audiences"].asArr()?.mapNotNull { it.asPrim()?.content?.takeIf { s -> s != "null" } }
+        val sendTime = obj["send_time"]?.takeUnless { it == JsonNull }?.let { value ->
+            val window = value as JsonObject
+            val clock = Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
+            NotificationSendTimeDto(window.text("start"), window.text("end")).also {
+                require(clock.matches(it.start) && clock.matches(it.end))
+            }
+        }
+        val audiences = obj["audiences"]?.takeUnless { it == JsonNull }?.let { obj.strings("audiences") }
         return NotificationRuleDto(
             name = obj.str("name").orEmpty(),
             sendTime = sendTime,
-            messageTypes = obj["message_types"].asArr().orEmpty().mapNotNull { it.asPrim()?.content?.takeIf { s -> s != "null" } },
+            messageTypes = obj.strings("message_types"),
             enabled = obj.bool("enabled") ?: true,
             audience = obj.str("audience") ?: "any",
             audiences = audiences,
-            kind = obj.str("kind") ?: "bound",
+            kind = obj.text("kind"),
             target = obj.str("target"),
             threadId = obj.str("thread_id"),
             fallbackOnly = obj.bool("fallback_only") ?: false,
-            legacyUsernames = obj["legacy_usernames"].asArr().orEmpty().mapNotNull { it.asPrim()?.content?.takeIf { s -> s != "null" } },
+            legacyUsernames = if ("legacy_usernames" in obj) obj.strings("legacy_usernames") else emptyList(),
             ownerIdentity = obj.str("owner_identity"),
         )
     }
@@ -5640,43 +5942,41 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     /** 解析通知路由对象。 */
     private fun parseNotificationRoute(obj: JsonObject): NotificationRouteDto =
         NotificationRouteDto(
-            connectionId = obj.str("connection_id").orEmpty(),
-            identityNamespace = obj.str("identity_namespace").orEmpty(),
-            enabled = obj.bool("enabled") ?: true,
-            messageTypes = obj["message_types"].asArr().orEmpty().mapNotNull { it.asPrim()?.content?.takeIf { s -> s != "null" } },
-            rules = obj["rules"].asArr()?.mapNotNull { it.asObj()?.let(::parseNotificationRule) },
-            revision = obj.int("revision") ?: 1,
+            connectionId = obj.text("connection_id"),
+            identityNamespace = obj.text("identity_namespace"),
+            enabled = obj.flag("enabled"),
+            messageTypes = if ("message_types" in obj) obj.strings("message_types") else emptyList(),
+            rules = if (obj["rules"] == null || obj["rules"] == JsonNull) null else obj.rows("rules").map(::parseNotificationRule),
+            revision = obj.integer("revision").also { require(it > 0) },
         )
 
     /** 解析交互策略对象。 */
     private fun parseInteractionPolicy(obj: JsonObject): InteractionPolicyDto =
         InteractionPolicyDto(
-            connectionId = obj.str("connection_id").orEmpty(),
-            identityNamespace = obj.str("identity_namespace").orEmpty(),
-            enabled = obj.bool("enabled") ?: false,
-            platformOptions = obj["platform_options"].asObj()?.toMap().orEmpty(),
+            connectionId = obj.text("connection_id"),
+            identityNamespace = obj.text("identity_namespace"),
+            enabled = obj.flag("enabled"),
+            platformOptions = obj["platform_options"]?.let { (it as JsonObject).toMap() }.orEmpty(),
             admission = obj.str("admission") ?: "manual",
-            admissionRules = obj["admission_rules"].asArr().orEmpty().mapNotNull { el ->
-                val ro = el.asObj() ?: return@mapNotNull null
+            admissionRules = (if ("admission_rules" in obj) obj.rows("admission_rules") else emptyList()).map { ro ->
                 AdmissionRuleDto(
                     name = ro.str("name").orEmpty(),
-                    kind = ro.str("kind") ?: "user",
+                    kind = ro.text("kind"),
                     target = ro.str("target"),
                     enabled = ro.bool("enabled") ?: true,
-                    scopes = ro["scopes"].asArr().orEmpty().mapNotNull { it.asPrim()?.content?.takeIf { s -> s != "null" } },
+                    scopes = ro.strings("scopes").also { require(it.isNotEmpty()) },
                 )
             },
             autoDownload = obj.str("auto_download") ?: "off",
-            autoDownloadRules = obj["auto_download_rules"].asArr().orEmpty().mapNotNull { el ->
-                val ro = el.asObj() ?: return@mapNotNull null
+            autoDownloadRules = (if ("auto_download_rules" in obj) obj.rows("auto_download_rules") else emptyList()).map { ro ->
                 InteractionMatchDto(
                     name = ro.str("name").orEmpty(),
-                    kind = ro.str("kind") ?: "user",
+                    kind = ro.text("kind"),
                     target = ro.str("target"),
                     enabled = ro.bool("enabled") ?: true,
                 )
             },
-            revision = obj.int("revision") ?: 1,
+            revision = obj.integer("revision").also { require(it > 0) },
         )
 
     /** 解析平台表单能力对象。 */
@@ -5735,10 +6035,20 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         val resp = authedRequest(listOf("notification", "channels")).getOrThrow()
         val root = parseChannelApiEnvelope(resp, "读取通知渠道设置失败")
         val data = root["data"].asObj() ?: error("通知渠道设置为空")
+        require(root.flag("success"))
+        val connections = data.rows("connections").map(::parseChannelConnectionInfo)
+        val notifications = data.rows("notifications").map(::parseNotificationRoute)
+        val interactions = data.rows("interactions").map(::parseInteractionPolicy)
+        val owners = connections.associate { it.id to it.identityNamespace }
+        require(owners.size == connections.size)
+        require(notifications.distinctBy { it.connectionId }.size == notifications.size &&
+            notifications.all { owners[it.connectionId] == it.identityNamespace })
+        require(interactions.distinctBy { it.connectionId }.size == interactions.size &&
+            interactions.all { owners[it.connectionId] == it.identityNamespace })
         ChannelSettingsDto(
-            connections = data["connections"].asArr().orEmpty().mapNotNull { it.asObj()?.let(::parseChannelConnectionInfo) },
-            notifications = data["notifications"].asArr().orEmpty().mapNotNull { it.asObj()?.let(::parseNotificationRoute) },
-            interactions = data["interactions"].asArr().orEmpty().mapNotNull { it.asObj()?.let(::parseInteractionPolicy) },
+            connections = connections,
+            notifications = notifications,
+            interactions = interactions,
             notificationTargetKinds = data["notification_target_kinds"].asObj()?.mapValues { (_, v) ->
                 v.asArr().orEmpty().mapNotNull { it.asPrim()?.content }
             }.orEmpty(),
@@ -5798,14 +6108,16 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     }
 
     /** 读取共享连接的可编辑表单字段与当前版本（`GET /api/v1/notification/channels/{id}/connection`）。 */
-    suspend fun fetchChannelConnectionForm(connectionId: String): Result<ChannelConnectionFormDto> = runCatching {
-        val resp = authedRequest(listOf("notification", "channels", connectionId, "connection")).getOrThrow()
+    suspend fun fetchChannelConnectionForm(connectionId: String, owner: Any = captureGlobalSearchSession()): Result<ChannelConnectionFormDto> = runCatching {
+        val resp = authedRequest(listOf("notification", "channels", connectionId, "connection"), expectedSettingsOwner = owner).getOrThrow()
+        require(canConfigureSystem(owner))
         val root = parseChannelApiEnvelope(resp, "读取连接表单失败")
         val data = root["data"].asObj() ?: error("连接表单为空")
+        require(root.flag("success"))
         ChannelConnectionFormDto(
-            revision = data.int("revision") ?: 1,
-            values = data["values"].asObj()?.toMap().orEmpty(),
-            editableFields = data["editable_fields"].asArr().orEmpty().mapNotNull { it.asPrim()?.content },
+            revision = data.integer("revision").also { require(it > 0) },
+            values = (data.getValue("values") as JsonObject).toMap(),
+            editableFields = data.strings("editable_fields"),
         )
     }
 
@@ -5817,7 +6129,10 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         expectedRevision: Int,
         providerConfig: Map<String, JsonElement>? = null,
         inboundToken: String? = null,
+        owner: Any = captureGlobalSearchSession(),
+        identity: String? = null,
     ): Result<ChannelConnectionInfoDto> = runCatching {
+        require(canConfigureSystem(owner) && expectedRevision > 0)
         val body = buildJsonObject {
             put("name", name.trim())
             put("enabled", enabled)
@@ -5827,11 +6142,14 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         }.toString()
         val resp = authedRequest(
             segments = listOf("notification", "channels", connectionId, "connection"),
-            method = "PUT",
+            method = "PUT", expectedSettingsOwner = owner,
             body = body,
         ).getOrThrow()
         val root = parseChannelApiEnvelope(resp, "更新渠道连接失败")
         val data = root["data"].asObj() ?: error("更新连接返回数据为空")
+        require(canConfigureSystem(owner) && root.flag("success"))
+        require(data.text("id") == connectionId && data.integer("revision") >= expectedRevision)
+        require(identity == null || data.text("identity_namespace") == identity)
         parseChannelConnectionInfo(data)
     }
 
@@ -5840,23 +6158,29 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         connectionId: String,
         secret: String,
         expectedRevision: Int,
+        owner: Any = captureGlobalSearchSession(),
+        identity: String? = null,
     ): Result<ChannelConnectionInfoDto> = runCatching {
+        require(canConfigureSystem(owner) && expectedRevision > 0)
         val body = buildJsonObject {
             put("secret", secret.trim())
             put("expected_revision", expectedRevision)
         }.toString()
         val resp = authedRequest(
             segments = listOf("notification", "channels", connectionId, "credential"),
-            method = "PUT",
+            method = "PUT", expectedSettingsOwner = owner,
             body = body,
         ).getOrThrow()
         val root = parseChannelApiEnvelope(resp, "轮换连接凭据失败", allowFalseSuccess = true)
-        val data = root["data"].asObj()
+        val data = root["data"].asObj() ?: error("轮换凭据返回数据为空")
         if (root["success"] == JsonPrimitive(false)) {
             val msg = root.str("message")?.takeIf { it.isNotBlank() } ?: "平台身份待核验，连接已暂停"
             error(msg)
         }
-        parseChannelConnectionInfo(data ?: error("轮换凭据返回数据为空"))
+        require(canConfigureSystem(owner) && root.flag("success"))
+        require(data.text("id") == connectionId && data.integer("revision") >= expectedRevision)
+        require(identity == null || data.text("identity_namespace") == identity)
+        parseChannelConnectionInfo(data)
     }
 
     /** 读取共享连接删除前的成员与任务关联计数（`GET /api/v1/notification/channels/{id}/references`）。 */
@@ -5899,7 +6223,10 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         expectedRevision: Int,
         messageTypes: List<String>? = null,
         rules: List<NotificationRuleDto>? = null,
+        owner: Any = captureGlobalSearchSession(),
+        identity: String? = null,
     ): Result<NotificationRouteDto> = runCatching {
+        require(canConfigureSystem(owner) && expectedRevision > 0)
         val body = buildJsonObject {
             put("enabled", enabled)
             if (rules != null) {
@@ -5911,11 +6238,14 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         }.toString()
         val resp = authedRequest(
             segments = listOf("notification", "channels", connectionId, "notification"),
-            method = "PUT",
+            method = "PUT", expectedSettingsOwner = owner,
             body = body,
         ).getOrThrow()
         val root = parseChannelApiEnvelope(resp, "保存通知路由失败")
         val data = root["data"].asObj() ?: error("保存通知路由返回数据为空")
+        require(canConfigureSystem(owner) && root.flag("success"))
+        require(data.text("connection_id") == connectionId && data.integer("revision") >= expectedRevision)
+        require(identity == null || data.text("identity_namespace") == identity)
         parseNotificationRoute(data)
     }
 
@@ -5929,7 +6259,10 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         admissionRules: List<AdmissionRuleDto>? = null,
         autoDownload: String? = null,
         autoDownloadRules: List<InteractionMatchDto>? = null,
+        owner: Any = captureGlobalSearchSession(),
+        identity: String? = null,
     ): Result<InteractionPolicyDto> = runCatching {
+        require(canConfigureSystem(owner) && expectedRevision > 0)
         val body = buildJsonObject {
             put("enabled", enabled)
             if (platformOptions != null) put("platform_options", JsonObject(platformOptions))
@@ -5972,11 +6305,14 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         }.toString()
         val resp = authedRequest(
             segments = listOf("notification", "channels", connectionId, "interaction"),
-            method = "PUT",
+            method = "PUT", expectedSettingsOwner = owner,
             body = body,
         ).getOrThrow()
         val root = parseChannelApiEnvelope(resp, "保存机器人交互策略失败")
         val data = root["data"].asObj() ?: error("保存交互策略返回数据为空")
+        require(canConfigureSystem(owner) && root.flag("success"))
+        require(data.text("connection_id") == connectionId && data.integer("revision") >= expectedRevision)
+        require(identity == null || data.text("identity_namespace") == identity)
         parseInteractionPolicy(data)
     }
 
@@ -6030,68 +6366,82 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     }
 
     /** 轮换 AppPush 实例发送凭据（`POST /api/v1/notification/app/instance`）。 */
-    suspend fun rotateAppPushInstance(source: String): Result<String> = runCatching {
+    suspend fun rotateAppPushInstance(source: String, owner: Any = captureGlobalSearchSession()): Result<String> = runCatching {
+        require(canConfigureSystem(owner))
         val body = buildJsonObject { put("source", source) }.toString()
         val resp = authedRequest(
             segments = listOf("notification", "app", "instance"),
-            method = "POST",
+            method = "POST", expectedSettingsOwner = owner,
             body = body,
         ).getOrThrow()
         val root = parseChannelApiEnvelope(resp, "轮换 AppPush 实例凭据失败")
+        require(canConfigureSystem(owner) && root.flag("success"))
         root.str("message")?.takeIf { it.isNotBlank() } ?: "AppPush 实例凭据已轮换"
     }
 
-    /** 读取全局通知消息开关（`GET /api/v1/system/setting/NotificationSwitchs`），自动补齐 9 类默认消息类型。 */
-    suspend fun fetchNotificationSwitches(): Result<List<NotificationSwitchConfigDto>> = runCatching {
-        val value = fetchEditableSettingValue("NotificationSwitchs").getOrThrow()
-        val saved = if (value == JsonNull) emptyList() else value.asArr().orEmpty().mapNotNull { el ->
-            val obj = el.asObj() ?: return@mapNotNull null
-            val type = obj.str("type")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            NotificationSwitchConfigDto(
-                type = type,
-                action = obj.str("action") ?: "admin",
-                missingUser = obj.str("missing_user") ?: "admin",
-            )
+    /** 使用打开设置时捕获的管理员身份提交，拒绝失败信封和跨实例结果。 */
+    private suspend fun writeNoticeSetting(key: String, body: JsonElement, owner: Any): Boolean {
+        require(canConfigureSystem(owner))
+        val reply = authedRequest(listOf("system", "setting", key), method = "POST", body = body.toString(),
+            expectedSettingsOwner = owner).getOrThrow()
+        return canConfigureSystem(owner) && reply.status in 200..299 &&
+            json.parseToJsonElement(reply.body).asObj()?.strictBoolean("success") == true
+    }
+
+    /** 仅显式未设置时使用默认值，拒绝重复类型及错误的配置格式。 */
+    suspend fun fetchNotificationSwitches(owner: Any = captureGlobalSearchSession()): Result<List<NotificationSwitchConfigDto>> = runCatching {
+        val value = systemObject(owner, "setting", "NotificationSwitchs").getValue("value")
+        val saved = if (value == JsonNull) emptyList() else (value as JsonArray).map { element ->
+            val row = element as JsonObject
+            val scope = if ("action" in row) row.optionalText("action").ifEmpty { "admin" } else "all"
+            val missing = if ("missing_user" in row) row.text("missing_user") else "admin"
+            require(missing in listOf("admin", "skip"))
+            NotificationSwitchConfigDto(row.text("type"), scope, missing)
         }
-        if (saved.isEmpty()) return@runCatching DEFAULT_NOTIFICATION_SWITCHES
-        val result = saved.toMutableList()
-        DEFAULT_NOTIFICATION_SWITCHES.forEach { def ->
-            if (result.none { it.type == def.type }) result.add(def)
+        val types = saved.map { it.type }.toSet()
+        require(types.size == saved.size)
+        saved + DEFAULT_NOTIFICATION_SWITCHES.filterNot { it.type in types }
+    }
+
+    /** 消息范围独立提交，旧服务遗留值未被编辑时原样保留。 */
+    suspend fun saveNotificationSwitches(items: List<NotificationSwitchConfigDto>, owner: Any = captureGlobalSearchSession()): Result<Boolean> = runCatching {
+        require(items.isNotEmpty() && items.distinctBy { it.type }.size == items.size)
+        val payload = JsonArray(items.map { item ->
+            require(item.type.isNotBlank() && item.missingUser in listOf("admin", "skip"))
+            buildJsonObject {
+                put("type", item.type)
+                put("action", item.action)
+                put("missing_user", item.missingUser)
+            }
+        })
+        writeNoticeSetting("NotificationSwitchs", payload, owner)
+    }
+
+    /** 时段允许跨午夜。空列表对应全天，拒绝不完整的列表，保留秒值和顺序。 */
+    suspend fun fetchNotificationSchedule(owner: Any): Result<List<NotificationTimeConfigDto>> = runCatching {
+        val value = systemObject(owner, "setting", "NotificationSendTime").getValue("value")
+        val windows = when (value) {
+            JsonNull -> emptyList()
+            is JsonArray -> value.toList()
+            else -> listOf(value)
         }
-        result
+        windows.map { raw ->
+            val row = raw as JsonObject
+            NotificationTimeConfigDto(row.text("start"), row.text("end")).also { require(it.validNoticeTime()) }
+        }.ifEmpty { listOf(NotificationTimeConfigDto()) }
     }
 
-    /** 保存全局通知消息开关（`POST /api/v1/system/setting/NotificationSwitchs`）。 */
-    suspend fun saveNotificationSwitches(items: List<NotificationSwitchConfigDto>): Result<Boolean> = runCatching {
-        val payload = JsonArray(
-            items.map { item ->
-                buildJsonObject {
-                    put("type", item.type)
-                    put("action", item.action)
-                    put("missing_user", item.missingUser)
-                }
-            },
-        ).toString()
-        saveSettingValue("NotificationSwitchs", payload)
-    }
-
-    /** 读取全局通知发送时间段（`GET /api/v1/system/setting/NotificationSendTime`）。 */
-    suspend fun fetchNotificationTime(): Result<NotificationTimeConfigDto> = runCatching {
-        val value = fetchEditableSettingValue("NotificationSendTime").getOrThrow()
-        val obj = value.asObj()
-        NotificationTimeConfigDto(
-            start = obj?.str("start")?.takeIf { it.isNotBlank() } ?: "00:00",
-            end = obj?.str("end")?.takeIf { it.isNotBlank() } ?: "23:59",
-        )
-    }
-
-    /** 保存全局通知发送时间段（`POST /api/v1/system/setting/NotificationSendTime`）。 */
-    suspend fun saveNotificationTime(time: NotificationTimeConfigDto): Result<Boolean> = runCatching {
-        val payload = buildJsonObject {
-            put("start", time.start.trim())
-            put("end", time.end.trim())
-        }.toString()
-        saveSettingValue("NotificationSendTime", payload)
+    /** 单时段保留旧对象格式，多时段按原顺序提交。 */
+    suspend fun saveNotificationSchedule(windows: List<NotificationTimeConfigDto>, owner: Any): Result<Boolean> = runCatching {
+        require(windows.isNotEmpty())
+        val payload = windows.map { time ->
+            require(time.validNoticeTime())
+            buildJsonObject {
+                put("start", time.start.trim())
+                put("end", time.end.trim())
+            }
+        }
+        writeNoticeSetting("NotificationSendTime", payload.singleOrNull() ?: JsonArray(payload), owner)
     }
 
     // ==================== 渠道授权（`/api/v1/authorization` 5 分钟绑定码 + 审批/解绑/创建/批量管理） ====================

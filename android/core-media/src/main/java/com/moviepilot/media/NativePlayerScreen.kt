@@ -165,6 +165,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -253,6 +254,8 @@ import com.moviepilot.media.playinfo.PlaybackBadgeStyle
 import com.moviepilot.media.playinfo.PlaybackCodecSplash
 import com.moviepilot.media.playinfo.PlaybackInfoOverlay
 import com.moviepilot.media.playinfo.applyingSections
+import com.moviepilot.media.playinfo.forPlaybackInfo
+import com.moviepilot.media.playinfo.playbackSplashAllowed
 import com.moviepilot.media.playinfo.rememberPlaybackInfoSnapshot
 import com.moviepilot.media.playinfo.splashAccent
 import com.moviepilot.media.playinfo.splashAlignment
@@ -437,6 +440,7 @@ fun formatDurationMs(ms: Long): String {
 
 /** 格式化媒体服务器播放方式描述（供右上角弹出菜单与内核面板展示，不占用顶部标题空间）。 */
 private fun formatPlaybackRouteSummary(routeKind: String): String? = when (routeKind) {
+    "emby_hls" -> "Emby 转码 · HLS"
     "server_lan" -> "直流播放 · 局域网直连"
     "server_wan" -> "直流播放 · 外网直连"
     "strm_direct" -> "直流播放 · STRM 直链"
@@ -928,7 +932,29 @@ private class PlayerSessionState(
     var embeddedAudioMeta by mutableStateOf<ResolvedEmbeddedAudioMetadata?>(null)
     val activeStreamRouteRef: AtomicReference<Pair<String, Map<String, String>>> =
         AtomicReference(request.url to request.streamHeaders)
+    /** 同一媒体切换画质和线路时也要失效上一条流的统计与计时。 */
+    var playbackInfoGeneration by mutableIntStateOf(0)
+
+    /** 等待新片源就绪后再采集真实的分辨率和解码信息。 */
+    fun invalidatePlaybackInfo() {
+        playbackInfoGeneration++
+        videoReadyForControls = false
+        decodedSize = ""
+    }
+
     var currentRouteKind by mutableStateOf(request.activeRouteKind)
+    var embyQuality by mutableStateOf(EmbyQuality.ORIGINAL)
+    var decodedSize by mutableStateOf("")
+    var qualityError by mutableStateOf("")
+    var qualitySwitchJob: Job? = null
+    var directUrl = request.url
+    var directHeaders = request.streamHeaders
+    var encodingUsed = false
+    var refreshedTracker: PlaybackSyncSessionTracker? = null
+    val supportsEmbyQuality = request.serverType.equals("emby", true) && !request.isAudio &&
+        !request.isBlurayDisc && request.activeRouteKind in setOf("server_lan", "server_wan") &&
+        request.streamHeaders.any { it.key.equals("X-Emby-Token", true) && it.value.isNotBlank() } &&
+        embyQualityUrl(request.url, EmbyQuality.HD, "") != null
     var activeEngineKind by mutableStateOf(
         if (ownsPlayer && !request.isAudio) {
             ResolvedAndroidEngine.fromId(primaryEngineId)
@@ -1153,14 +1179,114 @@ private class PlayerRuntimeController(
         )
     }
 
+    /** HLS 分片由原生内核同源鉴权，换流沿用当前进度与外挂字幕。 */
+    fun changeEmbyQuality(quality: EmbyQuality) {
+        if (!session.supportsEmbyQuality || quality == session.embyQuality) return
+        if (session.qualitySwitchJob?.isActive == true) return
+        val repo = repository ?: return
+        val deviceId = repo.playbackProgressReporter.clientId
+        val refresh = quality != EmbyQuality.ORIGINAL && session.encodingUsed
+        val oldRoute = session.activeStreamRouteRef.get()
+        val stop = stopEmbyEncodingRequest(oldRoute.first)
+        val player = exoPlayer
+        if (refresh || stop != null) {
+            session.qualityError = ""
+            ui.hudMessage = "正在切换至 ${quality.label}"
+            session.qualitySwitchJob = playerScope.launch {
+                val position: Long
+                if (refresh) {
+                    val manifest = withTimeoutOrNull(12000L) {
+                        repo.fetchVideoStreamInfo(request.itemId, request.server, request.mediaSourceId.ifBlank { null })
+                    }
+                    val route = manifest?.playbackRoutes?.firstOrNull { candidate ->
+                        candidate.kind == request.activeRouteKind && freshEmbyRoute(session.directUrl, candidate.url) &&
+                            candidate.headers.any { it.key.equals("X-Emby-Token", true) && it.value.isNotBlank() }
+                    }
+                    val id = manifest?.playSessionId
+                    if (route == null || id.isNullOrBlank() || id == (session.refreshedTracker ?: videoSyncTracker).playSessionId) {
+                        session.qualityError = "未获取到新的 Emby 播放会话，保留当前画质"
+                        ui.hudMessage = session.qualityError
+                        return@launch
+                    }
+                    if (session.activeStreamRouteRef.get() !== oldRoute) return@launch
+                    position = activeCurrentPositionMs().coerceAtLeast(0L)
+                    val oldDuration = activeDurationMs()
+                    player?.stop()
+                    dispatchVideoSync("stop", posOverrideMs = position, durOverrideMs = oldDuration, pausedOverride = true)
+                    session.directUrl = route.url
+                    session.directHeaders = route.headers
+                    session.refreshedTracker = PlaybackSyncSessionTracker(id)
+                    hasEmittedVideoStart = false
+                } else {
+                    position = activeCurrentPositionMs().coerceAtLeast(0L)
+                    player?.stop()
+                }
+                val url = embyQualityUrl(session.directUrl, quality, deviceId) ?: return@launch
+                val status = if (stop == null) 204 else withContext(Dispatchers.IO) {
+                    try {
+                        val client = PlaybackHttpDataSource.createOkHttpClient(
+                            originUrl = "",
+                            headers = emptyMap(),
+                            allowSelfSignedTls = request.allowSelfSignedTls ||
+                                runCatching { NativeSecretStore(context).allowSelfSignedTls }.getOrDefault(false),
+                            streamUrl = oldRoute.first,
+                            streamHeaders = oldRoute.second,
+                        ).newBuilder().followRedirects(false).retryOnConnectionFailure(false)
+                            .callTimeout(5, java.util.concurrent.TimeUnit.SECONDS).build()
+                        client.newCall(stop).execute().use { it.code }
+                    } catch (_: java.io.IOException) {
+                        0
+                    }
+                }
+                applyEmbyQuality(quality, url, position)
+                if (status !in 200..299 && status != 404 && quality != EmbyQuality.ORIGINAL) {
+                    val reason = if (status == 0) "网络异常" else "HTTP $status"
+                    session.qualityError = "旧转码清理未确认 · $reason"
+                }
+            }
+            return
+        }
+        val url = embyQualityUrl(session.directUrl, quality, deviceId) ?: return
+        applyEmbyQuality(quality, url, activeCurrentPositionMs().coerceAtLeast(0L))
+    }
+
+    /** 切换画质并使旧流的数据失效。 */
+    private fun applyEmbyQuality(quality: EmbyQuality, url: String, position: Long) {
+        session.embyQuality = quality
+        session.invalidatePlaybackInfo()
+        if (quality != EmbyQuality.ORIGINAL) {
+            session.qualityError = ""
+            session.encodingUsed = true
+        }
+        session.activeStreamRouteRef.set(url to session.directHeaders)
+        session.currentRouteKind = if (quality == EmbyQuality.ORIGINAL) request.activeRouteKind else "emby_hls"
+        session.playbackLoadFailed = false
+        if (isMpvActive) {
+            switchVideoEngine(ResolvedAndroidEngine.NATIVE, "已切换原生内核播放转码流")
+        } else {
+            exoPlayer?.let { player ->
+                val item = player.currentMediaItem?.buildUpon() ?: MediaItem.Builder()
+                player.setMediaItem(item.setUri(Uri.parse(url)).build(), position)
+                player.prepare()
+            }
+            ui.hudMessage = "画质 · ${quality.label}"
+        }
+    }
+
     /** 播放器内一键热切换内核：保留当前进度与 `play_session_id`，绝不向媒体服务器发送 `stopped`。 */
     fun switchVideoEngine(target: ResolvedAndroidEngine, reasonNotice: String? = null) {
         // 蓝光导航固定 mpv，禁止内核热切换，避免盘内字幕/菜单失效。
         if (!ownsPlayer || request.isAudio || request.isBlurayDisc || target == session.activeEngineKind) return
+        if (target == ResolvedAndroidEngine.ENHANCED) session.qualitySwitchJob?.cancel()
+        if (target == ResolvedAndroidEngine.ENHANCED && session.embyQuality != EmbyQuality.ORIGINAL) {
+            session.embyQuality = EmbyQuality.ORIGINAL
+            session.currentRouteKind = request.activeRouteKind
+            session.activeStreamRouteRef.set(session.directUrl to session.directHeaders)
+        }
         session.engineCarryPositionMs = activeCurrentPositionMs().coerceAtLeast(0L)
         session.suppressStopForEngineSwitchRef.set(true)
         session.playbackLoadFailed = false
-        session.videoReadyForControls = false
+        session.invalidatePlaybackInfo()
         // 中途切换时重新构建回退队列，避免沿用开局已消费的路由快照。
         session.mpvFallbackRoutes = buildFallbackRoutesDeque(request)
         session.engineJustSwitched = true
@@ -1242,7 +1368,8 @@ private class PlayerRuntimeController(
         val paused = pausedOverride ?: !activeIsPlaying()
         val audioIdx = resolveSelectedAudioIndex()
         val subIdx = resolveSelectedSubtitleIndex()
-        val decision = videoSyncTracker.step(
+        val tracker = session.refreshedTracker ?: videoSyncTracker
+        val decision = tracker.step(
             trigger = trigger,
             positionMs = pos,
             durationMs = dur.takeIf { it > 0L },
@@ -1261,7 +1388,8 @@ private class PlayerRuntimeController(
                 server = request.server,
                 mediaSourceId = request.mediaSourceId.ifBlank { null },
                 decision = decision,
-                playSessionId = request.playSessionId,
+                playSessionId = tracker.playSessionId.ifBlank { null },
+                playMethod = if (session.embyQuality == EmbyQuality.ORIGINAL) "DirectPlay" else "Transcode",
                 durationMs = dur.takeIf { it > 0L },
                 audioStreamIndex = audioIdx,
                 subtitleStreamIndex = subIdx,
@@ -2125,7 +2253,8 @@ fun NativeMediaPlayerOverlay(
         } else {
             val built = sharedPlayer ?: buildConfiguredExoPlayer(
                 context = context,
-                request = request,
+                request = if (!session.encodingUsed) request else
+                    request.copy(url = session.activeStreamRouteRef.get().first, streamHeaders = session.directHeaders),
                 resumePositionOverrideMs = session.engineCarryPositionMs,
                 activeStreamProvider = { session.activeStreamRouteRef.get() },
                 prefetchedSubtitles = session.prefetchedSubtitles.toMap(),
@@ -2430,6 +2559,7 @@ private fun PlayerMpvEngineEffect(controller: PlayerRuntimeController) {
                 session.engineJustSwitched = false
             },
             onVideoSizeChanged = { w, h ->
+                if (w > 0 && h > 0) session.decodedSize = "$w × $h"
                 ui.videoAspectRatio = PlaybackPipBridge.computeClampedPipAspectRatio(w, h)
             },
             onTracksUpdated = { audio, subs ->
@@ -2462,6 +2592,7 @@ private fun PlayerMpvEngineEffect(controller: PlayerRuntimeController) {
                     while (session.mpvFallbackRoutes.isNotEmpty()) {
                         val nextRoute = session.mpvFallbackRoutes.removeFirst()
                         if (nextRoute.url.isBlank() || nextRoute.url == failedUrl) continue
+                        session.invalidatePlaybackInfo()
                         session.currentRouteKind = nextRoute.kind
                         session.mpvEngineHolder?.reloadWithRoute(nextRoute.url, nextRoute.headers)
                         return@MpvPlaybackEngine
@@ -2533,6 +2664,7 @@ private fun PlayerExoEngineEffect(controller: PlayerRuntimeController) {
         }
         onDispose {
             ep.removeListener(listener)
+            session.qualitySwitchJob?.cancel()
             nightModeEffect.release()
             if (controller.ownsPlayer) {
                 val isEngineSwitch = session.suppressStopForEngineSwitchRef.compareAndSet(true, false)
@@ -2588,6 +2720,17 @@ private fun createExoOverlayListener(
         }
 
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            if (session.embyQuality != EmbyQuality.ORIGINAL) {
+                val failedHeight = session.embyQuality.height
+                session.qualitySwitchJob?.cancel()
+                controller.changeEmbyQuality(EmbyQuality.ORIGINAL)
+                val httpError = generateSequence<Throwable>(error) { it.cause }
+                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+                val reason = httpError?.let { "HTTP ${it.responseCode}" } ?: error.errorCodeName
+                session.qualityError = "${failedHeight}p 加载失败，已切回原画 · $reason"
+                ui.hudMessage = session.qualityError
+                return
+            }
             val currentPositionMs = ep.currentPosition.coerceAtLeast(0L)
             android.util.Log.i(
                 "PlayerEngine",
@@ -2625,6 +2768,7 @@ private fun createExoOverlayListener(
             while (fallbackQueue.isNotEmpty()) {
                 val nextRoute = fallbackQueue.removeFirst()
                 if (nextRoute.url.isBlank() || nextRoute.url == failedUrl) continue
+                session.invalidatePlaybackInfo()
                 session.activeStreamRouteRef.set(nextRoute.url to nextRoute.headers)
                 session.currentRouteKind = nextRoute.kind
                 val curMeta = ep.currentMediaItem?.mediaMetadata ?: MediaMetadata.EMPTY
@@ -2692,6 +2836,7 @@ private fun createExoOverlayListener(
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width > 0 && videoSize.height > 0) {
+                session.decodedSize = "${videoSize.width} × ${videoSize.height}"
                 ui.videoAspectRatio = PlaybackPipBridge.computeClampedPipAspectRatio(videoSize.width, videoSize.height)
             }
         }
@@ -2713,6 +2858,8 @@ private fun createExoOverlayListener(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_READY && controller.ownsPlayer && !request.isAudio) {
+                val size = ep.videoSize
+                if (size.width > 0 && size.height > 0) session.decodedSize = "${size.width} × ${size.height}"
                 session.videoReadyForControls = true
                 session.playbackLoadFailed = false
                 session.engineJustSwitched = false
@@ -5090,34 +5237,37 @@ private fun NativeVideoPlayerStage(
                 .padding(end = 16.dp),
         )
         val playbackPrefs = controller.playbackPrefs
-        var codecSplashVisible by remember(request.url) { mutableStateOf(false) }
-        LaunchedEffect(
-            request.url,
-            request.isAudio,
-            request.blurayMenuMode,
-            playbackPrefs.infoSplashEnabled,
-            playbackPrefs.infoSplashSeconds,
-        ) {
+        val enabledInfoSections = remember(playbackPrefs.infoSections) {
+            playbackPrefs.infoSections.split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        }
+        val sourceGeneration = session.playbackInfoGeneration
+        val splashAllowed = playbackSplashAllowed(
+            request, playbackPrefs.infoSplashEnabled, playbackPrefs.infoBadgeStyle, enabledInfoSections,
+        )
+        var codecSplashVisible by remember(session, sourceGeneration) { mutableStateOf(false) }
+        LaunchedEffect(session, sourceGeneration, splashAllowed, playbackPrefs.infoSplashSeconds) {
             codecSplashVisible = false
-            if (request.isAudio || request.blurayMenuMode || !playbackPrefs.infoSplashEnabled) {
-                return@LaunchedEffect
-            }
+            if (!splashAllowed) return@LaunchedEffect
+            snapshotFlow { session.videoReadyForControls && controller.isPlaying && !session.playbackLoadFailed }
+                .first { it }
             delay(1_000L)
+            if (session.playbackLoadFailed || !session.videoReadyForControls) return@LaunchedEffect
             codecSplashVisible = true
             delay(playbackPrefs.infoSplashSeconds * 1_000L)
             codecSplashVisible = false
         }
+        val infoRequest = remember(request, session.currentRouteKind, sourceGeneration) {
+            request.forPlaybackInfo(session.currentRouteKind)
+        }
         val playbackInfoSnapshot = rememberPlaybackInfoSnapshot(
-            request = request,
+            request = infoRequest,
             exoPlayer = controller.exoPlayer,
             mpvEngine = session.mpvEngineHolder,
             isMpvActive = controller.isMpvActive,
-            visible = ui.showPlaybackInfo || codecSplashVisible,
+            visible = session.videoReadyForControls && !session.playbackLoadFailed && (ui.showPlaybackInfo || codecSplashVisible),
             refreshKey = ui.tracksVersion,
+            sourceGeneration = sourceGeneration,
         )
-        val enabledInfoSections = remember(playbackPrefs.infoSections) {
-            playbackPrefs.infoSections.split(',').map { it.trim() }.filter { it.isNotBlank() }.toSet()
-        }
         val visibleInfoSnapshot = remember(playbackInfoSnapshot, enabledInfoSections) {
             playbackInfoSnapshot.applyingSections(enabledInfoSections)
         }
@@ -5729,12 +5879,38 @@ private fun VideoTopBarOverlay(
                 VideoIconButton(Icons.Rounded.Cast, "投屏", { ui.bumpInteraction(); ui.showCastSheet = true })
             }
             Box {
+                var pickingQuality by remember(request.url) { mutableStateOf(false) }
                 VideoIconButton(Icons.Rounded.MoreHoriz, "更多播放选项", {
+                    pickingQuality = false
                     ui.bumpInteraction(); ui.showTopMoreMenu = true
                 })
                 DropdownMenu(expanded = ui.showTopMoreMenu, onDismissRequest = {
                     ui.showTopMoreMenu = false; ui.bumpInteraction()
                 }) {
+                    if (pickingQuality) {
+                        EmbyQuality.entries.forEach { quality ->
+                            DropdownMenuItem(text = {
+                                Text(if (quality == session.embyQuality) "✓ ${quality.label}" else quality.label)
+                            }, onClick = {
+                                ui.showTopMoreMenu = false
+                                ui.bumpInteraction()
+                                controller.changeEmbyQuality(quality)
+                            })
+                        }
+                        return@DropdownMenu
+                    }
+                    if (controller.ownsPlayer && controller.repository != null && session.supportsEmbyQuality &&
+                        session.currentRouteKind in setOf(request.activeRouteKind, "emby_hls")) {
+                        VideoMoreItem("Emby 画质 · ${session.embyQuality.label}", Icons.Rounded.Tune) {
+                            pickingQuality = true
+                            ui.bumpInteraction()
+                        }
+                        DropdownMenuItem(text = { Text("实际解码 · ${session.decodedSize.ifEmpty { "等待画面" }}") },
+                            enabled = false, onClick = {})
+                        if (session.qualityError.isNotEmpty()) {
+                            DropdownMenuItem(text = { Text(session.qualityError) }, enabled = false, onClick = {})
+                        }
+                    }
                     if (!isLandscape && !request.blurayMenuMode && !menuOverlayVisible) {
                         if (pipSupported) {
                             VideoMoreItem("小窗播放", Icons.Rounded.PictureInPictureAlt) {
