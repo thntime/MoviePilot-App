@@ -1853,29 +1853,49 @@
       ]
     },
     "device_saveMediaResult": {
-      "type": "object",
-      "properties": {
-        "saved": {
-          "const": true
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "saved": {
+              "const": true
+            },
+            "mimeType": {
+              "type": "string",
+              "minLength": 1
+            },
+            "destination": {
+              "enum": [
+                "photos",
+                "documents",
+                "downloads"
+              ]
+            }
+          },
+          "required": [
+            "saved",
+            "mimeType",
+            "destination"
+          ],
+          "additionalProperties": false
         },
-        "mimeType": {
-          "type": "string",
-          "minLength": 1
-        },
-        "destination": {
-          "enum": [
-            "photos",
-            "documents",
-            "downloads"
-          ]
+        {
+          "type": "object",
+          "properties": {
+            "saved": {
+              "const": false
+            },
+            "cancelled": {
+              "const": true
+            }
+          },
+          "required": [
+            "saved",
+            "cancelled"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "saved",
-        "mimeType",
-        "destination"
-      ],
-      "additionalProperties": false
+      ]
     },
     "device_scanCodeRequest": {
       "type": "object",
@@ -2208,6 +2228,11 @@
         "startPositionMs": {
           "type": "number",
           "minimum": 0
+        },
+        "durationMs": {
+          "type": "number",
+          "minimum": 0,
+          "description": "可选整曲时长，用于识别网络音频提前结束。0 表示未知。"
         },
         "spectrum": {
           "$ref": "#/$defs/SpectrumOptions"

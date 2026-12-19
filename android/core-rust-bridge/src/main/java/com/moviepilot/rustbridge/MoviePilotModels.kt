@@ -78,6 +78,26 @@ data class MediaCardItem(
         get() = played == true && (unplayedEpisodeCount ?: 0) == 0
 }
 
+/** 社区分享的服务端标识与用于原生展示和复用的媒体信息。 */
+data class SubscribeCommunityShare(val id: String, val card: MediaCardItem)
+
+/** 热门推荐使用服务端排序枚举，界面标签不参与请求。 */
+enum class PopularSubscriptionSort(val value: String, val label: String) {
+    COUNT("count", "热度"),
+    TIME("time", "最新"),
+    RATING("rating", "评分"),
+}
+
+/** 同一电影或剧集分区发给服务端的热门推荐筛选。 */
+data class PopularSubscriptionFilters(
+    val sort: PopularSubscriptionSort = PopularSubscriptionSort.COUNT,
+    val genreId: Int? = null,
+    val minRating: Int = 0,
+)
+
+/** 热门推荐的一页结果，是否继续由服务端原始页决定。 */
+data class PopularSubscriptionPage(val items: List<MediaCardItem>, val hasMore: Boolean)
+
 /** 媒体服务器继续观看条目。 */
 @Serializable
 data class ContinueWatchingItem(
@@ -888,28 +908,30 @@ sealed interface AgentPetSelection {
     data class Plugin(val pluginId: String, val key: String) : AgentPetSelection
 }
 
-/** 手动整理预览条目与目标路径/历史匹配提示。 */
+/** 手动整理预览中的文件、路径和单条结果。 */
 @Serializable
 data class ManualTransferPreviewItemDto(
     val src: String = "",
     val dest: String = "",
     val title: String = "",
     val seasonEpisode: String = "",
+    val success: Boolean? = null,
     val status: String = "",
     val message: String = "",
 )
 
+/** 后端计算的目标路径、整理方式和目录策略。 */
 @Serializable
 data class ManualTransferTargetHintDto(
     val targetStorage: String = "",
     val targetPath: String = "",
     val transferType: String = "",
-    val overwriteMode: String = "",
     val scrape: Boolean? = null,
     val libraryTypeFolder: Boolean? = null,
     val libraryCategoryFolder: Boolean? = null,
 )
 
+/** 手动整理的历史匹配数量与重整建议。 */
 @Serializable
 data class ManualTransferHistoryHintDto(
     val historyCount: Int = 0,
@@ -1163,7 +1185,13 @@ data class WorkflowShareDto(
     val count: Int = 0,
     val date: String = "",
     val rawJson: String = "",
-)
+) {
+    /** 优先以分享记录 ID 去重，旧数据没有 ID 时保留名称对应的记录。 */
+    val listKey: String get() = if (id > 0) "id:$id" else "name:$name"
+}
+
+/** 社区工作流的一页结果，续页状态按服务端原始条数计算。 */
+data class WorkflowSharePageDto(val items: List<WorkflowShareDto>, val hasMore: Boolean)
 
 /** 整理队列任务条目。 */
 @Serializable

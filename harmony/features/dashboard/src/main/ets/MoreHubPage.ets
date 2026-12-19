@@ -2,6 +2,7 @@ import { MoviePilotRepository } from '@moviepilot/core_rust_bridge';
 import {
   HarmonyAppearanceStore,
   HarmonyPageHeader,
+  harmonyText,
   mpPrimaryText,
   mpSecondaryText
 } from '@moviepilot/design_system';
@@ -28,6 +29,7 @@ const HARMONY_SYSTEM_TOOL_ITEMS: HarmonyToolDockItem[] = [
  */
 @Component
 export struct HarmonyMoreHubPage {
+  @StorageLink(HarmonyAppearanceStore.KEY_LOCALE) locale: string = 'zh-CN';
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_PURE_BLACK) pureBlack: boolean = false;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
@@ -154,13 +156,13 @@ export struct HarmonyMoreHubPage {
       SymbolGlyph($r('sys.symbol.clock'))
         .fontSize(20)
         .fontColor(['#5B8DF9'])
-      Text('整理历史')
+      Text(harmonyText(this.locale, this.getUIContext(), '整理历史'))
         .fontSize(15)
         .fontWeight(FontWeight.Medium)
         .fontColor(mpPrimaryText(this.isDark))
         .maxLines(1)
         .layoutWeight(1)
-      Text('入库与重整理')
+      Text(harmonyText(this.locale, this.getUIContext(), '入库与重整理'))
         .fontSize(12)
         .fontColor(mpSecondaryText(this.isDark))
         .maxLines(1)
@@ -183,7 +185,9 @@ export struct HarmonyMoreHubPage {
     })
     .border({ width: 0.75, color: this.neutralBorderColor(), radius: 20 })
     .hoverEffect(HoverEffect.Highlight)
-    .accessibilityText('整理历史，入库与重整理')
+    .accessibilityText(harmonyText(this.locale, this.getUIContext(), '%@，%@',
+      harmonyText(this.locale, this.getUIContext(), '整理历史'),
+      harmonyText(this.locale, this.getUIContext(), '入库与重整理')))
     .onClick(() => this.onSelectRoute('history'))
   }
 
@@ -245,6 +249,7 @@ export struct HarmonyMoreHubPage {
     .onClick(() => this.onSelectRoute(routeId))
   }
 
+  /** 以当前会话权限与界面语言展示可用的工作台入口。 */
   build() {
     Column() {
       HarmonyPageHeader({
@@ -264,10 +269,12 @@ export struct HarmonyMoreHubPage {
 
                 Column({ space: 12 }) {
                   if (this.canManage) {
-                    this.compactHorizontalBentoCard('downloads', '下载管理', 'sys.symbol.arrow_down_circle', '#5B8DF9')
+                    this.compactHorizontalBentoCard('downloads', harmonyText(this.locale, this.getUIContext(), '下载管理'),
+                      'sys.symbol.arrow_down_circle', '#5B8DF9')
                   }
                   if (this.canManage) {
-                    this.compactHorizontalBentoCard('files', '文件管理', 'sys.symbol.folder', '#5AC8FA')
+                    this.compactHorizontalBentoCard('files', harmonyText(this.locale, this.getUIContext(), '文件管理'),
+                      'sys.symbol.folder', '#5AC8FA')
                   }
                 }
                 .layoutWeight(1)
@@ -276,7 +283,8 @@ export struct HarmonyMoreHubPage {
 
               if (this.canManage) { this.historyStripBentoCard() }
             } else if (this.canManage) {
-              this.compactHorizontalBentoCard('files', '文件管理', 'sys.symbol.folder', '#5AC8FA')
+              this.compactHorizontalBentoCard('files', harmonyText(this.locale, this.getUIContext(), '文件管理'),
+                'sys.symbol.folder', '#5AC8FA')
               this.historyStripBentoCard()
             }
           }

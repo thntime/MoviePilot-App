@@ -31,7 +31,10 @@ export const cryptoFramework = {
   createMd(algorithm) {
     assert.equal(algorithm, 'SHA256')
     const hash = createHash('sha256')
-    return { updateSync: ({ data }) => hash.update(data), digestSync: () => ({ data: hash.digest() }) }
+    const update = ({ data }) => hash.update(data)
+    const digest = () => ({ data: hash.digest() })
+    return { updateSync: update, digestSync: digest,
+      update: async input => { update(input) }, digest: async () => digest() }
   },
 }
 
@@ -59,16 +62,21 @@ export function controlledTimers() {
 }
 
 /** 对实际源码做 SDK 转译，不提取或重写生产方法体。 */
-function compile(file) {
+export function compileArkts(file) {
   if (!compiled.has(file)) {
-    const result = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
-      compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
-      reportDiagnostics: true,
-    })
-    assert.equal(result.diagnostics?.length ?? 0, 0, file)
-    compiled.set(file, result.outputText)
+    compiled.set(file, compileArktsSource(fs.readFileSync(file, 'utf8'), file))
   }
   return compiled.get(file)
+}
+
+/** 使用同一 SDK 转译测试所需的 ArkTS 源码。 */
+export function compileArktsSource(source, file) {
+  const result = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+    reportDiagnostics: true,
+  })
+  assert.equal(result.diagnostics?.length ?? 0, 0, file)
+  return result.outputText
 }
 
 /** 每个测试有独立模块与原生网络状态，避免单例或全局会话污染。 */
@@ -105,7 +113,7 @@ export function conversationRuntime({ digestAvailable = true, digestApi = crypto
     if (modules.has(file)) return modules.get(file)
     const exports = {}
     modules.set(file, exports)
-    vm.runInNewContext(compile(file), { exports, Uint8Array, ArrayBuffer, console,
+    vm.runInNewContext(compileArkts(file), { exports, Uint8Array, ArrayBuffer, console,
       canIUse: name => name === 'SystemCapability.Security.CryptoFramework.MessageDigest' && digestAvailable,
       setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
       require(name) {

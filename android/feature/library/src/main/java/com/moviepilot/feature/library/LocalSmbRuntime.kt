@@ -585,20 +585,6 @@ object LocalSmbRuntime {
         main
     }
 
-    /** 目录级 BD-J 判断：BDMV 下存在 BDJO 或 JAR 即视为 BD-J 菜单盘。 */
-    internal suspend fun isBdjDisc(source: LocalSmbSource, folderPath: String): Boolean =
-        withContext(Dispatchers.IO) {
-            val root = folderPath.trimEnd('/')
-            runCatching {
-                list(source, "$root/BDMV").any { entry ->
-                    entry.type == "dir" && (
-                        entry.name.equals("BDJO", ignoreCase = true) ||
-                            entry.name.equals("JAR", ignoreCase = true)
-                        )
-                }
-            }.getOrDefault(false)
-        }
-
     /** 解析蓝光目录：优先最长播放列表，再映射最长片段对应的 m2ts。 */
     internal suspend fun findBlurayMainFeature(
         source: LocalSmbSource,
@@ -893,12 +879,18 @@ internal class SmbIsoReader(
     path: String,
 ) : IsoImageReader {
     private val randomAccess = LocalSmbRuntime.openRandomAccess(source, path)
-    override val sizeBytes: Long = randomAccess.length()
+    override val sizeBytes: Long = try {
+        randomAccess.length()
+    } catch (failure: Throwable) {
+        runCatching { randomAccess.close() }
+        throw failure
+    }
 
     /** UDF 元数据是大量 2KB 小块读，顺序预读把 SMB 往返次数压到十分之一。 */
     private var cache: ByteArray = ByteArray(0)
     private var cacheStart: Long = 0L
 
+    /** 按 UDF 块偏移读取镜像，短读保持真实字节计数。 */
     override fun readAt(offset: Long, buffer: ByteArray, size: Int): Int {
         if (offset < 0L || size <= 0 || offset >= sizeBytes) return -1
         synchronized(this) {
@@ -931,6 +923,7 @@ internal class SmbIsoReader(
         }
     }
 
+    /** 关闭镜像底层的 SMB 随机读取句柄。 */
     override fun close() {
         runCatching { randomAccess.close() }
     }
@@ -1066,7 +1059,7 @@ object LocalBlurayResolver {
                 return null
             }
             val startedAt = System.currentTimeMillis()
-            val vfs = runCatching { IsoBlurayVfs(SmbIsoReader(source, isoPath)) }
+            val vfs = runCatching { IsoBlurayVfs.open(SmbIsoReader(source, isoPath)) }
                 .onFailure {
                     android.util.Log.w("BlurayProbe", "iso vfs open failed: ${it.javaClass.simpleName} ${it.message}")
                 }
@@ -1074,12 +1067,8 @@ object LocalBlurayResolver {
                 ?: return null
             android.util.Log.i(
                 "BlurayProbe",
-                "iso vfs opened=${vfs.isOpen} took=${System.currentTimeMillis() - startedAt}ms",
+                "iso vfs opened took=${System.currentTimeMillis() - startedAt}ms",
             )
-            if (!vfs.isOpen) {
-                vfs.close()
-                return null
-            }
             return vfs
         }
         return LocalSmbRuntime.createBlurayVfs(source, target.discRoot)
@@ -1132,18 +1121,6 @@ object LocalBlurayResolver {
         return LocalSmbHttpServer.urlFor(source, path, "$clipName.m2ts")
     }
 
-    /** 后台预热播放列表解析，避免点正片时才读 MPLS。 */
-    suspend fun prefetchPlaylists(target: Target, vfs: BlurayVfs? = null) {
-        if (target.isoPath != null) {
-            val iso = vfs as? IsoBlurayVfs ?: return
-            withContext(Dispatchers.IO) { runCatching { iso.playlists() } }
-            return
-        }
-        val source = LocalSmbRuntime.sourceByReference(target.sourceReference) ?: return
-        runCatching { LocalSmbRuntime.blurayPlaylists(source, target.discRoot) }
-        runCatching { LocalSmbRuntime.blurayMainClip(source, target.discRoot) }
-    }
-
     /** 判断片段是否为主正片；特典、菜单片段返回 false。 */
     suspend fun isMainFeature(target: Target, clipName: String, vfs: BlurayVfs? = null): Boolean {
         val main = runCatching { mainClip(target, vfs) }.getOrNull() ?: return false
@@ -1164,23 +1141,6 @@ object LocalBlurayResolver {
         }
         val source = LocalSmbRuntime.sourceByReference(target.sourceReference) ?: return null
         return LocalSmbRuntime.blurayMainClip(source, target.discRoot)
-    }
-
-    /** 目录级 BD-J 判断：BDMV/BDJO 或 BDMV/JAR 存在即视为 BD-J 菜单盘。 */
-    suspend fun isBdjDisc(target: Target, vfs: BlurayVfs? = null): Boolean {
-        if (target.isoPath != null) {
-            val iso = vfs as? IsoBlurayVfs ?: return false
-            return withContext(Dispatchers.IO) {
-                iso.listDir("BDMV").any {
-                    it.equals("BDJO", ignoreCase = true) || it.equals("JAR", ignoreCase = true)
-                }
-            }
-        }
-        return withContext(Dispatchers.IO) {
-            val source = LocalSmbRuntime.sourceByReference(target.sourceReference)
-                ?: return@withContext false
-            LocalSmbRuntime.isBdjDisc(source, target.discRoot)
-        }
     }
 
     /**

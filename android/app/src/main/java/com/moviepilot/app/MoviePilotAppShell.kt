@@ -65,6 +65,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,8 +88,13 @@ import com.moviepilot.designsystem.LocalAppearanceStore
 import com.moviepilot.designsystem.LocalBottomOverlayInset
 import com.moviepilot.designsystem.LocalHazeState
 import com.moviepilot.designsystem.LocalMediaZoomController
+import com.moviepilot.designsystem.LocalPetPageKey
 import com.moviepilot.designsystem.LocalMoviePilotColors
+import com.moviepilot.designsystem.LocalNativeAppLanguage
+import com.moviepilot.designsystem.LocalNativeAppLanguageSelection
 import com.moviepilot.designsystem.LocalSnackbarHostState
+import com.moviepilot.designsystem.NativeLanguagePreferences
+import com.moviepilot.designsystem.nativeSystemLanguage
 import com.moviepilot.designsystem.MainTab
 import com.moviepilot.designsystem.MediaZoomDismissContainer
 import com.moviepilot.designsystem.MediaZoomTransitionController
@@ -127,6 +133,7 @@ import com.moviepilot.feature.media.MediaSeasonDetailScreen
 import com.moviepilot.feature.media.MediaServerDetailScreen
 import com.moviepilot.feature.media.PersonDetailScreen
 import com.moviepilot.feature.settings.AppearanceSettingsScreen
+import com.moviepilot.feature.settings.AssistantSettingsScreen
 import com.moviepilot.feature.settings.ChannelAuthorizationScreen
 import com.moviepilot.feature.settings.DirectoriesStorageSettingsScreen
 import com.moviepilot.feature.settings.DownloadersSettingsScreen
@@ -156,7 +163,8 @@ import com.moviepilot.media.EmbeddedAudioMetadataFetcher
 import com.moviepilot.media.expandMultipartPlayback
 import com.moviepilot.media.MediaPlaybackRequest
 import com.moviepilot.media.bluray.BlurayMenuScreen
-import com.moviepilot.media.bluray.BlurayVfs
+import com.moviepilot.media.bluray.BlurayNative
+import com.moviepilot.media.bluray.hasBdjFiles
 import com.moviepilot.media.ExternalPlaybackService
 import com.moviepilot.media.ExternalPlayerLauncher
 import com.moviepilot.media.ExternalPlayerPicker
@@ -179,6 +187,7 @@ import com.moviepilot.rustbridge.MediaPersonDto
 import com.moviepilot.rustbridge.MediaSeasonDto
 import com.moviepilot.rustbridge.MediaServerLibraryDto
 import com.moviepilot.rustbridge.MoviePilotRepository
+import com.moviepilot.rustbridge.NativeSecretStore
 import com.moviepilot.rustbridge.MusicAlbumDto
 import com.moviepilot.rustbridge.PlaybackChapterDto
 import com.moviepilot.rustbridge.PlaybackSyncSessionTracker
@@ -260,6 +269,8 @@ sealed interface AppRoute {
     data object MediaSourcesSettings : AppRoute
     /** 管理员高级设置不依赖资源搜索功能。 */
     data object SystemSettings : AppRoute
+    /** 智能助手设置整合客户端悬浮开关与管理员服务端智能助手及模型音频配置。 */
+    data object AssistantSettings : AppRoute
     data object DownloadersSettings : AppRoute
     data object MediaServersSettings : AppRoute
     data object MediaServerAccountBindings : AppRoute
@@ -407,6 +418,20 @@ fun MoviePilotRootShell(
 
     var allowSelfSignedTls by remember { mutableStateOf(repository.secretStore.allowSelfSignedTls) }
     var isSwitchingServer by rememberSaveable { mutableStateOf(false) }
+    val languages = remember(context.applicationContext) { NativeLanguagePreferences(context) }
+    val systemLanguage = nativeSystemLanguage()
+    val connectedUrl = when (val current = session) {
+        is SessionState.Authenticated -> current.serverUrl
+        is SessionState.NeedsLogin -> current.serverUrl
+        SessionState.Unconnected -> null
+    }
+    val localeInstanceId = remember(connectedUrl) { connectedUrl?.let { NativeSecretStore.instanceId(it) } }
+    val isChoosingServer = session is SessionState.Unconnected || isSwitchingServer
+    val activeLanguage = localeInstanceId?.let(languages::stored) ?: systemLanguage
+    val currentLanguage = if (isChoosingServer) languages.pending() ?: activeLanguage else activeLanguage
+    LaunchedEffect(localeInstanceId, activeLanguage) {
+        repository.transport.setRequestLanguage(activeLanguage.tag)
+    }
     var selectedTabId by rememberSaveable { mutableStateOf(MainTab.Discover.id) }
     val selectedTab = MainTab.entries.firstOrNull { it.id == selectedTabId } ?: MainTab.Discover
     val visitedTabs = remember { mutableStateListOf(MainTab.Discover) }
@@ -590,11 +615,17 @@ fun MoviePilotRootShell(
     var bgAudioSyncTracker by remember { mutableStateOf<PlaybackSyncSessionTracker?>(null) }
     var bgAudioStartedSent by remember { mutableStateOf(false) }
 
-    /** 蓝光原盘本地路径是否可达；详情页预检与发现页「继续观看」共用。 */
-    suspend fun probeBlurayPathReachable(embyPath: String): Boolean = runCatching {
-        LocalSmbRuntime.initialize(context)
-        LocalBlurayResolver.isReachable(embyPath)
-    }.getOrDefault(false)
+    /** 确认设备能打开对应蓝光菜单，再探测本机路径。 */
+    suspend fun probeBlurayPathReachable(embyPath: String): Boolean {
+        if (!BlurayNative.supportsMenu(embyPath.endsWith(".iso", ignoreCase = true))) return false
+        return runCatching {
+            LocalSmbRuntime.initialize(context)
+            LocalBlurayResolver.isReachable(embyPath)
+        }.getOrElse { failure ->
+            if (failure is CancellationException) throw failure
+            false
+        }
+    }
 
     /** 解析原盘路径并打开蓝光导航；返回 false 表示不可访问，调用方回落直接续播。 */
     suspend fun openBlurayMenuRoute(
@@ -608,15 +639,12 @@ fun MoviePilotRootShell(
         embyPlaySessionId: String?,
         embyMediaSourceId: String?,
     ): Boolean {
-        val target = if (embyPath.isNullOrBlank()) {
-            null
-        } else {
-            withContext(Dispatchers.IO) {
-                LocalSmbRuntime.initialize(context)
-                LocalBlurayResolver.resolve(embyPath)
-            }
-        }
-        if (target == null) return false
+        if (embyPath.isNullOrBlank() || !BlurayNative.supportsMenu(embyPath.endsWith(".iso", ignoreCase = true))) return false
+        val target = withContext(Dispatchers.IO) {
+            LocalSmbRuntime.initialize(context)
+            LocalBlurayResolver.resolve(embyPath)
+        } ?: return false
+        if (!BlurayNative.supportsMenu(target.isoPath != null)) return false
         pushRoute(
             AppRoute.BlurayMenu(
                 menuTitle,
@@ -692,6 +720,10 @@ fun MoviePilotRootShell(
     /** 登出、凭据失效或切换实例时，同时撤销内播与外部播放器仍在使用的会话资源。 */
     fun stopSessionBoundPlayback() {
         if (pendingExternalRequest?.isSessionBound == true) pendingExternalRequest = null
+        pendingCellularRequest?.takeIf { it.isSessionBound }?.let {
+            it.blurayMainPlayback?.close()
+            pendingCellularRequest = null
+        }
         ExternalPlaybackService.stop(context, onlySessionBound = true)
         if (bgAudioRequest?.isSessionBound == true) {
             releaseBackgroundAudio(reportStopped = false)
@@ -841,6 +873,7 @@ fun MoviePilotRootShell(
     val latestAudioRepeat by rememberUpdatedState(audioRepeatMode)
     val latestBgAudioReq by rememberUpdatedState(bgAudioRequest)
     val latestActivePlayerReq by rememberUpdatedState(activePlayerRequest)
+    val latestPendingCellularReq by rememberUpdatedState(pendingCellularRequest)
 
     // 前向声明供监听器与队列控制复用
     var startPlaybackInternalRef: ((MediaPlaybackRequest, Boolean) -> Unit)? = null
@@ -949,8 +982,13 @@ fun MoviePilotRootShell(
     ) {
         scope.launch {
             val startingAuth = repository.session.value as? SessionState.Authenticated
-            val req = runCatching { resolvePlayableRequest(rawReq) }.getOrNull()
+            val req = runCatching { resolvePlayableRequest(rawReq) }.getOrElse { error ->
+                rawReq.blurayMainPlayback?.close()
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                null
+            }
             if (req == null) {
+                rawReq.blurayMainPlayback?.close()
                 snackbarHostState.showSnackbar("暂无法解析「${rawReq.title}」的可播放流")
                 return@launch
             }
@@ -958,8 +996,11 @@ fun MoviePilotRootShell(
             val currentAuth = repository.session.value as? SessionState.Authenticated
             if (req.isSessionBound && (currentAuth == null ||
                     currentAuth.serverUrl != startingAuth?.serverUrl || currentAuth.token != startingAuth.token)
-            ) return@launch
-            if (allowExternalPlayer && ExternalPlayerLauncher.shouldLaunchExternally(
+            ) {
+                req.blurayMainPlayback?.close()
+                return@launch
+            }
+            if (allowExternalPlayer && req.blurayMainPlayback == null && ExternalPlayerLauncher.shouldLaunchExternally(
                     req, PlaybackPreferencesStore(context).defaultExternalPlayer,
                 )
             ) {
@@ -1083,6 +1124,8 @@ fun MoviePilotRootShell(
                 throw e
             } catch (e: Throwable) {
                 snackbarHostState.showSnackbar("无法启动播放「${req.title}」：${e.message ?: "播放器初始化失败"}")
+            } finally {
+                if (activePlayerRequest?.blurayMainPlayback !== req.blurayMainPlayback) req.blurayMainPlayback?.close()
             }
         }
     }
@@ -1091,11 +1134,13 @@ fun MoviePilotRootShell(
 
     /** 先统一确认移动网络流量，再进入全局内外部播放分流。 */
     fun startPlayback(req: MediaPlaybackRequest) {
-        val isRemoteStream = req.url.startsWith("http://", ignoreCase = true) ||
+        val isLocalDisc = req.blurayMainPlayback != null && !req.isSessionBound
+        val isRemoteStream = !isLocalDisc && (req.url.startsWith("http://", ignoreCase = true) ||
             req.url.startsWith("https://", ignoreCase = true) ||
-            req.lazySpec != null
+            req.lazySpec != null)
         val prefs = PlaybackPreferencesStore(context)
         if (isRemoteStream && prefs.cellularWarn && !cellularConfirmedInSession && isMeteredCellularOnly(context)) {
+            pendingCellularRequest?.blurayMainPlayback?.close()
             pendingCellularRequest = req
             return
         }
@@ -1130,6 +1175,8 @@ fun MoviePilotRootShell(
 
     DisposableEffect(Unit) {
         onDispose {
+            latestPendingCellularReq?.blurayMainPlayback?.close()
+            latestActivePlayerReq?.blurayMainPlayback?.close()
             releaseBackgroundAudio(reportStopped = true)
             PlaybackServiceBridge.releaseAll()
         }
@@ -1166,7 +1213,10 @@ fun MoviePilotRootShell(
                 }
             }
             activeMedalShowcase != null -> activeMedalShowcase = null
-            isSwitchingServer -> isSwitchingServer = false
+            isSwitchingServer -> {
+                languages.cancelPending()
+                isSwitchingServer = false
+            }
             activeStack.isNotEmpty() -> popRoute()
             selectedTab != MainTab.Discover -> selectedTabId = MainTab.Discover.id
         }
@@ -1334,7 +1384,10 @@ fun MoviePilotRootShell(
                 return@LaunchedEffect
             }
 
-            isSwitchingServer = false
+            if (isSwitchingServer) {
+                languages.cancelPending()
+                isSwitchingServer = false
+            }
             activeMedalShowcase = null
             if (obj != null) {
                 when (kind) {
@@ -1622,6 +1675,13 @@ fun MoviePilotRootShell(
         LocalSnackbarHostState provides snackbarHostState,
         LocalBottomOverlayInset provides bottomOverlayInset,
         LocalMediaZoomController provides mediaZoomController,
+        LocalPetPageKey provides currentStateKey,
+        LocalNativeAppLanguage provides currentLanguage,
+        LocalNativeAppLanguageSelection provides { language ->
+            val instanceId = localeInstanceId.takeUnless { isChoosingServer }
+            languages.select(language, instanceId)
+            if (instanceId != null) repository.transport.setRequestLanguage(language.tag)
+        },
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Row(modifier = Modifier.fillMaxSize()) {
@@ -1654,27 +1714,32 @@ fun MoviePilotRootShell(
                         CinematicAmbientGradient()
 
                         CompositionLocalProvider(LocalHazeState provides null) {
-                            val currentConnectedUrl = when (val cur = session) {
-                                is SessionState.Authenticated -> cur.serverUrl
-                                is SessionState.NeedsLogin -> cur.serverUrl
-                                SessionState.Unconnected -> null
-                            }
-                            if (session is SessionState.Unconnected || isSwitchingServer) {
+                            if (isChoosingServer) {
                                 ServerConnectionScreen(
                                     savedServers = savedServers,
-                                    currentServerUrl = currentConnectedUrl,
-                                    onBack = if (isSwitchingServer) ({ isSwitchingServer = false }) else null,
+                                    currentServerUrl = connectedUrl,
+                                    onBack = if (isSwitchingServer) ({
+                                        languages.cancelPending()
+                                        isSwitchingServer = false
+                                    }) else null,
                                     onConnect = { rawUrl ->
                                         val normalizedRes = RustCoreBridge.normalizeAddress(rawUrl)
                                         normalizedRes.fold(
                                             onSuccess = { normalized ->
-                                                if (isSwitchingServer && !currentConnectedUrl.isNullOrBlank() &&
-                                                    normalized.trimEnd('/').equals(currentConnectedUrl.trimEnd('/'), ignoreCase = true)
-                                                ) {
+                                                val selectedID = NativeSecretStore.instanceId(normalized)
+                                                if (isSwitchingServer && selectedID == localeInstanceId) {
+                                                    languages.activate(selectedID)
+                                                    repository.transport.setRequestLanguage(
+                                                        (languages.stored(selectedID) ?: systemLanguage).tag,
+                                                    )
                                                     isSwitchingServer = false
                                                     Result.success(normalized)
                                                 } else {
                                                     repository.connectServer(rawUrl) {
+                                                        languages.activate(selectedID)
+                                                        repository.transport.setRequestLanguage(
+                                                            (languages.stored(selectedID) ?: systemLanguage).tag,
+                                                        )
                                                         stopSessionBoundPlayback()
                                                         clearAllNavigationAndWebSession()
                                                         isSwitchingServer = false
@@ -1685,11 +1750,18 @@ fun MoviePilotRootShell(
                                         )
                                     },
                                     onSelectSaved = { entry ->
-                                        if (isSwitchingServer && !currentConnectedUrl.isNullOrBlank() &&
-                                            entry.url.trimEnd('/').equals(currentConnectedUrl.trimEnd('/'), ignoreCase = true)
-                                        ) {
+                                        val selectedID = NativeSecretStore.instanceId(entry.url)
+                                        if (isSwitchingServer && selectedID == localeInstanceId) {
+                                            languages.activate(selectedID)
+                                            repository.transport.setRequestLanguage(
+                                                (languages.stored(selectedID) ?: systemLanguage).tag,
+                                            )
                                             isSwitchingServer = false
                                         } else if (repository.selectSavedServer(entry) {
+                                            languages.activate(selectedID)
+                                            repository.transport.setRequestLanguage(
+                                                (languages.stored(selectedID) ?: systemLanguage).tag,
+                                            )
                                             stopSessionBoundPlayback()
                                             clearAllNavigationAndWebSession()
                                         }) {
@@ -1700,6 +1772,7 @@ fun MoviePilotRootShell(
                                     },
                                     onDeleteSaved = { url ->
                                         if (repository.forgetServer(url)) {
+                                            languages.forget(NativeSecretStore.instanceId(url))
                                             if (repository.session.value is SessionState.Unconnected) isSwitchingServer = false
                                         } else {
                                             scope.launch { snackbarHostState.showSnackbar("无法忘记服务，本机登录状态未能安全保存，请重试") }
@@ -1749,7 +1822,7 @@ fun MoviePilotRootShell(
                                                             }
                                                         },
                                                 ) {
-                                                    saveableStateHolder.SaveableStateProvider("tab_root_${tab.id}") {
+                                                    saveableStateHolder.PageContent("tab_root_${tab.id}") {
                                                         when (tab) {
                                                             MainTab.Discover -> DiscoverScreen(
                                                                 repository = repository,
@@ -1861,7 +1934,7 @@ fun MoviePilotRootShell(
                                                     onDismiss = ::popRoute,
                                                 ) { requestRouteBack ->
                                                     CinematicAmbientGradient()
-                                                    saveableStateHolder.SaveableStateProvider(stateKey) {
+                                                    saveableStateHolder.PageContent(stateKey) {
                                                         Box(
                                                             modifier = Modifier.fillMaxSize().remotePageFocus(
                                                                 active = route == currentRoute && stateKey == currentStateKey &&
@@ -1897,6 +1970,8 @@ fun MoviePilotRootShell(
                                                                         onOpenPlayback = { pushRoute(AppRoute.PlaybackSettings) },
                                                                         onOpenServerUpdate = { pushRoute(AppRoute.ServerUpdate) },
                                                                         onOpenNotifications = { pushRoute(AppRoute.NotificationsSettings) },
+                                                                        onOpenAssistantSettings = { pushRoute(AppRoute.AssistantSettings) },
+                                                                        canShowFloatingAssistant = AndroidAgentPetManager.canShowFloatingAssistant,
                                                                         onOpenAppearance = { pushRoute(AppRoute.Appearance) },
                                                                         onOpenPlugins = { pushRoute(AppRoute.Plugins(installedOnly = true)) },
                                                                         onOpenChannelAuth = { pushRoute(AppRoute.ChannelAuthorization) },
@@ -2002,7 +2077,7 @@ fun MoviePilotRootShell(
                                                                             val probeVfs = LocalBlurayResolver.createVfs(target)
                                                                                 ?: return@runCatching null
                                                                             try {
-                                                                                LocalBlurayResolver.isBdjDisc(target, probeVfs)
+                                                                                hasBdjFiles(probeVfs)
                                                                             } finally {
                                                                                 probeVfs.close()
                                                                             }
@@ -2030,35 +2105,20 @@ fun MoviePilotRootShell(
                                                                                 )
                                                                             }
                                                                         }
-                                                                        // ISO/SMB 打开涉及网络读取，必须在后台线程完成。
-                                                                        val localVfsState = remember(localTarget) {
-                                                                            mutableStateOf<BlurayVfs?>(null)
-                                                                        }
-                                                                        LaunchedEffect(localTarget) {
-                                                                            val target = localTarget ?: return@LaunchedEffect
-                                                                            localVfsState.value = withContext(Dispatchers.IO) {
-                                                                                LocalBlurayResolver.createVfs(target)
-                                                                            }
-                                                                        }
-                                                                        val localVfs = localVfsState.value
                                                                         if (localTarget == null) {
                                                                             LaunchedEffect(route) { popRoute() }
-                                                                        } else if (localVfs == null) {
-                                                                            // 解析中保持空白，等后台创建完成。
                                                                         } else {
-                                                                            LaunchedEffect(localTarget, localVfs) {
-                                                                                LocalBlurayResolver.prefetchPlaylists(localTarget, localVfs)
-                                                                            }
                                                                             BlurayMenuScreen(
-                                                                                vfs = localVfs,
+                                                                                sourceKey = route,
+                                                                                openVfs = { LocalBlurayResolver.createVfs(localTarget) },
                                                                                 title = route.title,
                                                                                 artworkUrl = route.poster,
                                                                                 onBack = ::popRoute,
-                                                                                resolveMainFeatureClip = {
+                                                                                resolveMainFeatureClip = { localVfs ->
                                                                                     LocalBlurayResolver.mainClip(localTarget, localVfs)
                                                                                 },
-                                                                                buildMovieRequest = { clipName, isMenuClip ->
-                                                                    LocalBlurayResolver.clipUrl(localTarget, clipName, localVfs)?.let { url ->
+                                                                                buildMovieRequest = { localVfs, clipName, isMenuClip ->
+                                                                    withContext(Dispatchers.IO) { LocalBlurayResolver.clipUrl(localTarget, clipName, localVfs) }?.let { url ->
                                                                         val labels = if (isMenuClip) {
                                                                             LocalBlurayResolver.StreamLabels()
                                                                         } else {
@@ -2205,6 +2265,12 @@ fun MoviePilotRootShell(
                                                                     AppRoute.SubscribeSearchSettings -> SubscribeSearchSettingsScreen(repository, onBack = ::popRoute)
                                                                     AppRoute.MediaSourcesSettings -> MediaSourcesSettingsScreen(repository, onBack = ::popRoute)
                                                                     AppRoute.SystemSettings -> SystemSettingsScreen(repository, onBack = ::popRoute)
+                                                                    AppRoute.AssistantSettings -> AssistantSettingsScreen(
+                                                                        repository = repository,
+                                                                        isAdmin = s.permissions.admin,
+                                                                        canShowFloatingAssistant = AndroidAgentPetManager.canShowFloatingAssistant,
+                                                                        onBack = ::popRoute,
+                                                                    )
                                                                     AppRoute.DownloadersSettings -> DownloadersSettingsScreen(repository, onBack = ::popRoute)
                                                                     AppRoute.MediaServersSettings -> MediaServersSettingsScreen(repository, onBack = ::popRoute)
                                                                     AppRoute.MediaServerAccountBindings -> MediaServerAccountBindingsScreen(repository, onBack = ::popRoute)
@@ -2263,10 +2329,7 @@ fun MoviePilotRootShell(
                                                                             null
                                                                         },
                                                                     )
-                                                                    AppRoute.Appearance -> AppearanceSettingsScreen(
-                                                                        onBack = ::popRoute,
-                                                                        canShowFloatingAssistant = AndroidAgentPetManager.canShowFloatingAssistant,
-                                                                    )
+                                                                    AppRoute.Appearance -> AppearanceSettingsScreen(onBack = ::popRoute)
                                                                         }
                                                         }
                                                     }
@@ -2539,12 +2602,16 @@ fun MoviePilotRootShell(
 
             // 8. 蜂窝移动数据网络播放确认对话框
             pendingCellularRequest?.let { pendingReq ->
+                val dismissPlayback: () -> Unit = {
+                    pendingReq.blurayMainPlayback?.close()
+                    pendingCellularRequest = null
+                }
                 AlertDialog(
-                    onDismissRequest = { pendingCellularRequest = null },
+                    onDismissRequest = dismissPlayback,
                     title = { Text("当前使用移动数据网络") },
                     text = { Text("即将播放「${pendingReq.title}」，在线音视频流可能消耗较多移动数据流量，是否继续？") },
                     dismissButton = {
-                        TextButton(onClick = { pendingCellularRequest = null }) {
+                        TextButton(onClick = dismissPlayback) {
                             Text("取消")
                         }
                     },
@@ -2562,6 +2629,14 @@ fun MoviePilotRootShell(
                 )
             }
         }
+    }
+}
+
+/** 保活标签页和转场中的子页面各自绑定固定的卡片归属。 */
+@Composable
+private fun SaveableStateHolder.PageContent(key: String, content: @Composable () -> Unit) {
+    SaveableStateProvider(key) {
+        CompositionLocalProvider(LocalPetPageKey provides key, content = content)
     }
 }
 

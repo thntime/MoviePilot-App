@@ -71,13 +71,14 @@ def main():
              "testOTPAndSessionNotRemembered", "testUserEditorPreservesUneditedFields",
              "testPluginLogSnapshotLoadsRefreshesAndRetries", "testNativeDiagnosticsAndShortcutsTools"]
     if args.only_test:
-        supported = tests + ["testNativeChannelDraftOwnership", "testNativeGlobalNoticeRecovery", "testNativeNoticeTemplateRoundTrip", "testNativeMusicDiscoveryAlbumArtistAndSubscribe", "testNativeMusicDisabledHidesDiscoverySearchAndSettings",
-                             "testNativeEmbyQuality", "testNativePlaybackInformation", "testNativePlaybackEngineSettingsAndMultiEngineSwitch", "testNativeVideoChapterSeekKeepsCurrentMarker",
+        supported = tests + ["testNativeChannelDraftOwnership", "testNativeGlobalNoticeRecovery", "testNativeMusicDiscoveryAlbumArtistAndSubscribe", "testNativeMusicDisabledHidesDiscoverySearchAndSettings",
+                             "testNativeEmbyQuality", "testNativePlaybackInformation", "testNativeAetherPlayback", "testNativeVideoChapterSeekKeepsCurrentMarker",
                              "testNativeMultipartSelectionAndAutomaticPlayback",
                              "testNativeLibraryWatchBadgesRefresh", "testNativeStorageInstancesAndLegacyDeepLink",
-                             "testNativeFileManagerAndWorkflowFlows", "testNativeClassificationReviewAndPublish", "testNativeClassificationPreviewModes",
-                             "testNativeDirectoryClassificationReadback", "testNativeStorageDirectoryInstances", "testNativeScrapingPolicyReadback", "testNativeDirectoryOptionsReadback",
+                             "testNativeFileManagerAndWorkflowFlows", "testNativeFileManagerUsesInstanceLanguage",
+                             "testNativeDirectoryClassificationReadback", "testNativeStorageDirectoryInstances", "testNativeScrapingPolicyReadback",
                              "testNativeWorkflowCanvasEditSaveAndCommunityFork",
+                             "testNativeWorkflowCommunitySearchPages",
                              "testNativeWorkflowBasicEditorRequiresDetailAndPreservesConflictDraft",
                              "testNativeMusicSearchSiteScope",
                              "testNativeMusicSubscriptionSiteScope",
@@ -88,15 +89,17 @@ def main():
                              "testNativeSubscriptionRulesHiddenForMembers",
                              "testNativeSubscriptionGlobalPolicy",
                              "testNativeDownloaderOptionsRetryAndRoundTrip", "testNativeMediaServerSyncRetryAndRoundTrip", "testNativeSiteEditorRoundTrip", "testNativeSitePolicyRoundTrip",
-                             "testMediaServerBrowseAndThreeLevelDetail",
+                             "testMediaServerBrowseAndThreeLevelDetail", "testMediaLibraryFullIndexRestoresPreferences",
                              "testNativeSettingsReadFailureNeverWritesDefaults",
                              "testNativeSettingsPartialSaveKeepsDraftAndRetriesOnlyPending",
                              "testNativeDashboardDownloaderReadings", "testNativeDashboardRefreshesBackgroundServicesOnReturn",
                              "testNativeDashboardHidesUnsupportedVueWidgets", "testNativeSystemSettingsAndUsersFlows",
                              "testNativeMediaSourceFailurePreservesSelection",
                              "testNativeSubscriptionsPullDownSearchAndFilterBar",
-                             "testNativeDownloadSettingsPartialRetryAndClassification",
+                             "testNativeSubscriptionsFailureReasonAndLargePayload",
+                             "testNativeDownloadSettingsPartialRetryAndClassification", "testNativeDownloadsUsesInstanceLanguage",
                              "testNativeDownloadsSubscriptionsAndCalendarFlows",
+                             "testNativeCalendarCompletesWeekPaginationAfterRetry",
                              "testNativeSubscriptionAirTimeAndLongPressMenu",
                              "testIPadLoginAndColdLaunchWithSidebarTabs", "testAdaptiveIPadAndDuoNavigationShowcase",
                              "testNativeDiscoverLoadsArtworkAndPaginatedDetail"]
@@ -118,6 +121,10 @@ def main():
             'testNativeAgentStopClosesRunningToolsAndRejectsLateTail',
             'testNativeAgentNewHistoryReceipt',
             'testNativeAgentExistingHistoryReceipt',
+            'testNativeAgentReopenedTaskRecoversAfterIntermittentFailures',
+            'testNativeAgentManualReadAfterRepeatedFailures',
+            'testNativeAgentAudioAndSpeech',
+            'testNativeAgentImageAndFile',
             'testNativeAgentForeignDoneWithoutBodyKeepsCurrentRequestOpen',
             'testNativeAgentForeignErrorKeepsCurrentRequestOpen',
             'testNativeAgentMalformedKnownEventDoesNotPartiallyChangeTimeline',
@@ -155,6 +162,20 @@ def main():
             'testNativeAgentProtectedDeliveryClearsOnDismissalAndRejectsLateSecret',
         ]
         supported.append("testNativeMediaSearchOnlySubmitsOnActionAndRetries")
+        supported.append("testNativeTransferHistoryServerPaging")
+        supported.append("testNativeGitHubAuthorizationSettings")
+        supported.append("testNativeSettingsHomeUsesInstanceLanguage")
+        supported.append("testNativeTransferHistoryUsesInstanceLanguage")
+        supported.append("testNativeManualTransferUsesInstanceLanguage")
+        supported.append("testNativeInstalledPluginManualOrder")
+        supported.append("testNativeMessageCategoryCanReadOlderPages")
+        supported.append("testNativeAgentDirectoryOpensOlderSession")
+        supported.append("testNativeSubscribeCommunitySearchPages")
+        supported.append("testNativePopularSubscriptionsFilterAndPage")
+        supported.append("testNativeSubscribeEditorAndCommunityForkFlows")
+        supported.append("testStableSceneRoutingAndNativeLanguages")
+        supported.append("testNativeClientUpdateShowsInstalledVersionAndReleaseLink")
+        supported.append("testNativeSubtitleFontsOpensSystemImporter")
         if set(args.only_test) - set(supported):
             raise ValueError("只能选择已声明的 smoke 用例")
         tests = list(dict.fromkeys(args.only_test))

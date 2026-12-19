@@ -59,12 +59,14 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.ModeNight
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
@@ -134,6 +136,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.moviepilot.designsystem.NativeLanguageSettingsRow
+import com.moviepilot.designsystem.rememberMoviePilotStrings
 import com.moviepilot.designsystem.AdaptiveDeviceLayout
 import com.moviepilot.designsystem.CinematicPanel
 import com.moviepilot.designsystem.ExpressiveCornerStyle
@@ -191,6 +195,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyListState
 import kotlin.math.roundToInt
 
 /**
@@ -216,6 +223,8 @@ fun SettingsHubScreen(
     onOpenDirectories: () -> Unit,
     onOpenPlayback: () -> Unit,
     onOpenNotifications: () -> Unit,
+    onOpenAssistantSettings: () -> Unit,
+    canShowFloatingAssistant: Boolean,
     onOpenAppearance: () -> Unit,
     onOpenPlugins: () -> Unit,
     onOpenServerUpdate: () -> Unit = {},
@@ -226,6 +235,7 @@ fun SettingsHubScreen(
     onAutomaticAppUpdateChecksChanged: (Boolean) -> Unit = {},
     permissions: PermissionsFfi? = null,
 ) {
+    val strings = rememberMoviePilotStrings()
     val colors = LocalMoviePilotColors.current
     val appearance = LocalAppearanceStore.current
     val snackbar = LocalSnackbarHostState.current
@@ -252,9 +262,9 @@ fun SettingsHubScreen(
         osNotifGranted = granted && hasAndroidSystemNotificationPermission(context)
         if (osNotifGranted) {
             systemNotifPrefs.updateEnabled(true)
-            scope.launch { snackbar?.showSnackbar("已开启安卓手机通知栏提醒") }
+            scope.launch { snackbar?.showSnackbar(strings.text("已开启安卓手机通知栏提醒")) }
         } else {
-            scope.launch { snackbar?.showSnackbar("系统通知权限未开启，可在系统设置中允许通知") }
+            scope.launch { snackbar?.showSnackbar(strings.text("系统通知权限未开启，可在系统设置中允许通知")) }
         }
     }
     val margin = AdaptiveDeviceLayout.horizontalMargin()
@@ -266,6 +276,12 @@ fun SettingsHubScreen(
     val siteOwner by repository.globalSearchSession.collectAsState()
     val siteSession by repository.session.collectAsState()
     val showSites = resourceSearchEnabled && siteSession == repository.session.value && repository.canManageSites(siteOwner)
+
+    var showGitHubAuthorization by remember(siteOwner) { mutableStateOf(false) }
+    val canAuthorizeGitHub = isAdmin && repository.canConfigureSystem(siteOwner)
+    if (showGitHubAuthorization && canAuthorizeGitHub) {
+        GitHubAuthorizationSheet(repository, siteOwner) { showGitHubAuthorization = false }
+    }
 
     var showPasskeySettings by remember { mutableStateOf(false) }
     if (showPasskeySettings) {
@@ -336,14 +352,14 @@ fun SettingsHubScreen(
 
     val showInlineShimmer = isLoading && !isRefreshing
     val serverUpdateSummary = serverUpdate?.let {
-        formatServerUpdateEntrySummary(it, resourceSearchEnabled = resourceSearchEnabled)
-    } ?: "检查服务端版本与更新"
+        formatServerUpdateEntrySummary(it, resourceSearchEnabled, { key -> strings.text(key) })
+    } ?: strings.text("检查服务端版本与更新")
     val usedRatio = if (stats.totalBytes > 0) (stats.usedBytes / stats.totalBytes).toFloat().coerceIn(0.02f, 1f) else 0f
     val freeBytes = (stats.totalBytes - stats.usedBytes).coerceAtLeast(0.0)
 
     ExpressiveTintedScaffold(
-        title = "设置",
-        subtitle = host.ifBlank { "MoviePilot 实例配置" },
+        title = strings.text("设置"),
+        subtitle = host.ifBlank { strings.text("MoviePilot 实例配置") },
         onBack = onBack,
     ) {
         PullToRefreshBox(
@@ -422,8 +438,8 @@ fun SettingsHubScreen(
                                             modifier = Modifier.size(width = 72.dp, height = 12.dp),
                                         )
                                     } else {
-                                        Text("• 已用 ${(usedRatio * 100).roundToInt()}%", color = colors.accent, fontSize = 12.sp)
-                                        Text("可用 ${fmtStorage(freeBytes)}", color = colors.textSecondary, fontSize = 12.sp)
+                                        Text(strings.text("• 已用 %@", "${(usedRatio * 100).roundToInt()}%"), color = colors.accent, fontSize = 12.sp)
+                                        Text(strings.text("可用 %@", fmtStorage(freeBytes)), color = colors.textSecondary, fontSize = 12.sp)
                                     }
                                 }
                             }
@@ -434,12 +450,12 @@ fun SettingsHubScreen(
                     item {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (showSites) {
-                                QuickTile("站点管理", "$activeSitesCount 启用", Icons.Outlined.Language, colors.success, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenSites)
+                                QuickTile(strings.text("站点管理"), strings.text("%d 启用", activeSitesCount), Icons.Outlined.Language, colors.success, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenSites)
                             }
-                            QuickTile("用户管理", "$usersCount 位成员", Icons.Outlined.Group, colors.accent, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenUsers)
+                            QuickTile(strings.text("用户管理"), strings.text("%d 位成员", usersCount), Icons.Outlined.Group, colors.accent, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenUsers)
                             QuickTile(
-                                title = "渠道授权",
-                                subtitle = if (authorizedCount > 0) "已绑 $authorizedCount" else "5分钟绑定码",
+                                title = strings.text("渠道授权"),
+                                subtitle = if (authorizedCount > 0) strings.text("已绑 %d", authorizedCount) else strings.text("5分钟绑定码"),
                                 icon = Icons.Outlined.Key,
                                 dotColor = colors.success,
                                 modifier = Modifier.weight(1f),
@@ -451,13 +467,13 @@ fun SettingsHubScreen(
                 } else {
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("账号与绑定", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
+                            Text(strings.text("账号与绑定"), color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
                             CinematicPanel(padding = 0.dp, showsShadow = false) {
                                 Column {
                                     if (showSites) {
-                                        SettingsRow(Icons.Outlined.Language, "站点管理", "索引与流量", onOpenSites)
+                                        SettingsRow(Icons.Outlined.Language, strings.text("站点管理"), strings.text("索引与流量"), onOpenSites)
                                     }
-                                    SettingsRow(Icons.Outlined.Key, "渠道授权与绑定", "生成 5 分钟机器人绑定码", onOpenChannelAuth)
+                                    SettingsRow(Icons.Outlined.Key, strings.text("渠道授权与绑定"), strings.text("生成 5 分钟机器人绑定码"), onOpenChannelAuth)
                                 }
                             }
                         }
@@ -467,31 +483,33 @@ fun SettingsHubScreen(
                 // 3. 基础分组列表（非管理员展示本机播放偏好，管理员额外包含媒体服务器管理及个人账号绑定）
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("基础配置", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        Text(strings.text("基础配置"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
                         CinematicPanel(padding = 0.dp, showsShadow = false) {
                             Column {
                                 if (isAdmin) {
                                     if (resourceSearchEnabled) {
-                                        SettingsRow(Icons.Outlined.Search, "订阅与搜索", "站点范围 · 规则组", onOpenSubscribeSearch)
+                                        SettingsRow(Icons.Outlined.Search, strings.text("订阅与搜索"), strings.text("站点范围 · 规则组"), onOpenSubscribeSearch)
                                         NativeSettingsDivider()
-                                        SettingsRow(Icons.Outlined.Public, "媒体数据源", "搜索与元数据来源", onOpenMediaSources)
+                                        SettingsRow(Icons.Outlined.Public, strings.text("媒体数据源"), strings.text("搜索与元数据来源"), onOpenMediaSources)
                                         NativeSettingsDivider()
-                                        SettingsRow(Icons.Outlined.Download, "下载器", "qBittorrent · Transmission · rTorrent", onOpenDownloaders)
+                                        SettingsRow(Icons.Outlined.Download, strings.text("下载器"), "qBittorrent · Transmission · rTorrent", onOpenDownloaders)
                                         NativeSettingsDivider()
                                     }
-                                    SettingsRow(Icons.Outlined.Settings, "高级设置", "网络、更新与系统参数", onOpenSystemSettings)
+                                    SettingsRow(Icons.Outlined.Dns, strings.text("媒体服务器"), strings.text("%d 个", mediaServersCount), onOpenMediaServers, isLoadingValue = showInlineShimmer)
                                     NativeSettingsDivider()
-                                    SettingsRow(Icons.Outlined.Dns, "媒体服务器", "$mediaServersCount 个", onOpenMediaServers, isLoadingValue = showInlineShimmer)
-                                    NativeSettingsDivider()
-                                    SettingsRow(Icons.Outlined.Folder, "整理与目录", "目录映射与刮削", onOpenDirectories)
+                                    SettingsRow(Icons.Outlined.Folder, strings.text("整理与目录"), strings.text("目录映射与刮削"), onOpenDirectories)
                                     NativeSettingsDivider()
                                 }
-                                SettingsRow(Icons.Outlined.PlayCircle, "播放偏好", playbackPrefs.summaryText, onOpenPlayback)
+                                SettingsRow(Icons.Outlined.PlayCircle, strings.text("播放偏好"), playbackPrefs.summaryText(strings), onOpenPlayback)
+                                if (isAdmin) {
+                                    NativeSettingsDivider()
+                                    SettingsRow(Icons.Outlined.Settings, strings.text("高级设置"), strings.text("网络、更新与系统参数"), onOpenSystemSettings)
+                                }
                             }
                         }
                         if (isAdmin) {
                             Text(
-                                "底层代理、并发与高级系统参数请在 Web 管理台配置。",
+                                strings.text("底层代理、并发与高级系统参数请在 Web 管理台配置。"),
                                 color = colors.textMuted,
                                 fontSize = 12.sp,
                                 modifier = Modifier.padding(start = 6.dp, top = 2.dp),
@@ -503,17 +521,17 @@ fun SettingsHubScreen(
                 // 4. 通知与个性化
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("通知与个性化", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        Text(strings.text("通知与个性化"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
                         CinematicPanel(padding = 0.dp, showsShadow = false) {
                             Column {
                                 val notifActive = systemNotifPrefs.systemBarNotificationsEnabled && osNotifGranted
                                 NativeSettingsToggleRow(
                                     icon = Icons.Outlined.NotificationsActive,
-                                    title = "手机通知栏提醒",
+                                    title = strings.text("手机通知栏提醒"),
                                     subtitle = when {
-                                        notifActive -> "插件与系统消息自动推送到手机通知栏"
-                                        systemNotifPrefs.systemBarNotificationsEnabled -> "需授予系统通知权限以在手机通知栏接收消息"
-                                        else -> "已关闭本机状态栏消息提醒"
+                                        notifActive -> strings.text("插件与系统消息自动推送到手机通知栏")
+                                        systemNotifPrefs.systemBarNotificationsEnabled -> strings.text("需授予系统通知权限以在手机通知栏接收消息")
+                                        else -> strings.text("已关闭本机状态栏消息提醒")
                                     },
                                     subtitleMaxLines = 2,
                                     checked = notifActive,
@@ -545,14 +563,14 @@ fun SettingsHubScreen(
                                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                             ) {
                                                 NativeAdaptivePill(
-                                                    title = "插件通知",
+                                                    title = strings.text("插件通知"),
                                                     selected = systemNotifPrefs.includePluginNotifications,
                                                     onClick = {
                                                         systemNotifPrefs.updateIncludePlugin(!systemNotifPrefs.includePluginNotifications)
                                                     },
                                                 )
                                                 NativeAdaptivePill(
-                                                    title = "MP 系统通知",
+                                                    title = strings.text("MP 系统通知"),
                                                     selected = systemNotifPrefs.includeSystemNotifications,
                                                     onClick = {
                                                         systemNotifPrefs.updateIncludeSystem(!systemNotifPrefs.includeSystemNotifications)
@@ -560,13 +578,13 @@ fun SettingsHubScreen(
                                                 )
                                                 if (onSendTestNotification != null) {
                                                     NativeAdaptivePill(
-                                                        title = "测试通知",
+                                                        title = strings.text("测试通知"),
                                                         selected = false,
                                                         onClick = {
                                                             val ok = onSendTestNotification()
                                                             scope.launch {
                                                                 snackbar?.showSnackbar(
-                                                                    if (ok) "测试通知已发送到手机通知栏" else "请先在系统设置中开启通知权限",
+                                                                    if (ok) strings.text("测试通知已发送到手机通知栏") else strings.text("请先在系统设置中开启通知权限"),
                                                                 )
                                                             }
                                                         },
@@ -579,18 +597,24 @@ fun SettingsHubScreen(
                                     },
                                 )
                                 NativeSettingsDivider()
-                                SettingsRow(
-                                    icon = Icons.Outlined.NotificationsActive,
-                                    title = "锁屏后台保活",
-                                    value = if (keepAlivePrefs.backgroundKeepAliveEnabled) "已开启" else "已关闭",
-                                    onClick = {
-                                        keepAlivePrefs.updateEnabled(!keepAlivePrefs.backgroundKeepAliveEnabled)
+                                NativeSettingsToggleRow(
+                                    icon = Icons.Outlined.ModeNight,
+                                    title = strings.text("锁屏后台保活"),
+                                    subtitle = if (keepAlivePrefs.backgroundKeepAliveEnabled) {
+                                        strings.text("锁屏或退后台时以常驻通知持续同步消息，尽力维持后台 30 秒轮询，仍受系统限制")
+                                    } else {
+                                        strings.text("退后台后不再常驻通知，消息同步由 WorkManager 低频兜底")
+                                    },
+                                    subtitleMaxLines = 2,
+                                    checked = keepAlivePrefs.backgroundKeepAliveEnabled,
+                                    onCheckedChange = { enabled ->
+                                        keepAlivePrefs.updateEnabled(enabled)
                                         scope.launch {
                                             snackbar?.showSnackbar(
-                                                if (keepAlivePrefs.backgroundKeepAliveEnabled) {
-                                                    "已开启锁屏后台保活：尽力同步消息并显示常驻通知，仍受系统后台限制"
+                                                if (enabled) {
+                                                    strings.text("已开启锁屏后台保活：尽力同步消息并显示常驻通知，仍受系统后台限制")
                                                 } else {
-                                                    "已关闭锁屏后台保活"
+                                                    strings.text("已关闭锁屏后台保活")
                                                 },
                                             )
                                         }
@@ -598,19 +622,36 @@ fun SettingsHubScreen(
                                 )
                                 NativeSettingsDivider()
                                 if (isAdmin) {
-                                    SettingsRow(Icons.Outlined.Notifications, "服务端通知渠道", "$notificationsCount 个已启用", onOpenNotifications, isLoadingValue = showInlineShimmer)
+                                    SettingsRow(Icons.Outlined.Notifications, strings.text("服务端通知渠道"), strings.text("%d 个已启用", notificationsCount), onOpenNotifications, isLoadingValue = showInlineShimmer)
                                     NativeSettingsDivider()
                                 }
-                                SettingsRow(Icons.Outlined.Palette, "外观与主题", appearance.summaryText, onOpenAppearance)
+                                if (isAdmin || canShowFloatingAssistant) {
+                                    SettingsRow(
+                                        icon = Icons.Outlined.SmartToy,
+                                        title = strings.text("智能助手"),
+                                        value = if (isAdmin) {
+                                            strings.text("悬浮开关、模型与音频")
+                                        } else if (appearance.showAgentMascot) {
+                                            strings.text("悬浮助手已开启")
+                                        } else {
+                                            strings.text("悬浮助手已关闭")
+                                        },
+                                        onClick = onOpenAssistantSettings,
+                                    )
+                                    NativeSettingsDivider()
+                                }
+                                NativeLanguageSettingsRow()
+                                NativeSettingsDivider()
+                                SettingsRow(Icons.Outlined.Palette, strings.text("外观与主题"), appearance.summaryText(strings), onOpenAppearance)
                                 NativeSettingsDivider()
                                 SettingsRow(
                                     icon = Icons.Outlined.CleaningServices,
-                                    title = "清理 Vue 插件本地缓存",
-                                    value = "释放联邦分片缓存",
+                                    title = strings.text("清理 Vue 插件本地缓存"),
+                                    value = strings.text("释放联邦分片缓存"),
                                     onClick = {
                                         AndroidPluginWebViewPool.resetForSessionChange()
                                         PluginRemoteDiskCache.clearAll(context)
-                                        scope.launch { snackbar?.showSnackbar("已清理 Vue 插件本地缓存") }
+                                        scope.launch { snackbar?.showSnackbar(strings.text("已清理 Vue 插件本地缓存")) }
                                     },
                                 )
                             }
@@ -621,7 +662,7 @@ fun SettingsHubScreen(
                 // 5. 客户端版本与更新（独立卡片分组，彻底消除嵌套面板与错位标题）
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("客户端版本", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        Text(strings.text("客户端版本"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
                         AppUpdateSettingsPanel(
                             updateRepository = remember(context) { AppUpdateRepository(context) },
                             onAutomaticChecksChanged = onAutomaticAppUpdateChecksChanged,
@@ -632,33 +673,42 @@ fun SettingsHubScreen(
                 // 6. 服务与账号
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("服务与账号", color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        Text(strings.text("服务与账号"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
                         CinematicPanel(padding = 0.dp, showsShadow = false) {
                             Column {
                                 if (isAdmin) {
-                                    SettingsRow(Icons.Rounded.Refresh, "服务器更新", serverUpdateSummary, onOpenServerUpdate)
+                                    SettingsRow(Icons.Rounded.Refresh, strings.text("服务器更新"), serverUpdateSummary, onOpenServerUpdate)
                                     NativeSettingsDivider()
                                 }
-                                SettingsRow(Icons.Outlined.Key, "通行密钥", "管理当前账号的登录密钥", onClick = { showPasskeySettings = true })
+                                SettingsRow(Icons.Outlined.Key, strings.text("通行密钥"), strings.text("管理当前账号的登录密钥"), onClick = { showPasskeySettings = true })
+                                if (canAuthorizeGitHub) {
+                                    NativeSettingsDivider()
+                                    SettingsRow(
+                                        icon = Icons.Outlined.Key,
+                                        title = strings.text("GitHub 授权"),
+                                        value = "",
+                                        onClick = { showGitHubAuthorization = true },
+                                    )
+                                }
                                 if (onSwitchServer != null) {
                                     NativeSettingsDivider()
                                     SettingsRow(
                                         icon = Icons.Outlined.Dns,
-                                        title = "切换服务",
-                                        value = serverUrl.ifBlank { "选择或连接其他 MoviePilot 实例" },
+                                        title = strings.text("切换服务"),
+                                        value = serverUrl.ifBlank { strings.text("选择或连接其他 MoviePilot 实例") },
                                         onClick = onSwitchServer,
                                     )
                                 }
                                 NativeSettingsDivider()
                                 NativeSettingsItemRow(
                                     icon = Icons.AutoMirrored.Rounded.Logout,
-                                    title = "退出登录（$userName）",
+                                    title = strings.text("退出登录（%@）", userName),
                                     iconTint = colors.danger,
                                     iconContainerColor = colors.danger.copy(alpha = 0.14f),
                                     titleColor = colors.danger,
                                     onClick = {
                                         if (!onLogout()) scope.launch {
-                                            snackbar?.showSnackbar("退出失败，本机登录状态未能安全保存；请重试")
+                                            snackbar?.showSnackbar(strings.text("退出失败，本机登录状态未能安全保存；请重试"))
                                         }
                                     },
                                     trailing = {},
@@ -705,6 +755,7 @@ private fun QuickTile(
     }
 }
 
+/** 设置首页使用同一行样式显示图标、标题、可选状态和入口箭头。 */
 @Composable
 private fun SettingsRow(
     icon: ImageVector,
@@ -729,10 +780,8 @@ private fun SettingsRow(
  * 播放封面动态取色、界面圆角尺度与底部导航栏风格自定义。
  */
 @Composable
-fun AppearanceSettingsScreen(
-    onBack: () -> Unit,
-    canShowFloatingAssistant: Boolean = com.moviepilot.pluginhost.runtime.AndroidAgentPetManager.canShowFloatingAssistant,
-) {
+fun AppearanceSettingsScreen(onBack: () -> Unit) {
+    val strings = rememberMoviePilotStrings()
     val colors = LocalMoviePilotColors.current
     val store = LocalAppearanceStore.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
@@ -742,7 +791,7 @@ fun AppearanceSettingsScreen(
 
     ExpressiveTintedScaffold(
         title = "主题与外观",
-        subtitle = store.summaryText,
+        subtitle = store.summaryText(strings),
         onBack = onBack,
         actions = {
             ExpressiveHeaderActionButton(
@@ -1084,31 +1133,6 @@ fun AppearanceSettingsScreen(
                                     onSelect = { idx -> store.updateNavBarStyle(navOptions[idx]) },
                                 )
                             }
-                            if (canShowFloatingAssistant) {
-                                HorizontalDivider(color = colors.divider)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                        Text("悬浮智能助手按钮", color = colors.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                                        Text("在一级主页面右下角显示可拖拽 AI 助手悬浮球", color = colors.textMuted, fontSize = 12.sp)
-                                    }
-                                    Switch(
-                                        checked = store.showAgentMascot,
-                                        onCheckedChange = {
-                                            if (canShowFloatingAssistant) {
-                                                store.updateShowAgentMascot(it)
-                                            }
-                                        },
-                                        colors = SwitchDefaults.colors(
-                                            checkedTrackColor = colors.accent,
-                                            checkedThumbColor = colors.primaryButtonFg,
-                                        ),
-                                    )
-                                }
-                            }
                         }
                     }
                 }
@@ -1190,6 +1214,19 @@ fun PluginsCenterScreen(
     val facetScope = (facetSession as? SessionState.Authenticated)?.let {
         Triple(it.serverUrl, it.identity.id, it.identity.name)
     }
+    val orderPrefs = remember(context) { context.getSharedPreferences("installed_plugin_order", Context.MODE_PRIVATE) }
+    val orderKey = remember(facetScope) { facetScope?.let { JSONArray(it.toList()).toString() } }
+    var savedOrder by remember(orderKey, pluginSession) {
+        mutableStateOf(runCatching {
+            val ids = JSONArray(orderKey?.let { orderPrefs.getString(it, null) } ?: "[]")
+            List(ids.length()) { ids.getString(it) }
+        }.getOrDefault(emptyList()))
+    }
+    fun saveOrder(ids: List<String>) {
+        if (orderKey == null || pluginSession?.let(repository::isPluginFormSessionCurrent) != true) return
+        savedOrder = ids
+        orderPrefs.edit().putString(orderKey, JSONArray(ids).toString()).apply()
+    }
     val facetSelectionSaver = remember {
         listSaver<Set<String>, String>(save = { it.toList() }, restore = { it.toSet() })
     }
@@ -1197,7 +1234,9 @@ fun PluginsCenterScreen(
     var selectedMarketLabels by rememberSaveable(facetScope, stateSaver = facetSelectionSaver) { mutableStateOf<Set<String>>(emptySet()) }
     var selectedMarketRepositories by rememberSaveable(facetScope, stateSaver = facetSelectionSaver) { mutableStateOf<Set<String>>(emptySet()) }
     var openMarketFacetMenu by remember(facetScope) { mutableStateOf<String?>(null) }
-    var sortMode by remember { mutableStateOf("default") } // default, latest, installs, rating, name
+    var installedSort by remember(facetScope) { mutableStateOf("default") }
+    var marketSort by remember { mutableStateOf("default") }
+    val sortMode = if (pagerState.currentPage == 0) installedSort else marketSort
     var showSortMenu by remember { mutableStateOf(false) }
     val installingIds = remember { mutableStateMapOf<String, Boolean>() }
     var actionSheetPlugin by remember(facetSession) { mutableStateOf<PluginItemDto?>(null) }
@@ -1212,13 +1251,19 @@ fun PluginsCenterScreen(
     // 因而即使 reloadBoth 的市场请求较慢、列表失败或被新读取取代，也无法回放旧 state。
     val authoritativeInstalled = installedListSync?.takeIf { it.session == pluginSession }?.snapshot
         ?: initialInstalledCache.orEmpty()
-    val installedPlugins = remember(authoritativeInstalled, marketPlugins, marketSnapshotIsFresh, completedUpdateIds) {
+    val installedOrder = remember(savedOrder, authoritativeInstalled) {
+        mergeInstalledPluginOrder(savedOrder, authoritativeInstalled.map { it.id })
+    }
+    LaunchedEffect(orderKey, pluginSession, installedOrder) {
+        if (installedOrder != savedOrder) saveOrder(installedOrder)
+    }
+    val installedPlugins = remember(authoritativeInstalled, marketPlugins, marketSnapshotIsFresh, completedUpdateIds, installedOrder) {
         com.moviepilot.rustbridge.PluginUpdateReconciler.reconcileInstalledUpdates(
             installed = authoritativeInstalled,
             freshMarket = marketPlugins.takeIf { marketSnapshotIsFresh },
             fallbackMarket = marketPlugins,
             completedUpdateIds = completedUpdateIds,
-        )
+        ).associateBy { it.id }.let { byId -> installedOrder.mapNotNull(byId::get) }
     }
 
     suspend fun readLists(installed: Boolean, market: Boolean, forceRefresh: Boolean) {
@@ -1395,14 +1440,17 @@ fun PluginsCenterScreen(
                 ) {
                     sortOptions.forEach { (key, label) ->
                         DropdownMenuItem(
-                            text = { Text(label, fontWeight = if (sortMode == key) FontWeight.Bold else FontWeight.Normal) },
+                            text = {
+                                val title = if (pagerState.currentPage == 0 && key == "default") "自定义顺序（长按拖动）" else label
+                                Text(title, fontWeight = if (sortMode == key) FontWeight.Bold else FontWeight.Normal)
+                            },
                             trailingIcon = if (sortMode == key) {
                                 { Icon(Icons.Rounded.Check, contentDescription = null, tint = colors.accent) }
                             } else {
                                 null
                             },
                             onClick = {
-                                sortMode = key
+                                if (pagerState.currentPage == 0) installedSort = key else marketSort = key
                                 showSortMenu = false
                             },
                         )
@@ -1473,7 +1521,8 @@ fun PluginsCenterScreen(
 
             HorizontalPager(state = pagerState, modifier = Modifier.weight(1f)) { pageIdx ->
                 val raw = if (pageIdx == 0) installedPlugins else marketPlugins
-                val filtered = remember(raw, searchQuery, sortMode, selectedMarketAuthors, selectedMarketLabels, selectedMarketRepositories) {
+                val pageSort = if (pageIdx == 0) installedSort else marketSort
+                val filtered = remember(raw, searchQuery, pageSort, selectedMarketAuthors, selectedMarketLabels, selectedMarketRepositories) {
                     val q = searchQuery.trim().lowercase()
                     val searched = if (q.isEmpty()) raw else raw.filter { p ->
                         p.name.lowercase().contains(q) ||
@@ -1489,7 +1538,7 @@ fun PluginsCenterScreen(
                             repositories = selectedMarketRepositories,
                         )
                     } else searched
-                    when (sortMode) {
+                    when (pageSort) {
                         "latest" -> faceted.sortedWith { a, b ->
                             when {
                                 a.addTime > 0 && b.addTime > 0 && a.addTime != b.addTime -> a.addTime.compareTo(b.addTime)
@@ -1524,7 +1573,21 @@ fun PluginsCenterScreen(
                             contentPadding = PaddingValues(start = margin, end = margin, bottom = bottomOverlayInset + 28.dp),
                         )
                     } else {
+                        val listState = rememberLazyListState()
+                        val reorderState = rememberReorderableLazyListState(
+                            listState,
+                            scrollThresholdPadding = PaddingValues(bottom = bottomOverlayInset),
+                        ) { from, to ->
+                            val visible = filtered.map { it.id }
+                            val source = from.key as String
+                            val target = to.key as String
+                            if (source != target && source in visible && target in visible) {
+                                saveOrder(moveInstalledPlugin(installedOrder, visible, source, target))
+                                installedSort = "default"
+                            }
+                        }
                         LazyColumn(
+                            state = listState,
                             contentPadding = PaddingValues(start = margin, end = margin, bottom = bottomOverlayInset + 28.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.fillMaxSize(),
@@ -1553,9 +1616,11 @@ fun PluginsCenterScreen(
                                     }
                                 }
                             }
-                            items(filtered, key = { "${pageIdx}_${it.id}" }) { plugin ->
+                            items(filtered, key = { it.id }) { plugin ->
                                 val isInstalling = installingIds[plugin.id] == true
-                                PluginCardItem(
+                                @Composable
+                                fun Card(cardModifier: Modifier) = PluginCardItem(
+                                    modifier = cardModifier,
                                     plugin = plugin,
                                     authorAvatarUrl = repository.resolveImageUrl(
                                         resolvePluginAuthorAvatarUrl(plugin.authorUrl, plugin.author),
@@ -1574,12 +1639,10 @@ fun PluginsCenterScreen(
                                             onOpenPluginDetail(plugin, false)
                                         }
                                     },
-                                    onCardLongClick = {
-                                        if (plugin.installed) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            actionSheetPlugin = plugin
-                                        }
-                                    },
+                                    onCardLongClick = if (pageIdx == 1 && plugin.installed) ({
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        actionSheetPlugin = plugin
+                                    }) else null,
                                     onInstallOrUpdate = {
                                         scope.launch {
                                             installingIds[plugin.id] = true
@@ -1601,6 +1664,14 @@ fun PluginsCenterScreen(
                                     },
                                     onMoreClick = { actionSheetPlugin = plugin },
                                 )
+                                if (pageIdx == 0) {
+                                    ReorderableItem(reorderState, key = plugin.id) { dragging ->
+                                        val handle = Modifier.longPressDraggableHandle(
+                                            onDragStarted = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+                                        )
+                                        Card(if (dragging) handle.border(2.dp, colors.accent, RoundedCornerShape(colors.cardRadiusDp.dp)) else handle)
+                                    }
+                                } else Card(Modifier)
                             }
                         }
                     }
@@ -2054,12 +2125,13 @@ private fun formatPluginAuthorDisplay(raw: String): String {
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun PluginCardItem(
+    modifier: Modifier,
     plugin: PluginItemDto,
     authorAvatarUrl: String?,
     isInstalledContext: Boolean,
     isInstalling: Boolean,
     onCardClick: () -> Unit,
-    onCardLongClick: () -> Unit,
+    onCardLongClick: (() -> Unit)?,
     onInstallOrUpdate: () -> Unit,
     onMoreClick: () -> Unit,
 ) {
@@ -2095,7 +2167,7 @@ private fun PluginCardItem(
         modifier = Modifier.combinedClickable(
             onClick = onCardClick,
             onLongClick = onCardLongClick,
-        ),
+        ).then(modifier),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // 上半区：图标主色渐变 Banner

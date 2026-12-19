@@ -8,7 +8,7 @@ import { image } from '@kit.ImageKit';
 import {
   PlaybackInfoOptions, PlaybackInformation, PlaybackInfoView,
   PlaybackScaleMode,
-  PlaybackPreferencesStore
+  PlaybackPreferencesStore, HarmonySubtitleFonts
 } from '@moviepilot/design_system';
 import {
   RustCoreBridge,
@@ -42,6 +42,7 @@ import {
   formatMediaDurationMs,
   formatSignedDeltaSec,
   buildPlaybackResumeKey,
+  closeLocalPlaybackStream,
   isChineseLanguageTrack,
   mapExternalSubtitlesToOptions
 } from './MediaPlayerModels';
@@ -157,6 +158,8 @@ export struct NativeMediaPlayerView {
   @State private isSubtitleLoading: boolean = false;
   @State private failedSubId: string = '';
   @State private activeSubtitleText: string = '';
+  @State private subtitleFontFamilies: string = 'HarmonyOS Sans';
+  private subtitleFontLoadGeneration: number = 0;
 
   @State private audioTrackOptions: HarmonyAudioTrackOption[] = [];
   @State private selectedAudioTrackIndex: number = -1;
@@ -564,6 +567,7 @@ export struct NativeMediaPlayerView {
     this.resetControlsAutoHideTimer();
   }
 
+  /** 进入播放页时按设备字库准备文本字幕的字体，沿用独立的音频会话。 */
   aboutToAppear(): void {
     this.viewDisappeared = false;
     this.displayTitle = this.request.title;
@@ -580,6 +584,7 @@ export struct NativeMediaPlayerView {
         this.showLyricsStage = false;
       }
     } else {
+      this.loadSubtitleFontFamilies();
       this.entryWindowOrientation = this.effectiveLandscape()
         ? window.Orientation.LANDSCAPE
         : window.Orientation.PORTRAIT;
@@ -611,9 +616,21 @@ export struct NativeMediaPlayerView {
     }
   }
 
+  /** 仅当前仍可见的播放页接收字体准备结果。 */
+  private loadSubtitleFontFamilies(): void {
+    const generation = ++this.subtitleFontLoadGeneration;
+    this.subtitleFontFamilies = 'HarmonyOS Sans';
+    const context = this.getUIContext().getHostContext();
+    if (!context) { return; }
+    HarmonySubtitleFonts.playbackFamilies(context).then((families: string) => {
+      if (generation === this.subtitleFontLoadGeneration) { this.subtitleFontFamilies = families; }
+    }).catch(() => {});
+  }
+
   /** 页面退出后取消展示和采样，画中画仍可持有播放器。 */
   aboutToDisappear(): void {
     this.viewDisappeared = true;
+    this.subtitleFontLoadGeneration++;
     this.clearPlaybackInfo();
     this.clearControlsAutoHideTimer();
     this.clearResumeBannerTimer();
@@ -642,6 +659,7 @@ export struct NativeMediaPlayerView {
       this.stopEncoding();
       this.pipController.destroy().catch(() => {});
       this.releaseVideoPlayerResources();
+      closeLocalPlaybackStream(this.request);
     }
   }
 
@@ -973,6 +991,18 @@ export struct NativeMediaPlayerView {
     this.initVideoPlayer(this.activeVideoReq, carryMs, normalized, this.isPlaying, true).catch(() => {});
   }
 
+  /** 光盘硬解时钟已推进但未输出首帧时，沿用当前光盘流并在同一位置切至软解。 */
+  private retryBluRayUsingSoftwareDecode(req: HarmonyPlaybackRequest, startMs: number, positionMs: number): boolean {
+    const duration = req.bluRayDurationMs;
+    if (duration === undefined || positionMs - startMs < 1600 || positionMs >= duration - 500 ||
+      this.enhancedPlayer.hasRenderedVideo()) {
+      return false;
+    }
+    this.suppressStopForEngineSwitch = true;
+    this.initVideoPlayer(req, positionMs, 'enhanced', true, true, true).catch(() => {});
+    return true;
+  }
+
   /** 标记失败直连并按清单顺序选择后续路线。 */
   private tryFallbackVideoRoute(req: HarmonyPlaybackRequest): boolean {
     const curKind = (req.activeRouteKind ?? '').trim();
@@ -1044,6 +1074,7 @@ export struct NativeMediaPlayerView {
     if (engineOverride === 'native' || engineOverride === 'enhanced') {
       return engineOverride;
     }
+    if (req.bluRayDurationMs !== undefined) { return 'enhanced'; }
     const hasAssOrPgs = (req.subtitles ?? []).some((s: HarmonySubtitleOption) => {
       const probe = `${s.format ?? ''} ${s.url ?? ''}`.toLowerCase();
       return probe.includes('ass') || probe.includes('ssa') || probe.includes('pgs') || probe.includes('sup');
@@ -1068,7 +1099,8 @@ export struct NativeMediaPlayerView {
     startPosOverrideMs?: number,
     engineOverride?: string,
     autoPlay: boolean = true,
-    keepSession: boolean = false
+    keepSession: boolean = false,
+    softwareDecodeRetry: boolean = false
   ): Promise<void> {
     if (!keepSession) {
       this.invalidateQuality();
@@ -1110,7 +1142,7 @@ export struct NativeMediaPlayerView {
     const carriedStartMs = startPosOverrideMs !== undefined ? Math.max(0, startPosOverrideMs) : 0;
     this.positionMs = carriedStartMs;
     if (!isHotSwitch) {
-      this.durationMs = 0;
+      this.durationMs = req.bluRayDurationMs ?? 0;
       this.progress = 0;
       this.activeSubtitleText = '';
       this.externalSubCues = [];
@@ -1147,7 +1179,7 @@ export struct NativeMediaPlayerView {
         startPositionMs: effectiveStartMs,
         autoPlay: autoPlay,
         speed: HARMONY_SPEED_VALUES[this.speedIndex] ?? 1.0,
-        forceSoftwareDecode: PlaybackPreferencesStore.getDecodeMode() === 'sw_force',
+        forceSoftwareDecode: softwareDecodeRetry || PlaybackPreferencesStore.getDecodeMode() === 'sw_force',
         largeBuffer: PlaybackPreferencesStore.getBufferProfile() === 'large'
       };
       this.enhancedPlayer.load(cfg, {
@@ -1156,7 +1188,7 @@ export struct NativeMediaPlayerView {
           this.videoReadyForControls = true;
           this.isBuffering = false;
           this.isPlaying = autoPlay;
-          if (durMs > 0) {
+          if (durMs > 0 && req.bluRayDurationMs === undefined) {
             this.durationMs = durMs;
           }
           if (!isHotSwitch && effectiveStartMs > 30000) {
@@ -1182,9 +1214,13 @@ export struct NativeMediaPlayerView {
         },
         onProgress: (posMs: number, durMs: number, playing: boolean) => {
           if (gen !== this.videoLoadGeneration) { return; }
+          if (playing && !cfg.forceSoftwareDecode && !this.isDraggingSlider &&
+            this.panMode !== 'scrub' && this.retryBluRayUsingSoftwareDecode(req, effectiveStartMs, posMs)) {
+            return;
+          }
           this.isPlaying = playing;
           if (playing) { this.schedulePlaybackSplash(); }
-          if (durMs > 0) {
+          if (durMs > 0 && req.bluRayDurationMs === undefined) {
             this.durationMs = durMs;
           }
           if (!this.isDraggingSlider && this.panMode !== 'scrub') {
@@ -1293,7 +1329,7 @@ export struct NativeMediaPlayerView {
 
       player.on('durationUpdate', (dur: number) => {
         if (gen !== this.videoLoadGeneration) { return; }
-        this.durationMs = Math.max(0, dur);
+        this.durationMs = req.bluRayDurationMs ?? Math.max(0, dur);
       });
 
       player.on('bufferingUpdate', (infoType: media.BufferingInfoType, _val: number) => {
@@ -1556,6 +1592,7 @@ export struct NativeMediaPlayerView {
             this.stopEncoding();
             this.pipController.destroy().catch(() => {});
             this.releaseVideoPlayerResources();
+            closeLocalPlaybackStream(this.request);
           }
         }
       }
@@ -1697,7 +1734,8 @@ export struct NativeMediaPlayerView {
 
   /** 为增强内核起播阶段匹配首选外挂字幕（遵循显式 URL -> 显式语言 -> 中文偏好优先级）。 */
   private applyInitialExternalSubtitleForEnhanced(req: HarmonyPlaybackRequest): void {
-    const extList = this.subtitleOptions.filter((s: HarmonySubtitleOption) => s.isExternal && (s.url ?? '').trim().length > 0);
+    const extList = this.subtitleOptions.filter((s: HarmonySubtitleOption) =>
+      s.isExternal && ((s.url ?? '').trim().length > 0 || s.localText !== undefined));
     if (extList.length === 0) {
       return;
     }
@@ -1741,6 +1779,7 @@ export struct NativeMediaPlayerView {
     return Math.max(0, this.positionMs);
   }
 
+  /** 选取内封、本机或远程外挂字幕，迟到的读取不得替换已切换的轨道。 */
   private async selectSubtitleOption(opt: HarmonySubtitleOption | null): Promise<void> {
     const subSeq = ++this.subtitleLoadSeq;
     const player = this.videoPlayer;
@@ -1752,6 +1791,7 @@ export struct NativeMediaPlayerView {
       }
       this.activeEmbeddedSubTrackIndex = -1;
     }
+    if (subSeq !== this.subtitleLoadSeq) { return; }
 
     this.activeSubtitleText = '';
     this.externalSubCues = [];
@@ -1767,40 +1807,31 @@ export struct NativeMediaPlayerView {
     }
 
     this.selectedSubId = opt.id;
-    if (opt.isExternal && opt.url && opt.url.trim().length > 0) {
+    if (opt.isExternal && (opt.localText !== undefined || (opt.url ?? '').trim().length > 0)) {
       this.activeSubIsExternal = true;
       this.failedSubId = '';
-      const cleanSubUrl = opt.url.trim();
-      const cachedCues = this.externalSubCueCache.get(cleanSubUrl);
-      if (cachedCues && cachedCues.length > 0) {
-        this.isSubtitleLoading = false;
-        this.externalSubCues = cachedCues;
-        this.activeSubtitleText = findActiveSubtitleText(this.externalSubCues, this.resolveLiveVideoPositionMs());
-        if (this.videoStartedSent) {
-          this.dispatchVideoSync('track_change', !this.isPlaying);
-        }
-        return;
-      }
-
-      this.isSubtitleLoading = true;
-      const gen = this.videoLoadGeneration;
+      const cleanSubUrl = opt.url?.trim() ?? '';
+      const cacheKey = opt.localText === undefined ? cleanSubUrl : opt.id;
+      let parsedCues = this.externalSubCueCache.get(cacheKey);
       const targetId = opt.id;
-      const raw = await MoviePilotRepository.shared().fetchSubtitleOrLyricsText(cleanSubUrl, false);
-      if (gen !== this.videoLoadGeneration || subSeq !== this.subtitleLoadSeq || this.selectedSubId !== targetId) {
-        return;
+      if (!parsedCues) {
+        this.isSubtitleLoading = opt.localText === undefined;
+        const gen = this.videoLoadGeneration;
+        const raw = opt.localText ?? await MoviePilotRepository.shared().fetchSubtitleOrLyricsText(cleanSubUrl, false);
+        if (gen !== this.videoLoadGeneration || subSeq !== this.subtitleLoadSeq || this.selectedSubId !== targetId) {
+          return;
+        }
+        parsedCues = parseSubtitleText(raw ?? '', opt.format ?? '');
+        if (parsedCues.length > 0) { this.externalSubCueCache.set(cacheKey, parsedCues); }
       }
       this.isSubtitleLoading = false;
-      if (!raw || raw.trim().length === 0) {
+      if (parsedCues.length === 0) {
         this.failedSubId = targetId;
         this.selectedSubId = 'off';
         this.activeSubIsExternal = false;
         this.activeSubtitleText = '';
         this.showTransientHud('xmark', '外挂字幕加载失败，可在字幕面板点击重试', 2400);
         return;
-      }
-      const parsedCues = parseSubtitleText(raw, opt.format ?? '');
-      if (parsedCues.length > 0) {
-        this.externalSubCueCache.set(cleanSubUrl, parsedCues);
       }
       this.externalSubCues = parsedCues;
       const livePos = this.resolveLiveVideoPositionMs();
@@ -4231,6 +4262,7 @@ export struct NativeMediaPlayerView {
           Column() {
             Text(this.activeSubtitleText)
               .fontSize(Math.round((this.effectiveLandscape() ? 18 : 15) * this.subtitleScalePref))
+              .fontFamily(this.subtitleFontFamilies)
               .fontWeight(FontWeight.Medium)
               .fontColor(Color.White)
               .textAlign(TextAlign.Center)
@@ -4242,7 +4274,7 @@ export struct NativeMediaPlayerView {
           }
           .constraintSize({ maxWidth: '86%' })
           .position({
-            x: '7%',
+            left: '7%',
             bottom: (this.controlsVisible && !this.isLocked)
               ? Math.max(96, this.safeBottomVp + (this.isShortLandscape() ? 78 : 96))
               : Math.max(24, this.safeBottomVp + 16)

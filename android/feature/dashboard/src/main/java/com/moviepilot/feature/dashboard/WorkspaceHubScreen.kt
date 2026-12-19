@@ -61,6 +61,8 @@ import com.moviepilot.designsystem.ExpressiveHeaderActionButton
 import com.moviepilot.designsystem.ExpressiveTintedScaffold
 import com.moviepilot.designsystem.LocalBottomOverlayInset
 import com.moviepilot.designsystem.LocalMoviePilotColors
+import com.moviepilot.designsystem.moviePilotText
+import com.moviepilot.designsystem.petCardEdge
 import com.moviepilot.rustbridge.MediaServerLibraryDto
 import com.moviepilot.rustbridge.MoviePilotRepository
 import com.moviepilot.rustcore.PermissionsFfi
@@ -117,6 +119,8 @@ fun WorkspaceHubScreen(
     val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
     val canShowResources = canSearch && resourceSearchEnabled
     val canShowDownloads = canManage && resourceSearchEnabled
+    val downloadsTitle = moviePilotText("下载管理")
+    val filesTitle = moviePilotText("文件管理")
 
     val featureItems = buildList {
         if (isAdmin) {
@@ -196,14 +200,14 @@ fun WorkspaceHubScreen(
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 CompactHorizontalBentoCard(
-                                    title = "下载管理",
+                                    title = downloadsTitle,
                                     icon = Icons.Rounded.Download,
                                     tint = colors.info,
                                     onClick = onOpenDownloads,
                                     modifier = Modifier.fillMaxWidth().height(68.dp),
                                 )
                                 CompactHorizontalBentoCard(
-                                    title = "文件管理",
+                                    title = filesTitle,
                                     icon = Icons.Rounded.Folder,
                                     tint = Color(0xFF5CB8FA),
                                     onClick = onOpenFiles,
@@ -226,14 +230,14 @@ fun WorkspaceHubScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             CompactHorizontalBentoCard(
-                                title = "下载管理",
+                                title = downloadsTitle,
                                 icon = Icons.Rounded.Download,
                                 tint = colors.info,
                                 onClick = onOpenDownloads,
                                 modifier = Modifier.weight(1f).height(68.dp),
                             )
                             CompactHorizontalBentoCard(
-                                title = "文件管理",
+                                title = filesTitle,
                                 icon = Icons.Rounded.Folder,
                                 tint = Color(0xFF5CB8FA),
                                 onClick = onOpenFiles,
@@ -250,7 +254,7 @@ fun WorkspaceHubScreen(
                 item(key = "bento_files_only") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         CompactHorizontalBentoCard(
-                            title = "文件管理",
+                            title = filesTitle,
                             icon = Icons.Rounded.Folder,
                             tint = Color(0xFF5CB8FA),
                             onClick = onOpenFiles,
@@ -362,7 +366,7 @@ private fun BentoFlatContainer(
         border = BorderStroke(0.75.dp, borderColor),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
-        modifier = modifier,
+        modifier = modifier.petCardEdge(),
     ) {
         Box(
             modifier = Modifier
@@ -500,6 +504,7 @@ private fun CompactHorizontalBentoCard(
     }
 }
 
+/** 工作台的整理历史快捷入口，沿用当前实例语言。 */
 @Composable
 private fun HistoryStripBentoCard(
     onClick: () -> Unit,
@@ -523,12 +528,12 @@ private fun HistoryStripBentoCard(
         ) {
             Icon(
                 imageVector = Icons.Rounded.History,
-                contentDescription = "整理历史",
+                contentDescription = moviePilotText("整理历史"),
                 tint = colors.info,
                 modifier = Modifier.size(22.dp),
             )
             Text(
-                text = "整理历史",
+                text = moviePilotText("整理历史"),
                 color = colors.textPrimary,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -536,7 +541,7 @@ private fun HistoryStripBentoCard(
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = "入库与重整理",
+                text = moviePilotText("入库与重整理"),
                 color = colors.textSecondary,
                 fontSize = 12.sp,
                 maxLines = 1,

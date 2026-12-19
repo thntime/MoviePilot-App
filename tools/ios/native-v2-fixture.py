@@ -3,7 +3,9 @@
 
 import argparse
 import base64
+import hashlib
 from collections import Counter
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -16,6 +18,22 @@ import time
 import zlib
 import uuid
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+
+
+def agent_audio_fixture():
+    """生成十秒低音量方波，验证播放器可持续播放并可手动停止。"""
+    pcm = (b"\x81" * 16 + b"\x7f" * 16) * 2500
+    return struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", len(pcm) + 36, b"WAVE", b"fmt ", 16,
+                       1, 1, 8000, 8000, 1, 8, b"data", len(pcm)) + pcm
+
+
+def agent_document_fixtures():
+    """返回可由系统预览和分享的合成附件。"""
+    return {
+        "picture": ("image", "示例图片.png", "image/png", base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")),
+        "document": ("file", "示例文档.txt", "text/plain", b"MoviePilot synthetic attachment\n"),
+    }
 
 
 def agent_history_fixture(rich=False, choice=False, traditional=False, nullable_choice=False):
@@ -89,9 +107,6 @@ def system_environment():
         "MODULE_ENABLE": {"test": True, "old": False},
         "MOVIEPILOT_AUTO_UPDATE": True, "APP_DOMAIN": "https://example.test",
         "RECOGNIZE_SOURCE": "themoviedb", "SCRAP_SOURCE": "themoviedb",
-        "MOVIE_RENAME_FORMAT": "{{title}}-{{year}}{{fileExt}}",
-        "TV_RENAME_FORMAT": "{{title}}/{{season_episode}}{{fileExt}}",
-        "MUSIC_RENAME_FORMAT": "{{artist}}/{{title}}{{fileExt}}",
         "SEARCH_SOURCE": "themoviedb",
         "SCRAP_FOLLOW_TMDB": True,
         "SUBSCRIBE_MODE": "spider",
@@ -104,6 +119,8 @@ def system_environment():
         "TORRENT_TAG": "MOVIEPILOT",
         "MEDIASERVER_SYNC_INTERVAL": 6,
         "GLOBAL_IMAGE_CACHE": True,
+        "AI_AGENT_ENABLE": True,
+        "LLM_MODEL": "synthetic-assistant-model",
         "DEBUG": False,
         "LOG_LEVEL": "INFO",
         "TZ": "Asia/Shanghai",
@@ -434,14 +451,18 @@ class NativeHandler(BaseHTTPRequestHandler):
                 if name not in self.server.profiles or mode not in {
                     "task-settings", "ready", "new", "otp", "expired", "unavailable", "slow", "native-passkey",
                     "discovery-only", "resource-search-only", "search-failed", "storage-failed", "downloader-partial",
-                    "schedule-updated", "schedule-failed",
-                    "partial-discovery-failed", "subscribe-failed", "mediaserver", "emby-quality", "multipart",
+                    "schedule-updated", "schedule-failed", "message-pages", "calendar-week-pages",
+                    "partial-discovery-failed", "subscribe-failed", "subscribe-large-body",
+                    "subscribe-share-pages", "subscribe-popular-pages",
+                    "mediaserver", "mediaserver-index", "emby-quality", "multipart",
                     "logs-empty", "logs-failed", "pet-cookie-refresh-once", "animated-images", "plugin-images",
                     "watch-state", "watch-state-refreshed", "vue-no-close", "cookie-artwork", "storage-instances",
-                    "file-recognition", "file-recognition-empty", "file-recognition-rejected",
+                    "file-recognition", "file-recognition-empty", "file-recognition-rejected", "history-pages",
                     "dashboard-mixed", "agent-disabled", "agent-entry-hidden", "resource-search-disabled", "music-ready", "music-disabled",
                     "music-disabled-refreshed", "music-subscription",
                     "agent-message-replacement", "agent-bootstrap-delayed", "agent-v2-existing", "agent-v2-new",
+                    "agent-directory-pages",
+                    "agent-v2-reopen", "agent-v2-manual", "agent-v2-audio", "agent-v2-documents",
                     "agent-callback-success", "agent-callback-rejected", "agent-callback-malformed",
                     "agent-callback-resume", "agent-callback-claimed",
                     "agent-callback-delayed", "agent-callback-traditional", "agent-callback-traditional-null", "agent-steering-ack",
@@ -466,7 +487,8 @@ class NativeHandler(BaseHTTPRequestHandler):
                     "agent-processing-false-eof-ack-direct-done", "agent-processing-false-eof-ack-direct-error",
                     "agent-processing-true-stop-alias",
                     "settings-read-failed", "settings-malformed", "settings-save-failed", "settings-partial-save-failed",
-                    "workflow-conflict", "workflow-incomplete", "workflow-malformed", "workflow-duplicate", "site-duplicate",
+                    "workflow-conflict", "workflow-incomplete", "workflow-malformed", "workflow-duplicate",
+                    "workflow-community-pages", "site-duplicate",
                 }:
                     raise ValueError()
             except (KeyError, ValueError, TypeError):
@@ -487,6 +509,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                     self.server.agent_phase_release[name] = {
                         phase: threading.Event() for phase in ("callback", "main", "protected", "ack", "parallel", "processing-check", "processing-done", "processing-stop", "processing-retry", "processing-final")
                     }
+                    profile.pop("github_configured", None)
                     profile.pop("storage_files", None)
                     profile.pop("setting_values", None)
                     profile.pop("setting_writes", None)
@@ -581,9 +604,6 @@ class NativeHandler(BaseHTTPRequestHandler):
                             ],
                         }
                     ]
-                    profile.pop("classification", None)
-                    profile.pop("reviewed", None)
-                    profile.pop("validated", None)
                     profile["env"] = system_environment()
                     profile["user_configs"] = {}
                     profile["mediaserver_bindings"] = {}
@@ -616,6 +636,24 @@ class NativeHandler(BaseHTTPRequestHandler):
                         nullable_choice=mode == "agent-callback-traditional-null")
                     if mode == "agent-v2-new":
                         profile["agent_sessions"] = []
+                    if mode == "agent-directory-pages":
+                        for index in range(2, 62):
+                            row = agent_processing_history(f"sess-{index}", False, f"助手旧会话正文 {index}")
+                            row["title"] = f"合成历史会话 {index}"
+                            profile["agent_sessions"].append(row)
+                    if mode == "agent-v2-audio":
+                        audio = agent_audio_fixture()
+                        profile["agent_sessions"][0]["messages"][1]["attachments"] = [{
+                            "kind": "audio", "name": "示例语音.wav", "mime_type": "audio/wav",
+                            "url": "message/agent/file/sample", "size": len(audio),
+                            "sha256": hashlib.sha256(audio).hexdigest(),
+                        }]
+                    if mode == "agent-v2-documents":
+                        profile["agent_sessions"][0]["messages"][1]["attachments"] = [
+                            {"kind": kind, "name": filename, "mime_type": mime, "url": f"message/agent/file/{key}",
+                             "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+                            for key, (kind, filename, mime, payload) in agent_document_fixtures().items()
+                        ]
                     if mode.startswith("agent-processing-"):
                         profile["agent_sessions"][0]["is_processing"] = "-true-" in mode
                         if "-stop-late-" in mode or mode.endswith("-stop-alias"):
@@ -632,14 +670,18 @@ class NativeHandler(BaseHTTPRequestHandler):
         parts = [unquote(segment) for segment in path.strip("/").split("/") if segment]
         name = parts[0] if parts else ""
         endpoint = "/".join(parts[1:])
-        if name in self.server.profiles and (endpoint.startswith("api/v1/system/notification/template/")
-                or endpoint in {"api/v1/notification/channels", "api/v1/notification/channels/probe/connection",
-                                "api/v1/notification/channels/probe/notification", "api/v1/system/setting/NotificationTemplates",
-                                "api/v1/system/setting/NotificationSwitchs", "api/v1/system/setting/NotificationSendTime"}):
+        if name in self.server.profiles and endpoint.startswith("api/v1/github/auth/"):
+            self.github_authorization_endpoint(name, endpoint, body)
+            return
+        if name in self.server.profiles and endpoint in {
+            "api/v1/notification/channels", "api/v1/notification/channels/probe/connection",
+            "api/v1/notification/channels/probe/notification",
+            "api/v1/system/setting/NotificationSwitchs", "api/v1/system/setting/NotificationSendTime",
+        }:
             self.notice_endpoint(name, endpoint, body)
             return
-        if name in self.server.profiles and endpoint.startswith("api/v1/media/classification/"):
-            self.classification_endpoint(name, endpoint, body)
+        if name in self.server.profiles and (self.command, endpoint) == ("GET", "api/v1/media/classification/policy"):
+            self.directory_categories_endpoint(name, endpoint)
             return
         if name in self.server.profiles and (self.command, endpoint) in {
             ("GET", "api/v1/site/3"), ("PUT", "api/v1/site"), ("POST", "api/v1/site"),
@@ -687,6 +729,11 @@ class NativeHandler(BaseHTTPRequestHandler):
                 self.mediaserver_stream_info_endpoint(name)
                 return
         if name in self.server.profiles and self.command == "GET":
+            if endpoint == "api/v1/search/title/stream" or re.fullmatch(
+                r"api/v1/search/media/1[0-9]{2}/stream", endpoint
+            ):
+                self.search_stream_endpoint(name, endpoint)
+                return
             if endpoint == "api/v1/media/recognize_file":
                 self.file_recognition_endpoint(name)
                 return
@@ -775,6 +822,9 @@ class NativeHandler(BaseHTTPRequestHandler):
                 self.image_endpoint(name, endpoint)
                 return
         if name in self.server.profiles and self.command == "POST":
+            if endpoint in {"api/v1/transfer/manual", "api/v1/transfer/manual/target-path", "api/v1/transfer/manual/history"}:
+                self.manual_transfer_endpoint(name, endpoint, body)
+                return
             if endpoint == "api/v1/media/status":
                 self.media_status_endpoint(name, body)
                 return
@@ -959,6 +1009,7 @@ class NativeHandler(BaseHTTPRequestHandler):
             "api/v1/mediaserver/latest",
             "api/v1/mediaserver/library",
             "api/v1/mediaserver/browse",
+            "api/v1/mediaserver/browse/index",
             "api/v1/mediaserver/filters",
             "api/v1/mediaserver/detail",
             "api/v1/mediaserver/seasons",
@@ -982,6 +1033,7 @@ class NativeHandler(BaseHTTPRequestHandler):
             "api/v1/message/web",
             "api/v1/storage/catalog",
             "api/v1/storage/options",
+            "api/v1/storage/directories",
             "api/v1/system/env",
             "api/v1/system/module-settings",
             "api/v1/subscribe/calendar",
@@ -989,6 +1041,9 @@ class NativeHandler(BaseHTTPRequestHandler):
             "api/v1/subscribe/shares",
             "api/v1/message/agent/commands",
             "api/v1/message/agent/history-capabilities",
+            "api/v1/message/agent/file/sample",
+            "api/v1/message/agent/file/picture",
+            "api/v1/message/agent/file/document",
             "api/v1/message/agent/sessions",
             "api/v1/dashboard/cpu",
             "api/v1/dashboard/network",
@@ -1016,6 +1071,26 @@ class NativeHandler(BaseHTTPRequestHandler):
             elif endpoint.startswith("api/v1/discover/"):
                 profile["counts"][f"discover:{endpoint.rsplit('/', 1)[-1]}:{page}"] += 1
             mode = profile["mode"]
+        file_id = endpoint.rsplit("/", 1)[-1]
+        agent_resource = None
+        if endpoint.startswith("api/v1/message/agent/file/"):
+            if mode == "agent-v2-audio" and file_id == "sample":
+                agent_resource = ("audio/wav", agent_audio_fixture())
+            elif mode == "agent-v2-documents" and file_id in agent_document_fixtures():
+                _, _, mime, payload = agent_document_fixtures()[file_id]
+                agent_resource = (mime, payload)
+        if agent_resource:
+            if (self.headers.get("Authorization") or
+                    self.headers.get("Cookie") != f"MoviePilot={self.resource_token(name)}"):
+                self.reply(401, {"success": False})
+                return
+            mime, payload = agent_resource
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if mode == "expired" or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}":
             self.reply(401, {"success": False})
             return
@@ -1044,6 +1119,7 @@ class NativeHandler(BaseHTTPRequestHandler):
             ("search-failed", "api/v1/media/search"),
             ("storage-failed", "api/v1/dashboard/storage"),
             ("partial-discovery-failed", "api/v1/discover/tmdb_tvs"),
+            ("subscribe-failed", "api/v1/subscribe"),
         }:
             self.reply(503, {"success": False})
             return
@@ -1124,6 +1200,20 @@ class NativeHandler(BaseHTTPRequestHandler):
                     for row in self.server.profiles[name]["agent_sessions"]
                 ]
                 release = self.server.agent_bootstrap_release[name]
+                if mode == "agent-directory-pages" and page in {"1", "2", "3"}:
+                    key = f"agent-directory:page:{page}"
+                    self.server.profiles[name]["counts"][key] += 1
+                    fail = page == "2" and self.server.profiles[name]["counts"][key] == 1
+            if mode == "agent-directory-pages":
+                if query.get("count") != ["30"] or page not in {"1", "2", "3"}:
+                    self.reply(422, {"success": False})
+                    return
+                if fail:
+                    self.reply(503, {"success": False})
+                    return
+                # 中间批次模拟近期目录排序变化时的重复数据。
+                begin = 60 if page == "3" else 0
+                value = value[begin:begin + 30]
             if mode == "agent-bootstrap-delayed" and not self.wait_for_agent_bootstrap(name, release):
                 return
         elif re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+", endpoint):
@@ -1231,7 +1321,31 @@ class NativeHandler(BaseHTTPRequestHandler):
         elif endpoint == "api/v1/history/transfer":
             with self.server.lock:
                 rows = list(self.server.profiles[name]["history"])
-            value = {"list": rows, "total": len(rows)}
+            if mode == "history-pages":
+                rows = [{"id": 1000 + index, "title": f"分页整理记录 {index:03d}", "type": "电影",
+                         "status": index <= 90, "src": "/downloads/unique-tail.mkv" if index == 121 else "/downloads/dummy.mkv",
+                         "dest": "/library/dummy.mkv", "date": "2026-12-14 10:00:00"}
+                        for index in range(1, 122)]
+            search = query.get("title", [""])[0].strip()
+            status = query.get("status", [""])[0]
+            if search:
+                rows = [row for row in rows
+                        if any(search.lower() in str(row.get(part, "")).lower() for part in ("title", "src", "dest"))]
+            if status in {"true", "false"}:
+                rows = [row for row in rows if bool(row.get("status")) == (status == "true")]
+            size = int(query.get("count", ["30"])[0])
+            index = (int(page) - 1) * size
+            if mode == "history-pages":
+                with self.server.lock:
+                    counter = f"history-page:{status or 'all'}:{page}"
+                    profile["counts"][counter] += 1
+                    first_failed_page = counter == "history-page:false:2" and profile["counts"][counter] == 1
+                    if search:
+                        profile["counts"]["history-page:search"] += 1
+                if first_failed_page:
+                    self.reply(503, {"success": False, "message": "合成的第二页读取失败"})
+                    return
+            value = {"list": rows[index:index + size], "total": len(rows)}
         elif endpoint == "api/v1/transfer/queue":
             value = [
                 {
@@ -1261,6 +1375,8 @@ class NativeHandler(BaseHTTPRequestHandler):
             ]
         elif endpoint == "api/v1/storage/options":
             value = self.storage_options(mode)
+        elif endpoint == "api/v1/storage/directories":
+            value = []
         elif endpoint == "api/v1/workflow":
             with self.server.lock:
                 value = list(self.server.profiles[name]["workflows"])
@@ -1275,6 +1391,28 @@ class NativeHandler(BaseHTTPRequestHandler):
             with self.server.lock:
                 value = list(self.server.profiles[name]["users"])
         elif endpoint == "api/v1/message/web":
+            if mode == "message-pages":
+                if query.get("count") != ["20"] or page not in {"1", "2", "3"}:
+                    self.reply(422, {"success": False})
+                    return
+                with self.server.lock:
+                    counts = self.server.profiles[name]["counts"]
+                    key = f"messages:page:{page}"
+                    counts[key] += 1
+                    unavailable = page == "2" and counts[key] == 1
+                if unavailable:
+                    self.reply(503, {"success": False})
+                    return
+                if page == "3":
+                    value = [
+                        {"id": 980, "mtype": "订阅", "title": "第三页的合成订阅", "text": "此前两页均无订阅通知"},
+                        {"id": 981, "mtype": "整理", "title": "第三页的合成整理"},
+                    ]
+                else:
+                    # 第二页模拟新近记录变动造成的整页重叠。
+                    value = [{"id": 1000 - i, "mtype": "整理", "title": f"合成整理 {i:02d}"} for i in range(20)]
+                self.reply(200, {"success": True, "message": "", "data": value})
+                return
             value = [
                 {
                     "id": 901, "mtype": "订阅", "title": "合成追剧 S01 已开始下载",
@@ -1319,6 +1457,13 @@ class NativeHandler(BaseHTTPRequestHandler):
         elif endpoint == "api/v1/subscribe":
             with self.server.lock:
                 value = list(self.server.profiles[name]["sub_items"])
+            if mode == "subscribe-large-body":
+                # 超过旧版 4 MiB 上限的有效信封，保持同样两条数据避免回归依赖大量卡片渲染。
+                self.reply(200, {
+                    "success": True, "message": "", "data": value,
+                    "padding": "x" * (5 * 1024 * 1024),
+                })
+                return
         elif re.fullmatch(r"api/v1/subscribe/[0-9]+", endpoint):
             sub_id = int(endpoint.rsplit("/", 1)[-1])
             with self.server.lock:
@@ -1328,11 +1473,34 @@ class NativeHandler(BaseHTTPRequestHandler):
                 return
             value = dict(matched)
         elif endpoint == "api/v1/subscribe/popular":
+            if mode == "subscribe-popular-pages":
+                self.subscribe_popular_fixture(name, query)
+                return
             stype = query.get("stype", ["电影"])[0]
             item = self.media(101 if stype == "电影" else 111, stype)
             item["popularity"] = 420
-            value = [item]
+            value = [item] if page == "1" else []
         elif endpoint == "api/v1/subscribe/shares":
+            if mode == "subscribe-share-pages" and query.get("name"):
+                if query.get("name") != ["galaxy"] or query.get("count") != ["30"] or page not in {"1", "2", "3"}:
+                    self.reply(422, {"success": False})
+                    return
+                with self.server.lock:
+                    counts = self.server.profiles[name]["counts"]
+                    key = f"share-search:page:{page}"
+                    counts[key] += 1
+                    fail = page == "2" and counts[key] == 1
+                if fail:
+                    self.reply(503, {"success": False})
+                    return
+                indexes = range(1, 31) if page != "3" else [61]
+                value = [
+                    {"id": 1000 + i, "name": f"galaxy media {i}", "share_title": f"合成分享规则 {i:02d}",
+                     "type": "电影", "media_source": "themoviedb", "media_id": str(9000 + i)}
+                    for i in indexes
+                ]
+                self.reply(200, {"success": True, "message": "", "data": value})
+                return
             value = [{
                 "id": 601, "subscribe_id": 702, "share_title": "合成 4K 杜比洗版",
                 "share_comment": "仅保留中字与杜比视界高码率版本", "share_user": "社区影迷",
@@ -1347,6 +1515,35 @@ class NativeHandler(BaseHTTPRequestHandler):
                 self.reply(422, {"detail": "start/end required"})
                 return
             start = query["start"][0]
+            if mode == "calendar-week-pages":
+                try:
+                    start_date = date.fromisoformat(start)
+                    end_date = date.fromisoformat(query["end"][0])
+                except ValueError:
+                    self.reply(422, {"success": False})
+                    return
+                if (start_date.weekday() != 6 or end_date - start_date != timedelta(days=7)
+                        or query.get("count") != ["100"] or page not in {"1", "2"}):
+                    self.reply(422, {"success": False})
+                    return
+                with self.server.lock:
+                    counts = self.server.profiles[name]["counts"]
+                    key = f"calendar-week:page:{page}"
+                    counts[key] += 1
+                    fail = page == "2" and counts[key] == 1
+                if fail:
+                    self.reply(503, {"success": False})
+                    return
+                rows = range(1, 101) if page == "1" else [101]
+                later_in_week = (start_date + timedelta(days=4)).isoformat()
+                payload = {"items": [
+                    {"date": start if index == 101 else later_in_week, "episodes": [],
+                     "subscribe": {"id": 9700 + index, "name": f"合成日历第 {index} 条", "type": "电影",
+                                   "media_source": "themoviedb", "media_id": str(9700 + index)}}
+                    for index in rows
+                ], "total": 101}
+                self.reply(200, {"success": True, "message": "", "data": payload})
+                return
             value = {
                 "items": [{
                     "date": start,
@@ -1414,7 +1611,6 @@ class NativeHandler(BaseHTTPRequestHandler):
             value = [self.media(101, "电影"), self.media(111, "电视剧")]
         elif re.fullmatch(r"api/v1/tmdb/[0-9]+/[0-9]+", endpoint):
             # 固定目标第十集为三天后，列表同时覆盖已上映电影与即将播出的剧集。
-            from datetime import date, timedelta
             value = [{"episode_number": number, "air_date": (date.today() + timedelta(days=number - 7)).isoformat()}
                      for number in range(1, 13)]
         else:
@@ -1427,6 +1623,51 @@ class NativeHandler(BaseHTTPRequestHandler):
             digits = "".join(ch for ch in raw_id if ch.isdigit()) or "101"
             item_id = int(digits[-3:]) if len(digits) > 3 else int(digits)
             value = self.media(item_id, media_type, media_source=media_src, raw_id=raw_id)
+        self.reply(200, {"success": True, "message": "", "data": value}, self.resource_headers(name))
+
+    def subscribe_popular_fixture(self, name, query):
+        """验证推荐分区、服务端条件和原页重试，保留业务路由的统一响应包络。"""
+        scenarios = {
+            ("电影", "count", "", ""): "movie-default",
+            ("电影", "time", "", ""): "movie-latest",
+            ("电视剧", "count", "", ""): "tv-default",
+            ("电视剧", "rating", "", ""): "tv-rating",
+            ("电视剧", "rating", "16", ""): "tv-animation",
+            ("电视剧", "rating", "16", "8"): "tv-filtered",
+        }
+        stype, order, genre, rating = (query.get(key, [""])[0]
+                                       for key in ("stype", "sort_type", "genre_id", "min_rating"))
+        scenario = scenarios.get((stype, order, genre, rating))
+        page = query.get("page", [""])[0]
+        if (not scenario or query.get("count") != ["30"] or page not in {"1", "2", "3", "4"}
+                or set(query) - {"stype", "sort_type", "genre_id", "min_rating", "count", "page"}):
+            self.reply(422, {"success": False})
+            return
+        with self.server.lock:
+            counts = self.server.profiles[name]["counts"]
+            key = f"popular:{scenario}:page:{page}"
+            counts[key] += 1
+            failing = scenario == "tv-filtered" and page == "2" and counts[key] == 1
+        if failing:
+            self.reply(503, {"success": False})
+            return
+        if scenario == "tv-filtered":
+            first = dict(self.media(111, stype), title="合成榜单第 1 季", season=1, popularity=420)
+            second = dict(first, title="合成榜单第 2 季", season=2, popularity=320)
+            third = dict(self.media(112, stype), title="合成榜单第三页", season=1, popularity=125)
+            initial = [first] + [
+                dict(self.media(1200 + i, stype), title=f"合成榜单首批 {i:02d}", season=1, popularity=200)
+                for i in range(1, 30)
+            ]
+            value = {"1": initial, "2": [first, second], "3": [third], "4": []}[page]
+        elif page == "1":
+            titles = {
+                "movie-default": "合成热门电影", "movie-latest": "合成最新电影",
+                "tv-default": "合成热门剧集", "tv-rating": "合成高分剧集", "tv-animation": "合成动画剧集",
+            }
+            value = [dict(self.media(101 if stype == "电影" else 111, stype), title=titles[scenario], popularity=25)]
+        else:
+            value = []
         self.reply(200, {"success": True, "message": "", "data": value}, self.resource_headers(name))
 
     def media_coverage_endpoint(self, name, body):
@@ -1706,6 +1947,90 @@ class NativeHandler(BaseHTTPRequestHandler):
             return
         self.reply(200, {"success": True, "message": "", "data": {"download_id": "syn-dl-9001"}})
 
+    def manual_transfer_endpoint(self, name, endpoint, body):
+        """验证实际请求的音乐枚举与预览/后台参数，绝不操作文件。"""
+        if name != "a" or self.headers.get("Authorization") != "Bearer synthetic-native-a":
+            self.reply(403, {"success": False})
+            return
+        payload = json.loads(body)
+        music = payload.get("music_type")
+        match = payload.get("music_track_match", "strict")
+        preview = payload.get("preview", False)
+        query = parse_qs(urlsplit(self.path).query)
+        valid = (
+            isinstance(payload.get("fileitem"), dict) or isinstance(payload.get("fileitems"), list)
+            or isinstance(payload.get("logid"), int)
+        ) and (
+            "overwrite_mode" not in payload and music in (None, "recording", "album")
+            and match in ("strict", "ignore_duration", "sequential")
+            and (match == "strict" or music == "album")
+            and (not preview or query.get("background") == ["false"])
+        )
+        with self.server.lock:
+            counts = self.server.profiles[name]["counts"]
+            counts[f"POST {endpoint}"] += 1
+            counts[f"manual:{'preview' if preview else 'submit'}:{music}:{match}"] += 1
+        if not valid:
+            self.reply(422, {"success": False, "message": "Invalid synthetic transfer request"})
+        elif endpoint.endswith("/target-path"):
+            self.reply(200, {"success": True, "data": {"target_storage": "local", "target_path": "/media/fixture"}})
+        elif endpoint.endswith("/history"):
+            self.reply(200, {"success": True, "data": {"history_count": 0}})
+        elif preview:
+            self.reply(200, {"success": True, "message": None, "data": {"items": [
+                {"source": "/downloads/synthetic.flac", "target": "/media/fixture/synthetic.flac",
+                 "success": True, "title": "原始预览标题", "type": "音乐"},
+                {"source": "/downloads/missing.flac", "success": False, "message": "Synthetic source is unavailable"},
+            ]}})
+        else:
+            self.reply(200, {"success": True, "message": None, "data": {"items": []}})
+
+    def github_authorization_endpoint(self, name, endpoint, body):
+        """合成授权服务只验证客户端合同与状态，没有外部 GitHub 请求。"""
+        if name != "a" or self.headers.get("Authorization") != "Bearer synthetic-native-a":
+            self.reply(403, {"success": False})
+            return
+        action = endpoint.rsplit("/", 1)[-1]
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            counts = profile["counts"]
+            counts[f"{self.command} {endpoint}"] += 1
+            configured = profile.get("github_configured", False)
+            if (self.command, action) == ("POST", "manual"):
+                payload = json.loads(body)
+                if payload != {"token": "synthetic-github-input"}:
+                    self.reply(400, {"success": False})
+                    return
+                configured = profile["github_configured"] = True
+            elif (self.command, action) == ("DELETE", "token"):
+                profile["github_configured"] = False
+                self.reply(200, {"success": True, "message": "", "data": None})
+                return
+            elif (self.command, action) == ("POST", "start"):
+                self.reply(200, {"success": True, "message": "", "data": {
+                    "session_id": "fixture-device-code", "verification_uri": "https://github.com/login/device",
+                    "user_code": "TEST-CODE", "expires_in": 60, "interval_seconds": 1,
+                }})
+                return
+            elif (self.command, action) == ("POST", "poll"):
+                if json.loads(body) != {"session_id": "fixture-device-code"}:
+                    self.reply(400, {"success": False})
+                    return
+                state = "slow_down" if counts[f"{self.command} {endpoint}"] == 1 else "authorized"
+                if state == "authorized":
+                    profile["github_configured"] = True
+                self.reply(200, {"success": True, "message": "", "data": {
+                    "state": state, "message": "", "retry_after": 2, "status": None,
+                }})
+                return
+            elif (self.command, action) != ("GET", "status"):
+                self.reply(404, {"success": False})
+                return
+        self.reply(200, {"success": True, "message": "", "data": {
+            "configured": configured, "valid": True if configured else None,
+            "login": "fixture-github-user" if configured else None, "needs_reauthorization": False,
+        }})
+
     def history_delete_endpoint(self, name, body):
         """单次删除合成整理历史记录。"""
         with self.server.lock:
@@ -1931,6 +2256,28 @@ class NativeHandler(BaseHTTPRequestHandler):
             self.reply(200, {"success": True, "message": "", "data": catalog})
             return
         if endpoint == "api/v1/workflow/shares":
+            query = parse_qs(urlsplit(self.path).query)
+            if mode == "workflow-community-pages" and query.get("name"):
+                page = query.get("page", ["1"])[0]
+                if query["name"] != ["galaxy"] or query.get("count") != ["30"] or page not in {"1", "2", "3"}:
+                    self.reply(422, {"success": False})
+                    return
+                with self.server.lock:
+                    counts = self.server.profiles[name]["counts"]
+                    key = f"workflow-share:page:{page}"
+                    counts[key] += 1
+                    fail = page == "2" and counts[key] == 1
+                if fail:
+                    self.reply(503, {"success": False})
+                    return
+                indexes = [61] if page == "3" else range(1, 31)
+                shares = [
+                    {"id": 1100 + index, "name": f"galaxy workflow {index}", "share_title": f"合成社区工作流 {index:02d}",
+                     "share_user": "社区影迷", "count": index, "actions": "[]", "flows": "[]"}
+                    for index in indexes
+                ]
+                self.reply(200, {"success": True, "message": "", "data": shares})
+                return
             shares = [
                 {
                     "id": 901,
@@ -2068,8 +2415,6 @@ class NativeHandler(BaseHTTPRequestHandler):
             self.reply(422, {"success": False})
             return
         with self.server.lock:
-            if "MOVIE_RENAME_FORMAT" in updates and updates["MOVIE_RENAME_FORMAT"] is None:
-                updates["MOVIE_RENAME_FORMAT"] = "{{title}}{{fileExt}}"
             self.server.profiles[name]["env"].update(updates)
             for key in updates:
                 self.server.profiles[name]["counts"][f"ENV {key}"] += 1
@@ -2086,11 +2431,6 @@ class NativeHandler(BaseHTTPRequestHandler):
             return
         if name != "a" and not endpoint.startswith("api/v1/system/setting/public/"):
             self.reply(403, {"success": False})
-            return
-        if endpoint == "api/v1/system/settings/describe/MOVIE_RENAME_FORMAT":
-            self.reply(200, {"success": True, "message": "", "data": {
-                "setting_key": "MOVIE_RENAME_FORMAT", "definition": {"default": "{{title}}{{fileExt}}"},
-            }})
             return
         if endpoint == "api/v1/system/update/status":
             self.reply(200, {
@@ -2363,6 +2703,47 @@ class NativeHandler(BaseHTTPRequestHandler):
         except OSError:
             pass  # 客户端主动取消流后结束本连接，不污染测试输出。
 
+    def search_stream_endpoint(self, name, endpoint):
+        """还原后端资源搜索 SSE 流协议：仅校验资源 Cookie，按序输出 append、replace 与 done 事件。"""
+        with self.server.lock:
+            profile = self.server.profiles[name]
+            profile["counts"][f"GET {endpoint}"] += 1
+            mode = profile["mode"]
+        if mode == "expired" or self.headers.get("Cookie") != f"MoviePilot={self.resource_token(name)}":
+            return self.reply(401, {"detail": "Not authenticated"})
+        if not self.permissions(mode)["search"]:
+            return self.reply(403, {"detail": "用户权限不足"})
+        items = [
+            {
+                "torrent_info": {
+                    "site": 3, "site_name": "合成站",
+                    "title": "Synthetic.Movie.2025.2160p.WEB-DL.H265-SYN",
+                    "description": "合成资源 4K 中字免费种",
+                    "enclosure": "https://tracker.example.test/download/9001",
+                    "size": 12_884_901_888.0, "seeders": 64, "peers": 5, "grabs": 120,
+                    "downloadvolumefactor": 0.0, "uploadvolumefactor": 2.0,
+                    "date_elapsed": "2小时", "labels": ["中字", "官方"], "pri_order": 99,
+                    "media_source": "themoviedb", "media_id": "113",
+                },
+                "meta_info": {
+                    "resource_pix": "2160p", "video_encode": "H265",
+                    "edition": "WEB-DL", "season_episode": "",
+                },
+            }
+        ]
+        events = [
+            {"type": "append", "stage": "searching", "value": 50, "text": "正在搜索 合成站 ...", "items": items, "total_items": 1},
+            {"type": "replace", "stage": "filtered", "value": 100, "text": "过滤匹配完成，共 1 个资源", "items": items, "total_items": 1},
+            {"type": "done", "stage": "done", "text": "搜索完成，共 1 个资源", "total_items": 1},
+        ]
+        body = "".join(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n" for ev in events).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def plugin_list_endpoint(self, name):
         """按管理员权限返回插件市场或已安装原始数组载荷。"""
         with self.server.lock:
@@ -2412,22 +2793,15 @@ class NativeHandler(BaseHTTPRequestHandler):
             )
 
     def notice_endpoint(self, name, endpoint, body):
-        """隔离模板写入和试发。首次写模拟另一管理员修改其他场景，复核后才能保存。"""
+        """模拟渠道回执错位与全局通知设置的部分失败。"""
         if name != "a" or self.headers.get("Authorization") != "Bearer synthetic-native-a":
             self.reply(403, {"success": False, "message": "请求不匹配"})
             return
         request = json.loads(body) if body else {}
-        query = parse_qs(urlsplit(self.path).query)
         command = (self.command, endpoint.removeprefix("api/v1/"))
         with self.server.lock:
             profile = self.server.profiles[name]
             profile["counts"][f"{self.command} {endpoint}"] += 1
-            state = profile.setdefault("notice", {"value": None, "revision": "initial"})
-            expected = {"downloadAdded": {"text": "并发写入"}, "organizeSuccess": {"title": "合成标题"}}
-            rendered = {"valid": True, "empty": False, "errors": [], "message": {"format": "plain", "title": "合成预览"},
-                        "variables": ["title"], "variable_values": {"title": "合成影片"}, "encoded_chunks": [{"text": "合成预览"}]}
-            preview = {"template_type": "organizeSuccess", "template": expected["organizeSuccess"], "channel": "telegram",
-                       "format": "plain", "context": {"record_id": "17"}}
             connection = {"id": "probe", "name": "合成渠道", "provider": "telegram", "mode": "standard",
                           "identity_namespace": "test:1", "enabled": True, "revision": 3}
             route = profile.setdefault("probe_route", {"connection_id": "probe", "identity_namespace": "test:1",
@@ -2467,91 +2841,26 @@ class NativeHandler(BaseHTTPRequestHandler):
                     return
                 profile["notice_time"] = request
                 value = None
-            elif command == ("GET", "system/notification/template/organizeSuccess/context"):
-                value = {"template_type": "organizeSuccess", "configuration": state, "defaults": {"title": "合成标题"},
-                         "source_label": "整理历史", "variables": ["title"]}
-            elif command == ("GET", "system/notification/template/organizeSuccess/context/options") and query == {"page": ["1"], "count": ["20"]}:
-                value = {"items": [{"id": "17", "label": "合成影片", "media_type": "电影"}], "count": 20, "page": 1, "total": 1}
-            elif command == ("POST", "system/setting/NotificationTemplates"):
-                if query != {"expected_revision": [state["revision"]]}:
-                    self.reply(400, {"success": False, "message": "请求不匹配"})
-                    return
-                if state["revision"] == "initial" and request == {"organizeSuccess": expected["organizeSuccess"]}:
-                    state.update(value={"downloadAdded": expected["downloadAdded"]}, revision="remote")
-                    self.reply(409, {"success": False, "message": "请求不匹配"})
-                    return
-                if request != expected or state["revision"] != "remote" or profile.get("notice_previewed"):
-                    self.reply(400, {"success": False, "message": "请求不匹配"})
-                    return
-                state.update(value=request, revision="saved")
-                value = {"previous_revision": "remote", "revision": "saved", "values_redacted": False, "changed": True, "saved_value": request}
-            elif command == ("POST", "system/notification/template/preview") and request == preview and state["revision"] == "saved":
-                profile["notice_previewed"] = True
-                value = rendered
-            elif command == ("POST", "system/notification/template/test") and request == dict(preview, target="all") and profile.pop("notice_previewed", False):
-                value = {"accepted": True, "preview": rendered}
             else:
                 self.reply(400, {"success": False, "message": "请求不匹配"})
                 return
             self.reply(200, {"success": True, "message": "", "data": value})
 
-    def classification_endpoint(self, name, endpoint, body):
-        """要求先校验再分析同一份策略，模拟有基线修订号的真实分类接口。"""
+    def directory_categories_endpoint(self, name, endpoint):
+        """为目录编辑器提供服务端分类及旧路径迁移数据。"""
         if name != "a" or self.headers.get("Authorization") != "Bearer synthetic-native-a":
             self.reply(403, {"success": False})
             return
-        request = json.loads(body) if body else {}
-        command = (self.command, endpoint.removeprefix("api/v1/media/classification/"))
         with self.server.lock:
-            profile = self.server.profiles[name]
-            profile["counts"][f"{self.command} {endpoint}"] += 1
-            policy = profile.setdefault("classification", {
-                "schema_version": 2, "revision": 4, "mode": "first_match", "enrichment_mode": "primary_only",
-                "rules": [], "fallbacks": {}, "field_aliases": {"media.genre": {"SF": "科幻"}},
-                "categories": [
-                    {"id": "Movie.Main", "name": "院线", "path": ["院线"], "enabled": True, "media_type": "电影", "labels": []},
-                    {"id": "Movie.Off", "name": "已停用", "path": ["已停用"], "enabled": False, "media_type": "电影", "labels": []},
-                    {"id": "TV.Chinese", "name": "国产剧", "path": ["国产剧"], "enabled": True, "media_type": "电视剧", "labels": []},
-                ],
-            })
-            candidate = request.get("policy")
-            if command == ("GET", "policy"):
-                value = policy
-            elif command == ("GET", "fields"):
-                value = {"fields": [{"id": "media.year", "label": "年份", "group": "通用", "value_type": "year",
-                                    "operators": ["equals", "between"], "media_types": ["电影", "电视剧"], "options": [],
-                                    "source_support": {}, "allow_custom_values": True}],
-                         "limits": {"max_category_depth": 6, "max_category_segment_length": 100,
-                                    "max_category_path_length": 500, "max_condition_depth": 5,
-                                    "max_conditions_per_rule": 30, "max_rules": 100, "max_total_conditions": 500}}
-            elif command == ("POST", "validate") and candidate and set(request) == {"policy"}:
-                profile["validated"] = candidate
-                profile.pop("reviewed", None)
-                value = {"valid": True, "issues": []}
-            elif command == ("POST", "preview") and request.get("input") == {"kind": "media", "media": self.media(121, "电影")}:
-                result = {"category_path": ["院线" if candidate else "活动分类"]}
-                value = {"result": {"recommended": result, "effective": result, "policy_revision": policy["revision"],
-                                     "labels": ["科幻"], "state": "complete"}, "trace": [], "warnings": []}
-            elif request.get("expected_revision") != policy["revision"]:
-                self.reply(409, {"success": False})
-                return
-            elif command == ("POST", "impact") and candidate and candidate == profile.get("validated"):
-                profile["reviewed"] = candidate
-                value = {"estimated": True, "sample_count": 2, "changed_count": 1, "skipped_count": 1,
-                         "unresolved_count": 0, "degraded_count": 0, "baseline_revision": policy["revision"],
-                         "candidate_revision": policy["revision"] + 1, "warnings": [],
-                         "changes": [{"title": "合成电影", "media_type": "电影", "changed_fields": ["category_id"]}]}
-            elif command == ("PUT", "policy") and candidate and candidate == profile.get("reviewed") and (
-                candidate.get("field_aliases") == policy["field_aliases"] and candidate["categories"][-1]["path"] == ["Festival"]
-                and candidate["enrichment_mode"] == "enrich_missing"
-            ):
-                value = {**candidate, "revision": policy["revision"] + 1}
-                profile["classification"] = value
-                profile.pop("reviewed")
-            else:
-                self.server.unexpected[f"{self.command} {endpoint}"] += 1
-                self.reply(422, {"success": False})
-                return
+            self.server.profiles[name]["counts"][f"GET {endpoint}"] += 1
+        value = {
+            "schema_version": 2,
+            "categories": [
+                {"id": "Movie.Main", "name": "院线", "path": ["院线"], "enabled": True, "media_type": "电影"},
+                {"id": "Movie.Off", "name": "已停用", "path": ["已停用"], "enabled": False, "media_type": "电影"},
+                {"id": "TV.Chinese", "name": "国产剧", "path": ["国产剧"], "enabled": True, "media_type": "电视剧"},
+            ],
+        }
         self.reply(200, {"success": True, "message": "", "data": value})
 
     def site_editor_endpoint(self, name, endpoint, body):
@@ -3672,13 +3981,31 @@ export async function get(moduleName) {
             return
         receipts = []
         version = "10"
+        if profile["mode"] == "agent-v2-manual":
+            with self.server.lock:
+                profile["counts"]["agent-history-queries"] += 1
+                count = profile["counts"]["agent-history-queries"]
+            if count == 1:
+                row["is_processing"] = True
+            elif count <= 5:
+                self.reply(503, {"success": False}, {self.history_header: "2"})
+                return
+            else:
+                version = "11"
+                row = agent_processing_history(row["session_id"], False, "会话已恢复")
         if turn:
             with self.server.lock:
                 profile["counts"]["agent-history-queries"] += 1
                 count = profile["counts"]["agent-history-queries"]
             receipt = {"client_turn_id": turn, "display_state": "accepted", "server_turn_id": self.history_server,
                        "commit_revision": None, "message_ids": []}
-            if count == 1 and profile["mode"] == "agent-v2-new":
+            # 交替返回运行中快照与临时故障，第四次故障后仍应自动取得最终回复。
+            if profile["mode"] == "agent-v2-reopen" and count <= 8:
+                if count % 2 == 0:
+                    self.reply(503, {"success": False}, {self.history_header: "2"})
+                    return
+                row["is_processing"] = True
+            elif count == 1 and profile["mode"] == "agent-v2-new":
                 receipt = {"client_turn_id": turn, "display_state": "unknown"}
             elif count >= 2:
                 version = "11"
@@ -3692,8 +4019,9 @@ export async function get(moduleName) {
                                "turn_receipts": receipts}
         self.reply(200, {"success": True, "message": "", "data": row}, {self.history_header: "2"})
 
-    def agent_history_stream(self, profile, payload):
-        """核对协商头、规范身份及实例。新会话在首帧前断开，已有会话在正文中断开。"""
+    def agent_history_stream(self, name, payload):
+        """核对协商头、规范身份及实例，按场景在首帧前、正文中或切换会话后断开。"""
+        profile = self.server.profiles[name]
         turn = payload.get("client_turn_id", "")
         sid = profile["agent_sessions"][0]["session_id"] if profile["agent_sessions"] else None
         if (self.headers.get(self.history_header) != "2" or self.headers.get("X-MoviePilot-Agent-Interaction") != "1"
@@ -3709,12 +4037,14 @@ export async function get(moduleName) {
         self.send_header(self.history_header, "2")
         self.send_header("Connection", "close")
         self.end_headers()
-        if profile["mode"] == "agent-v2-existing":
+        if profile["mode"] in {"agent-v2-existing", "agent-v2-reopen"}:
             self.write_agent_frame({"type": "start", "session_id": sid, "assistant_message_id": "a", "turn": {
                 "client_turn_id": turn, "display_state": "accepted", "server_turn_id": self.history_server,
                 "display_epoch": self.history_epoch, "display_revision": "10", "input_message_id": "u",
                 "commit_revision": None, "message_ids": [], "replayed": False}})
             self.write_agent_frame({"type": "delta", "assistant_message_id": "a", "content": "断流前的正文"})
+            if profile["mode"] == "agent-v2-reopen":
+                self.wait_for_agent_phase(name, "main", self.server.agent_phase_release[name]["main"])
         self.close_connection = True
 
     def agent_stream_endpoint(self, name, body):
@@ -3737,7 +4067,7 @@ export async function get(moduleName) {
             self.reply(422, {"success": False})
             return
         if mode.startswith("agent-v2-"):
-            self.agent_history_stream(profile, payload)
+            self.agent_history_stream(name, payload)
             return
         if self.agent_processing_concurrent_stream(name, mode, payload, ordinal):
             return
@@ -4091,8 +4421,65 @@ export async function get(moduleName) {
         )
 
     @staticmethod
+    def media_library_index_fixture(endpoint, query):
+        """模拟一个名称索引跨 280 条记录的合集，以及独立的小电影库。"""
+        server = "Jellyfin"
+        library = (query.get("library_id") or ["lib-tv"])[0]
+        collections = library == "lib-tv"
+        is_science_fiction = query.get("genre") == ["科幻"]
+        is_played = query.get("played_filter") == ["played"]
+        if endpoint == "api/v1/mediaserver/clients":
+            return [{"name": server, "type": "jellyfin"}]
+        if endpoint == "api/v1/mediaserver/library":
+            return [
+                {"id": "lib-tv", "server": server, "server_type": "jellyfin",
+                 "name": "测试合集", "type": "合集", "item_count": 280},
+                {"id": "lib-movies", "server": server, "server_type": "jellyfin",
+                 "name": "精选电影", "type": "电影", "item_count": 2},
+            ]
+        if endpoint == "api/v1/mediaserver/filters":
+            return {"genres": ["科幻", "喜剧"], "sort_options": ["date_created", "name"]}
+        if endpoint not in {"api/v1/mediaserver/browse", "api/v1/mediaserver/browse/index"}:
+            return []
+        if not collections:
+            rows = [("film-a", "Avatar", "A"), ("film-b", "霸王别姬", "B")]
+        elif query.get("item_type") != ["BoxSet"]:
+            rows = []
+        else:
+            rows = [
+                ("box-007", "007 Collection", "#"),
+                ("box-bw", "《霸王别姬》合集", "B"),
+                *[(f"box-{pos}", f"Movie Collection {pos:03}", "M") for pos in range(2, 280)],
+            ]
+            rows[243] = ("box-traditional", "重慶森林 合集", "C")
+            rows[269] = ("box-mixed", "星際迷航 Star Trek", "X")
+            if query.get("genre") == ["喜剧"] or is_played:
+                rows = []
+            elif is_science_fiction:
+                rows = rows[1:]
+        if query.get("sort_order") == ["desc"]:
+            rows.reverse()
+        if endpoint.endswith("/index"):
+            positions = {}
+            for offset, (item_id, _, letter) in enumerate(rows):
+                positions.setdefault(letter, {"item_id": item_id, "letter": letter, "offset": offset})
+            return {"entries": [positions[key] for key in sorted(positions)]}
+        limit = int((query.get("limit") or ["30"])[0])
+        start = int((query.get("start_index") or ["0"])[0])
+        stop = min(start + limit, len(rows))
+        items = [
+            {"item_id": item_id, "title": title, "server": server, "server_type": "jellyfin",
+             "item_type": "BoxSet" if collections else "Movie", "year": 2000}
+            for item_id, title, _ in rows[start:stop]
+        ]
+        return {"items": items, "total_count": len(rows), "start_index": start, "limit": limit,
+                "next_start_index": stop, "has_more": stop < len(rows)}
+
+    @staticmethod
     def mediaserver_fixture(endpoint, query, mode):
         """在 mediaserver 验收模式下返回多维 Emby 风格媒体库浏览、三层详情与播前选轨夹具。"""
+        if mode == "mediaserver-index":
+            return NativeHandler.media_library_index_fixture(endpoint, query)
         if endpoint == "api/v1/mediaserver/library" and query.get("server") == ["Emby 主库"]:
             return [{"id": "lib-tv", "item_id": "browser-tv", "name": "电视剧集"},
                     {"id": 71, "item_id": "browser-movies", "name": "精选电影"}]

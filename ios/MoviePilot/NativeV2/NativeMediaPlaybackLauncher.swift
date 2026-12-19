@@ -17,7 +17,7 @@ struct NativeMiniMusicState {
   let hasNext: Bool
 }
 
-/// 原生媒体播放调度器：脱离 WebCoordinator 直接拉起 `MediaPlaybackViewController`（VLCKit/AVKit/PiP），支持媒体服务器流、音乐队列、存储文件、系统打开的本地音视频文件与外部直链播放，以及可最小化悬浮音乐迷你条。
+/// 原生媒体播放调度器负责媒体服务器流、音乐队列、存储文件、外部直链和画中画。
 @MainActor
 final class NativeMediaPlaybackLauncher: ObservableObject {
   static let shared = NativeMediaPlaybackLauncher()
@@ -333,6 +333,38 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
     launchExternalPlayback(request)
   }
 
+  /// 播放授权光盘中的一个列表，直到解码结束才释放系统文件权限。
+  func playLocalBluRay(
+    _ disc: NativeBluRayDisc, playlist: NativeBluRayDisc.Playlist,
+    subtitles: [URL], preferredSubtitle: URL?, securityScopeLease: SecurityScopedResourceLease,
+    subtitleLeases: [SecurityScopedResourceLease]
+  ) -> String? {
+    let version = (try? disc.location.resourceValues(forKeys: [
+      .fileSizeKey, .contentModificationDateKey,
+    ]))
+    let modified = version?.contentModificationDate?.timeIntervalSince1970 ?? 0
+    let name = disc.location.lastPathComponent
+    let itemID = "disc:\(name):\(version?.fileSize ?? 0):\(modified):\(playlist.id)"
+    let subtitleTracks = subtitles.enumerated().map { index, url in
+      MediaPlaybackSubtitle(
+        subtitleId: "disc-subtitle-\(index)", title: url.lastPathComponent, language: nil, url: url)
+    }
+    let manifest = MediaPlaybackManifest(
+      itemId: itemID, server: nil, title: name, contentUrl: disc.location, mediaType: "video",
+      artist: nil, album: nil, subtitles: subtitleTracks,
+      chapters: playlist.chapterPositionsMs.map {
+        PlaybackChapter(startMs: $0, title: "", imageUrl: nil)
+      }, lyricsUrl: nil, durationMs: playlist.durationMs, bluRayPlaylistID: playlist.id)
+    let trackSelection = subtitleTracks.first { $0.url == preferredSubtitle }.map {
+      MediaPlaybackTrackSelection(subtitleExternalID: $0.subtitleId)
+    }
+    return present(
+      manifest: manifest, client: nil, instanceID: MediaPlaybackViewController.externalPlaybackNamespace,
+      itemID: itemID, title: name, artworkURL: nil, queue: [], queueIndex: 0,
+      initialTrackSelection: trackSelection,
+      securityScopeLease: securityScopeLease, subtitleLeases: subtitleLeases)
+  }
+
   /// 接收 `moviepilot://play?url=...` 外部直链流；无需登录 MoviePilot 且不附带任何账号凭据。
   func enqueueOrPlayExternalURL(
     url: URL,
@@ -346,6 +378,20 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
     }
     pendingExternalPlayback = nil
     launchExternalPlayback(request)
+  }
+
+  /// 播放设备端 SMB 的临时 Range 流，结束时释放该文件的本地端口及远端句柄。
+  func playDeviceSmb(
+    url: URL, fileName: String, kind: PlayableMediaKind, itemID: String,
+    onClose: @escaping @MainActor () -> Void
+  ) -> String? {
+    let manifest = MediaPlaybackManifest(
+      itemId: itemID, server: nil, title: fileName, contentUrl: url, mediaType: kind.rawValue,
+      artist: nil, album: nil, subtitles: [], lyricsUrl: nil)
+    return present(
+      manifest: manifest, client: nil, instanceID: MediaPlaybackViewController.externalPlaybackNamespace,
+      itemID: itemID, title: fileName, artworkURL: nil, queue: [], queueIndex: 0,
+      onFinish: onClose)
   }
 
   /// 窗口完成挂载并可见后消费冷启动期间排队的本地文件或外部直链播放请求。
@@ -646,7 +692,9 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
     initialTrackSelection: MediaPlaybackTrackSelection? = nil,
     resumeAutomatically: Bool = false,
     deleteContentFileOnClose: Bool = false,
-    securityScopeLease: SecurityScopedResourceLease? = nil
+    securityScopeLease: SecurityScopedResourceLease? = nil,
+    subtitleLeases: [SecurityScopedResourceLease] = [],
+    onFinish: (@MainActor () -> Void)? = nil
   ) -> String? {
     dismissActivePlayer(animated: false)
     guard let presenter = Self.topViewController() else {
@@ -666,6 +714,7 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
       resumeAutomatically: resumeAutomatically,
       deleteContentFileOnClose: deleteContentFileOnClose,
       securityScopeLease: securityScopeLease,
+      subtitleLeases: subtitleLeases,
       onMinimize: { [weak self] vc in
         guard let self else { return }
         self.minimizedPlayer = vc
@@ -687,6 +736,7 @@ final class NativeMediaPlaybackLauncher: ObservableObject {
         }
       },
       onClosePlayback: { [weak self] vc in
+        onFinish?()
         if self?.activePlayer === vc { self?.activePlayer = nil }
         if self?.minimizedPlayer === vc {
           self?.minimizedPlayer = nil

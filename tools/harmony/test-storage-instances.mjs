@@ -100,6 +100,7 @@ function pageHarness(source, className, names, globals, withFields = false) {
 
 const libraryMethods = ['matchesDirectoryName', 'sortedFiles', 'resolveExtLower', 'selectedFiles', 'fileSelectionKey',
   'onMusicPolicyChanged', 'playStorageFileItem', 'aboutToAppear', 'aboutToDisappear', 'syncBackInterceptFlag',
+  'activeDirectoryChain',
   'onExternalNavUpReq', 'navigateUpDirectory', 'applyInitialFileRequest', 'onInitialFileRequestChanged',
   'onInitialModeChanged', 'initAndLoad', 'loadData', 'acceptsFileResponse', 'switchStorage', 'enterDirectory',
   'storageTitle', 'storageProvider', 'buildManualPayload', 'openManualTransfer', 'openManualTransferSession', 'ownsTransfer',
@@ -115,6 +116,7 @@ function library(repo, musicEnabled = true) {
     RustCoreBridge: { detectPlayableMediaKind: () => 'video', isStrmPath: value => value.endsWith('.strm') },
     formatByteSize: String, buildPlaybackRequestFromStreamInfo: stream => stream,
   }, true)
+  page.t = (key, ...args) => key.replace(/%[@d]/g, () => String(args.shift()))
   page.pageActive = true
   page.musicEnabled = musicEnabled
   return page
@@ -137,6 +139,37 @@ function file(storage = home, type = 'dir', path = '/media') {
   return { storage, type, path, name: 'media', sizeBytes: 1, extension: '', fileId: 'remote-1', parentFileId: 'root-1', rawJson }
 }
 
+test('GitHub 授权读取脱敏状态，拒绝外部验证地址和已轮换认证的回执', async () => {
+  const { repo } = repository()
+  let generation = 10
+  let response = { status: 200, body: JSON.stringify({ success: true, data: { configured: false } }) }
+  repo.isSuperuser = true
+  repo.settingsSessionGeneration = () => generation
+  repo.get = async (segments) => {
+    assert.deepEqual(Array.from(segments), ['github', 'auth', 'status'])
+    return response
+  }
+  repo.postJson = async (segments, payload) => {
+    assert.deepEqual(Array.from(segments), ['github', 'auth', 'start'])
+    assert.equal(payload, '')
+    return response
+  }
+  const status = await repo.gitHubTokenStatus(10)
+  assert.equal(status.configured, false)
+  const code = { session_id: 'fixture-device', user_code: 'TEST-CODE', expires_in: 60, interval_seconds: 3 }
+  response = { status: 200, body: JSON.stringify({ success: true, data: {
+    ...code, verification_uri: 'https://example.test/'
+  } }) }
+  await assert.rejects(repo.startGitHubDeviceAuthorization(10))
+  response = { status: 200, body: JSON.stringify({ success: true, data: {
+    ...code, verification_uri: 'https://github.com/login/device'
+  } }) }
+  assert.equal((await repo.startGitHubDeviceAuthorization(10)).userCode, 'TEST-CODE')
+  const pending = repo.startGitHubDeviceAuthorization(10)
+  generation++
+  await assert.rejects(pending)
+})
+
 test('公开实例选项保留顺序、大小写、动态类型；旧 type-only/封装响应兼容且不读取凭据', async () => {
   const { repo, api } = repository()
   for (const payload of [catalog, { data: catalog }, [{ name: '旧 SMB', type: 'smb' }]]) {
@@ -151,6 +184,49 @@ test('公开实例选项保留顺序、大小写、动态类型；旧 type-only/
   assert.equal(api.storageAllowsLinks(catalog, home, work), false)
   repo.get = async () => ({ status: 403, body: '{}' })
   assert.equal((await repo.fetchStorages()).length, 0)
+})
+
+test('插件仪表板按管理员会话、目录标识和原生内容取得卡片', async () => {
+  const { repo } = repository()
+  const owner = repo.settingsSessionGeneration()
+  let calls = 0
+  let reply = []
+  repo.get = async segments => {
+    calls += 1
+    assert.equal(segments.slice(0, 2).join('/'), 'plugin/dashboard')
+    return { status: 200, body: JSON.stringify(reply) }
+  }
+  assert.equal((await repo.fetchPluginDashboardMetadata(owner)).length, 0)
+  assert.equal(calls, 0)
+  repo.isSuperuser = true
+  reply = { success: true, data: [
+    { id: 'Example', key: 'A', name: '管理员卡片' }, { id: 'Example', key: 'A' },
+    { id: 'Example', key: 1 }, { id: 'Wrong/Path', key: '' }, { id: 'Default', key: null },
+  ] }
+  const metadata = await repo.fetchPluginDashboardMetadata(owner)
+  assert.equal(metadata.length, 2)
+  assert.equal(metadata[0].key, 'A')
+  assert.equal(metadata[1].key, '')
+  reply = { id: 'Example', key: 'A', render_mode: ' Vue ', elements: [{ component: 'VChip' }] }
+  assert.equal(await repo.fetchPluginDashboardCard(owner, metadata[0]), null)
+  reply = { success: true, data: {
+    id: 'Example', key: 'A', render_mode: 'vuetify', attrs: { title: '标题', border: false },
+    elements: [{ component: 'VChip', text: '正常' }],
+  } }
+  const card = await repo.fetchPluginDashboardCard(owner, metadata[0])
+  assert.equal(card.name, '管理员卡片')
+  assert.equal(card.title, '标题')
+  assert.equal(card.showBorder, false)
+  assert.equal(card.elements.length, 1)
+  reply.data.key = 'B'
+  assert.equal(await repo.fetchPluginDashboardCard(owner, metadata[0]), null)
+  const started = deferred()
+  repo.get = () => started.promise
+  const pending = repo.fetchPluginDashboardCard(owner, metadata[0])
+  repo.isSuperuser = false
+  reply.data.key = 'A'
+  started.resolve({ status: 200, body: JSON.stringify(reply) })
+  assert.equal(await pending, null)
 })
 
 test('完整目录匹配首屏外名称、整名通配符、类型叠加和清空恢复，进入子目录清空条件', async () => {
@@ -198,6 +274,24 @@ test('文件列表和子目录/整理请求保留完整远端 FileItem，仅覆�
   assert.equal(legacy.fileid, 'remote-1')
   await repo.fetchStorageFiles('smb', '/')
   assert.equal(bodies[1].storage, 'smb')
+})
+
+/** 目录列表读取失败应交给页面重试，支持既有正确的空列表格式。 */
+test('目录列表区分空目录、HTTP 失败、业务失败和畸形响应', async () => {
+  const { repo } = repository()
+  for (const body of ['[]', '{"data":{"items":[]}}']) {
+    repo.postJson = async () => ({ status: 200, body })
+    assert.equal((await repo.fetchStorageFiles()).length, 0)
+  }
+  for (const [status, body] of [
+    [503, '[]'],
+    [200, '{"success":false,"data":[]}'],
+    [200, '{"unexpected":[]}'],
+    [200, '{'],
+  ]) {
+    repo.postJson = async () => ({ status, body })
+    await assert.rejects(() => repo.fetchStorageFiles(), /读取目录失败/)
+  }
 })
 
 /** 执行真实存储操作方法，验证 ArkTS 显式查询字典和源文件身份没有互相覆盖。 */
@@ -386,9 +480,15 @@ test('文件入口等待目录选项并保留旧深链路径，未知 ID 不回�
   await page.initAndLoad()
   assert.equal(calls.length, before)
   assert.equal(page.loading, false)
+  assert.equal(page.fileReadErrorKey, '无法加载存储选项，请刷新重试')
   repo.fetchStorages = async () => catalog
   await page.loadData()
   assert.equal(calls.length, before + 1)
+  assert.equal(page.fileReadErrorKey, '')
+  repo.fetchStorageFiles = async () => { throw new Error('storage unavailable') }
+  await page.loadData()
+  assert.equal(page.fileReadErrorKey, '暂时无法读取目录列表')
+  assert.equal(page.loading, false)
 })
 
 test('同路径兄弟账号、重复刷新、离页及元数据迟到均不能覆盖当前列表', async () => {
@@ -451,6 +551,39 @@ test('Windows 目录保留分隔符与父目录身份，不改写成 POSIX 根�
   assert.equal(calls.at(-1)[2].fileId, 'windows-parent')
 })
 
+/** 返回 Tab 时新建的文件页仍能按原 fileid 浏览当前目录和父目录。 */
+test('回到文件目录时恢复同实例父链，隔离存储账号及兄弟目录', async () => {
+  const calls = []
+  const repo = { fetchStorages: async () => catalog, fetchStorageFiles: async (...args) => {
+    calls.push(args)
+    return []
+  } }
+  const original = library(repo)
+  Object.assign(original, { storages: catalog, storageOptionsReady: true, activeStorage: home })
+  let directorySnapshot = []
+  original.onFileLocationChanged = (_request, _storage, _path, directories) => {
+    directorySnapshot = Array.from(directories)
+  }
+  original.enterDirectory(file(home, 'dir', '/media-other'))
+  original.enterDirectory(file())
+  original.enterDirectory({ ...file(), path: '/media/child', fileId: 'child-1' })
+  assert.deepEqual(directorySnapshot.map(item => item.path), ['/media', '/media/child'])
+
+  const restored = library(repo)
+  restored.initialFileRequest = JSON.stringify({
+    storage: home, path: original.currentPath, revision: 1,
+    directories: [...directorySnapshot, { ...file(work), fileId: 'other-account' }],
+  })
+  restored.applyInitialFileRequest()
+  await restored.initAndLoad()
+  assert.equal(calls.at(-1)[0], home)
+  assert.equal(calls.at(-1)[1], '/media/child/')
+  assert.equal(calls.at(-1)[2].fileId, 'child-1')
+  restored.navigateUpDirectory()
+  await tick()
+  assert.equal(calls.at(-1)[2].fileId, 'remote-1')
+})
+
 test('手动整理固定完整源项、两端 ID，兄弟账号过滤链接和同路径目录', async () => {
   const repo = { fetchDirectories: async () => [
     { name: '家庭库', libraryStorage: 'smb', libraryPath: '/same' },
@@ -504,7 +637,7 @@ test('关闭重开和用户改变目标后迟到匹配/预览不覆盖当前整�
   await tick()
   page.setTransferTarget(work)
   page.mtTargetPath = '/chosen'
-  hint.resolve({ targetStorage: home, targetPath: '/late', transferType: 'link', overwriteMode: 'always' })
+  hint.resolve({ targetStorage: home, targetPath: '/late', transferType: 'link' })
   await open
   assert.equal(page.mtTargetStorage, work)
   assert.equal(page.mtTargetPath, '/chosen')
@@ -518,6 +651,22 @@ test('关闭重开和用户改变目标后迟到匹配/预览不覆盖当前整�
   page.mtOptionsReady = false
   await page.runManualTransfer(false)
   assert.equal(page.mtSubmitting, false)
+})
+
+test('手动整理只在音乐专辑请求传递曲目对齐方式，原始媒体类型保持稳定', () => {
+  const page = library({})
+  Object.assign(page, { storages: catalog, mtFile: file(), mtSrcStorage: home, mtTargetStorage: home,
+    mtMediaType: '音乐', mtMusicType: 'album', mtMusicMatch: 'sequential' })
+  const album = parseNative(page.buildManualPayload(true))
+  assert.equal(album.type_name, '音乐')
+  assert.equal(album.music_type, 'album')
+  assert.equal(album.music_track_match, 'sequential')
+  assert.equal(album.overwrite_mode, undefined)
+
+  page.mtMusicType = 'recording'
+  const recording = parseNative(page.buildManualPayload(true))
+  assert.equal(recording.music_type, 'recording')
+  assert.equal(recording.music_track_match, undefined)
 })
 
 test('预览过程中修改目标时不展示旧目标结果，失败与重复点击仍正确释放状态', async () => {

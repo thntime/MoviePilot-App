@@ -3,6 +3,8 @@ import {
   MoviePilotRepository,
   MpResourceItem,
   MpNetdiskPreviewFile,
+  ResourceSearchBusinessError,
+  ResourceSearchStreamProgress,
   MpDownloadTask,
   DownloadTarget,
   DownloadClient,
@@ -35,6 +37,7 @@ import {
   HarmonyFormToggleRow,
   HarmonyFormMultilineRow,
   HarmonyFormSectionHeader,
+  harmonyText,
   mpPrimaryText,
   mpSecondaryText
 } from '@moviepilot/design_system';
@@ -97,6 +100,14 @@ export struct HarmonyResourceSearchPage {
   @State private selectedSiteIds: number[] = [];
   @State private resources: MpResourceItem[] = [];
   @State private loading: boolean = true;
+  @State private streamingSearch: boolean = false;
+  @State private streamProgressText: string = '';
+  @State private streamProgressValue: number = -1;
+  @State private streamTotalCount: number = 0;
+  @State private streamFilteredEmptyMessage: string = '';
+  @State private searchError: string = '';
+  private searchRevision: number = 0;
+  private activeStreamCancel: (() => void) | null = null;
   @State private notice: string = '';
 
   // 排序与 9 维 + 季集连续多选筛选（对齐 #67）
@@ -143,18 +154,29 @@ export struct HarmonyResourceSearchPage {
     this.initData();
   }
 
-  /** 下载目录与公开实例目录同时加载，提交预设保留账号身份。 */
+  /** 离页后立刻取消在途 SSE 流，旧请求不能改写再次进入时的搜索结果。 */
+  aboutToDisappear(): void {
+    this.cancelActiveStream();
+    this.searchRevision += 1;
+  }
+
+  /** 主动撤销当前仍在进行的流式搜索请求。 */
+  private cancelActiveStream(): void {
+    if (this.activeStreamCancel) {
+      try { this.activeStreamCancel(); } catch { /* 忽略已结束流的重复取消 */ }
+      this.activeStreamCancel = null;
+    }
+  }
+
+  /** 下载目录和资源分别完成，慢搜索不影响下载目标初始化。 */
   private async initData(): Promise<void> {
-    this.loading = true;
     const repo = MoviePilotRepository.shared();
+    const search = this.runSearch(this.keyword.trim().length === 0);
     try {
       const res = await Promise.all([
         repo.fetchSites(),
         repo.fetchDownloaders(),
         repo.fetchDirectories(),
-        this.keyword.trim().length > 0
-          ? repo.searchSiteResources(this.keyword, [])
-          : repo.fetchCachedResources(),
         repo.fetchStorages()
       ]);
       this.sites = res[0].filter((s: MpSiteItem) => s.isActive);
@@ -162,17 +184,16 @@ export struct HarmonyResourceSearchPage {
       this.directories = res[2].filter((dir: MpDirectoryConfig) =>
         dir.downloadPath.trim().length > 0 || dir.libraryPath.trim().length > 0
       );
-      this.storages = res[4];
+      this.storages = res[3];
       if (this.storages.length === 0) { this.directories = []; }
       if (this.downloaders.length > 0) {
         const def = this.downloaders.find((d: MpServiceConfig) => d.isDefault);
         this.selectedDownloader = def ? def.name : this.downloaders[0].name;
       }
-      this.resources = res[3];
     } catch {
-      this.resources = [];
+      // 目标信息读取失败时保留已有状态，搜索请求自行反馈。
     }
-    this.loading = false;
+    await search;
   }
 
   private resolvedSearchSiteIds(): number[] {
@@ -185,19 +206,89 @@ export struct HarmonyResourceSearchPage {
     return [];
   }
 
-  private async runSearch(): Promise<void> {
+  /** 关键词搜索优先通过 SSE 边搜边渲染，自动回退普通接口；仅提交最新请求的结果，失败且未收到新结果时保留此前资源。 */
+  private async runSearch(useCache: boolean = false): Promise<void> {
+    const repo = MoviePilotRepository.shared();
+    const owner = repo.authLifecycleGeneration();
+    this.cancelActiveStream();
+    const revision = ++this.searchRevision;
+    const useStream = !useCache && this.keyword.trim().length > 0;
+    const previousResources = this.resources;
     this.loading = true;
+    this.streamingSearch = useStream;
+    this.streamProgressText = useStream ? '正在搜索站点资源…' : '';
+    this.streamProgressValue = -1;
+    this.streamTotalCount = 0;
+    this.streamFilteredEmptyMessage = '';
+    this.searchError = '';
     this.notice = '';
-    try {
-      this.resources = await MoviePilotRepository.shared().searchSiteResources(
-        this.keyword,
-        this.resolvedSearchSiteIds()
-      );
-    } catch (err) {
+    if (useStream) {
       this.resources = [];
-      this.notice = err instanceof Error ? err.message : '搜索失败，请稍后重试';
     }
-    this.loading = false;
+    let receivedAnyUpdate = false;
+    try {
+      if (useCache) {
+        const result = await repo.fetchCachedResources();
+        if (revision === this.searchRevision && owner === repo.authLifecycleGeneration()) {
+          this.resources = result;
+        }
+      } else if (useStream) {
+        const finalResult = await repo.streamSearchSiteResources(
+          this.keyword,
+          this.resolvedSearchSiteIds(),
+          (snapshot: ResourceSearchStreamProgress<MpResourceItem>) => {
+            if (revision !== this.searchRevision || owner !== repo.authLifecycleGeneration()) { return; }
+            if (snapshot.items.length > 0 || snapshot.finalResultApplied) {
+              receivedAnyUpdate = true;
+            }
+            this.resources = snapshot.items;
+            if (snapshot.progressText.length > 0) {
+              this.streamProgressText = snapshot.progressText;
+            }
+            if (snapshot.progressValue !== null) {
+              this.streamProgressValue = Math.max(0, Math.min(100, Math.round(snapshot.progressValue)));
+            }
+            this.streamTotalCount = Math.max(snapshot.totalItems, snapshot.items.length);
+            this.streamFilteredEmptyMessage = snapshot.filteredEmptyMessage;
+          },
+          (cancel: () => void) => {
+            if (revision === this.searchRevision) {
+              this.activeStreamCancel = cancel;
+            } else {
+              cancel();
+            }
+          }
+        );
+        if (revision === this.searchRevision && owner === repo.authLifecycleGeneration()) {
+          this.resources = finalResult;
+          this.streamTotalCount = Math.max(this.streamTotalCount, finalResult.length);
+        }
+      } else {
+        const result = await repo.searchSiteResources(this.keyword, this.resolvedSearchSiteIds());
+        if (revision === this.searchRevision && owner === repo.authLifecycleGeneration()) {
+          this.resources = result;
+        }
+      }
+    } catch (err) {
+      if (revision !== this.searchRevision || owner !== repo.authLifecycleGeneration()) { return; }
+      if (err instanceof Error && err.message === 'SSE_CANCELLED') { return; }
+      if (err instanceof ResourceSearchBusinessError) {
+        this.searchError = err.message.length > 0 ? err.message : '资源搜索失败';
+      } else {
+        if (useStream && !receivedAnyUpdate && this.resources.length === 0) {
+          this.resources = previousResources;
+        }
+        this.searchError = err instanceof Error && err.message.length > 0
+          ? err.message
+          : '资源搜索未完成，请重试';
+      }
+    } finally {
+      if (revision === this.searchRevision && owner === repo.authLifecycleGeneration()) {
+        this.loading = false;
+        this.streamingSearch = false;
+        this.activeStreamCancel = null;
+      }
+    }
   }
 
   /**
@@ -1206,7 +1297,7 @@ export struct HarmonyResourceSearchPage {
   build() {
     Column({ space: 10 }) {
       NativeBackHeader({
-        title: this.loading ? '站点资源' : `站点资源 (${this.filteredResources().length})`,
+        title: (this.loading && this.resources.length === 0) ? '站点资源' : `站点资源 (${this.filteredResources().length})`,
         onBack: () => this.onBack()
       })
 
@@ -1335,8 +1426,60 @@ export struct HarmonyResourceSearchPage {
       if (this.notice.length > 0) {
         Text(this.notice).fontSize(12).fontColor('#34C759').padding({ left: 16, right: 16 }).width('100%')
       }
+      if (this.searchError.length > 0) {
+        Row({ space: 8 }) {
+          Text(this.searchError).fontSize(13).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
+          NativeAdaptivePill({ title: '重试', onTap: () => { this.runSearch(); } })
+        }.padding({ left: 16, right: 16 }).width('100%')
+      }
 
-      if (this.loading) {
+      if (this.loading && this.streamingSearch) {
+        Row() {
+          CinematicPanel({ panelPadding: 12, cornerRadius: 16 }) {
+            Column({ space: 8 }) {
+              Row({ space: 8 }) {
+                LoadingProgress()
+                  .width(16)
+                  .height(16)
+                  .color(this.accentHex)
+                Text(this.streamProgressText.length > 0 ? this.streamProgressText : '正在搜索站点资源…')
+                  .fontSize(12.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(mpPrimaryText(this.isDark))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                if (Math.max(this.streamTotalCount, this.resources.length) > 0) {
+                  NativeAdaptiveBadge({
+                    text: `已找到 ${Math.max(this.streamTotalCount, this.resources.length)} 个`,
+                    tintHex: this.accentHex
+                  })
+                }
+                if (this.streamProgressValue >= 0) {
+                  Text(`${this.streamProgressValue}%`)
+                    .fontSize(12)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(mpSecondaryText(this.isDark))
+                }
+              }.width('100%')
+
+              Progress({
+                value: this.streamProgressValue >= 0 ? this.streamProgressValue : 35,
+                total: 100,
+                type: ProgressType.Linear
+              })
+                .width('100%')
+                .height(4)
+                .color(this.accentHex)
+                .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+            }.width('100%')
+          }
+        }
+        .padding({ left: 16, right: 16 })
+        .width('100%')
+      }
+
+      if (this.loading && this.resources.length === 0) {
         HarmonyCardGridSkeleton({
           variant: 'resource',
           fillViewport: true,
@@ -1345,7 +1488,13 @@ export struct HarmonyResourceSearchPage {
       } else if (this.filteredResources().length === 0) {
         Column({ space: 8 }) {
           SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(36).fontColor([mpSecondaryText(this.isDark)])
-          Text('暂无符合筛选条件的站点资源').fontSize(13.5).fontColor(mpSecondaryText(this.isDark))
+          if (this.searchError.length === 0) {
+            Text(this.streamFilteredEmptyMessage.length > 0 ? this.streamFilteredEmptyMessage : '暂无符合筛选条件的站点资源')
+              .fontSize(13.5)
+              .fontColor(mpSecondaryText(this.isDark))
+              .textAlign(TextAlign.Center)
+              .padding({ left: 24, right: 24 })
+          }
         }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
       } else {
         Grid() {
@@ -1497,6 +1646,7 @@ export struct HarmonyResourceSearchPage {
 /** 鸿蒙「正在下载」管理页（搭载真实下载器品牌图标，支持暂停/恢复与删除任务）。 */
 @Component
 export struct HarmonyDownloadsPage {
+  @StorageLink(HarmonyAppearanceStore.KEY_LOCALE) locale: string = 'zh-CN';
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
@@ -1516,6 +1666,11 @@ export struct HarmonyDownloadsPage {
   private generation: number = 0;
   private editingTitle: string = '';
   onBack: () => void = () => {};
+
+  /** 通过当前窗口的语言覆盖读取固定文案。 */
+  private t(key: string, ...args: (string | number)[]): string {
+    return harmonyText(this.locale, this.getUIContext(), key, ...args);
+  }
 
   /** 任务身份在页面出现时绑定账号，旧页面不能主动接管新会话。 */
   aboutToAppear(): void {
@@ -1602,10 +1757,10 @@ export struct HarmonyDownloadsPage {
     if (!this.actionable(task)) { return; }
     const id = this.generation;
     this.getUIContext().showAlertDialog({
-      title: '删除下载任务和源文件？',
-      message: task.downloader + ' · ' + task.title + '\n源文件将一并删除，此操作无法撤销。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '确认删除', fontColor: '#E84855', action: () => {
+      title: this.t('删除下载任务和源文件？'),
+      message: this.t('%@ · %@\n源文件将一并删除，此操作无法撤销。', task.downloader, task.title),
+      primaryButton: { value: this.t('取消'), action: () => {} },
+      secondaryButton: { value: this.t('确认删除'), fontColor: '#E84855', action: () => {
         if (id === this.generation) { this.changeTask(task, true); }
       } }
     });
@@ -1655,11 +1810,11 @@ export struct HarmonyDownloadsPage {
   /** 将回执中的操作标识转换为当前表单组名。 */
   private operationTitle(op: string): string {
     switch (op) {
-      case 'limits': return '速度与做种';
-      case 'category': return '下载器分类';
-      case 'save_path': return '保存位置';
+      case 'limits': return this.t('速度与做种');
+      case 'category': return this.t('下载器分类');
+      case 'save_path': return this.t('保存位置');
       case 'trackers': return 'Tracker';
-      default: return '标签';
+      default: return this.t('标签');
     }
   }
 
@@ -1675,7 +1830,8 @@ export struct HarmonyDownloadsPage {
       this.draft = editor.snapshot();
       if (!failures) { this.editorNotice = '没有需要保存的修改'; }
       else if (failures.length > 0) {
-        this.editorNotice = '未确认：' + failures.map((op: string) => this.operationTitle(op)).join('、') + '。请检查后重试';
+        this.editorNotice = this.t('未确认：%@。请检查后重试',
+          failures.map((op: string) => this.operationTitle(op)).join(this.locale === 'en-US' ? ', ' : '、'));
       } else { complete = true; }
     } catch {
       if (this.editor === editor) { this.editorNotice = '未确认保存结果，请检查输入或重新读取任务'; }
@@ -1698,11 +1854,15 @@ export struct HarmonyDownloadsPage {
       } else if (!result.changed) { this.editorNotice = '目录无需调整'; }
       else {
         this.getUIContext().showAlertDialog({
-          title: '确认执行来源归类？',
-          message: (result.resolved ? '分类：' + result.resolved + '\n' : '') + '当前：' + result.current +
-            '\n目标：' + result.target + (this.rename && result.root ? '\n根目录：' + result.root : ''),
-          primaryButton: { value: '取消', action: () => { editor.invalidatePreview(); } },
-          secondaryButton: { value: '确认执行', action: () => { this.classify(editor, result); } }
+          title: this.t('确认执行来源归类？'),
+          message: [
+            result.resolved ? this.t('分类：%@', result.resolved) : '',
+            this.t('当前：%@', result.current),
+            this.t('目标：%@', result.target),
+            this.rename && result.root ? this.t('根目录：%@', result.root) : ''
+          ].filter((line: string) => line.length > 0).join('\n'),
+          primaryButton: { value: this.t('取消'), action: () => { editor.invalidatePreview(); } },
+          secondaryButton: { value: this.t('确认执行'), action: () => { this.classify(editor, result); } }
         });
       }
     } catch {
@@ -1716,7 +1876,7 @@ export struct HarmonyDownloadsPage {
   @Builder
   private input(key: string, title: string, hint: string) {
     HarmonyFormInputRow({ label: title, value: this.draft[key] ?? '', placeholder: hint,
-      enabledInput: !this.busy, errorText: this.editor?.problem(key) ?? '',
+      enabledInput: !this.busy, errorText: this.t(this.editor?.problem(key) ?? ''),
       onChange: (value: string) => this.editField(key, value) })
   }
 
@@ -1726,7 +1886,7 @@ export struct HarmonyDownloadsPage {
     HarmonyFormMultilineRow({ label: title, value: this.draft[key] ?? '', placeholder: hint,
       enabledInput: !this.busy, onChange: (value: string) => this.editField(key, value) })
     if (this.editor?.problem(key)) {
-      Text(this.editor?.problem(key) ?? '').fontColor('#E84855').fontSize(12)
+      Text(this.t(this.editor?.problem(key) ?? '')).fontColor('#E84855').fontSize(12)
     }
   }
 
@@ -1734,10 +1894,11 @@ export struct HarmonyDownloadsPage {
   @Builder
   private editorSheet() {
     Column({ space: 10 }) {
-      HarmonySheetHeader({ title: '任务设置', actionText: '保存', actionEnabled: !this.busy,
+      HarmonySheetHeader({ title: this.t('任务设置'), cancelText: this.t('取消'),
+        actionText: this.t('保存'), actionEnabled: !this.busy,
         onCancel: () => this.closeEditor(), onAction: () => { this.saveEditor(); } })
       if (this.editorNotice.length > 0) {
-        Text(this.editorNotice).fontColor(mpPrimaryText(this.isDark)).fontSize(13)
+        Text(this.t(this.editorNotice)).fontColor(mpPrimaryText(this.isDark)).fontSize(13)
       }
       Scroll() {
         Column({ space: 10 }) {
@@ -1746,44 +1907,44 @@ export struct HarmonyDownloadsPage {
             Text(this.editingTitle).fontSize(14).fontColor(mpPrimaryText(this.isDark)).maxLines(2).layoutWeight(1)
             Text(this.editor?.target.downloader ?? '').fontSize(12).fontColor(mpSecondaryText(this.isDark)).maxLines(1)
           }.width('100%')
-          HarmonyFormSectionHeader({ title: '速度与做种' })
+          HarmonyFormSectionHeader({ title: this.t('速度与做种') })
           CinematicPanel({ panelPadding: 8 }) {
             Column() {
-              this.input('download_limit', '下载限速 (KB/s)', '0 不限速')
-              this.input('upload_limit', '上传限速 (KB/s)', '0 不限速')
+              this.input('download_limit', this.t('下载限速 (KB/s)'), this.t('0 不限速'))
+              this.input('upload_limit', this.t('上传限速 (KB/s)'), this.t('0 不限速'))
               if (this.editor?.supports('ratio_limit')) {
-                this.input('ratio_limit', '分享率上限', '留空不修改')
-                this.input('seeding_time_limit', '做种时长 (分钟)', '留空不修改')
+                this.input('ratio_limit', this.t('分享率上限'), this.t('留空不修改'))
+                this.input('seeding_time_limit', this.t('做种时长 (分钟)'), this.t('留空不修改'))
               }
             }
           }
-          HarmonyFormSectionHeader({ title: '保存位置与分类' })
+          HarmonyFormSectionHeader({ title: this.t('保存位置与分类') })
           CinematicPanel({ panelPadding: 8 }) {
             Column() {
-              this.input('save_path', '保存路径', '下载器路径')
-              if (this.editor?.supports('category')) { this.input('category', '下载器分类', '留空不修改') }
-              HarmonyFormInputRow({ label: '媒体分类', value: this.mediaCategory, placeholder: '自动识别',
+              this.input('save_path', this.t('保存路径'), this.t('下载器路径'))
+              if (this.editor?.supports('category')) { this.input('category', this.t('下载器分类'), this.t('留空不修改')) }
+              HarmonyFormInputRow({ label: this.t('媒体分类'), value: this.mediaCategory, placeholder: this.t('自动识别'),
                 enabledInput: !this.busy, onChange: (value: string) => {
                   this.mediaCategory = value;
                   this.editor?.invalidatePreview();
                 } })
               if (this.editor?.client === 'qbittorrent') {
-                HarmonyFormToggleRow({ label: '智能重命名根目录', checked: this.rename, enabledToggle: !this.busy,
+                HarmonyFormToggleRow({ label: this.t('智能重命名根目录'), checked: this.rename, enabledToggle: !this.busy,
                   onChange: (on: boolean) => { this.rename = on; this.editor?.invalidatePreview(); } })
               }
               if (this.draft['save_path'] && this.editor?.pathEdited()) {
-                Text('请先保存或撤销手动修改的路径').fontSize(12).fontColor(mpSecondaryText(this.isDark))
+                Text(this.t('请先保存或撤销手动修改的路径')).fontSize(12).fontColor(mpSecondaryText(this.isDark))
               } else {
-                Button('预览来源归类').fontSize(14).backgroundColor(this.accentHex).enabled(!this.busy)
+                Button(this.t('预览来源归类')).fontSize(14).backgroundColor(this.accentHex).enabled(!this.busy)
                   .onClick(() => { if (this.editor) { this.classify(this.editor); } })
               }
             }
           }
-          HarmonyFormSectionHeader({ title: '追加内容' })
+          HarmonyFormSectionHeader({ title: this.t('追加内容') })
           CinematicPanel({ panelPadding: 8 }) {
             Column() {
-              this.appendInput('tags', '新增标签', '逗号或换行分隔')
-              if (this.editor?.supports('trackers')) { this.appendInput('trackers', '新增 Tracker', '每行一个地址') }
+              this.appendInput('tags', this.t('新增标签'), this.t('逗号或换行分隔'))
+              if (this.editor?.supports('trackers')) { this.appendInput('trackers', this.t('新增 Tracker'), this.t('每行一个地址')) }
             }
           }
         }.width('100%').padding({ bottom: 32 })
@@ -1797,11 +1958,11 @@ export struct HarmonyDownloadsPage {
     Menu() {
       if (this.actionable(task)) {
         if (editableDownload(this.target(task))) {
-          MenuItem({ content: '任务设置' }).onClick(() => { this.openEditor(task); })
+          MenuItem({ content: this.t('任务设置') }).onClick(() => { this.openEditor(task); })
         }
-        MenuItem({ content: this.isPaused(task.state) ? '恢复任务' : '暂停任务' })
+        MenuItem({ content: this.t(this.isPaused(task.state) ? '恢复任务' : '暂停任务') })
           .onClick(() => { this.changeTask(task, false); })
-        MenuItem({ content: '删除下载任务' }).contentFontColor('#E84855').onClick(() => this.confirmDelete(task))
+        MenuItem({ content: this.t('删除下载任务') }).contentFontColor('#E84855').onClick(() => this.confirmDelete(task))
       }
     }
   }
@@ -1810,15 +1971,16 @@ export struct HarmonyDownloadsPage {
   build() {
     Column({ space: 12 }) {
       NativeBackHeader({
-        title: (this.loading && this.tasks.length === 0) ? '下载管理' : `下载管理 (${this.tasks.length})`,
+        title: (this.loading && this.tasks.length === 0) ? this.t('下载管理') : this.t('下载管理 (%d)', this.tasks.length),
         trailingSymbol: 'sys.symbol.arrow_clockwise',
-        trailingAccessibility: '刷新下载任务',
+        backAccessibility: this.t('返回上一级'),
+        trailingAccessibility: this.t('刷新下载任务'),
         onBack: () => this.onBack(),
         onTrailingClick: () => this.loadDownloads()
       })
 
       if (this.notice.length > 0) {
-        Text(this.notice).fontSize(12).fontColor(mpPrimaryText(this.isDark)).padding({ left: 16, right: 16 }).width('100%')
+        Text(this.t(this.notice)).fontSize(12).fontColor(mpPrimaryText(this.isDark)).padding({ left: 16, right: 16 }).width('100%')
       }
 
       if (this.loading && this.tasks.length === 0) {
@@ -1828,14 +1990,14 @@ export struct HarmonyDownloadsPage {
           bottomPadding: 40
         })
       } else if (this.failed) {
-        Button('读取失败，点击重试').onClick(() => { this.loadDownloads(); })
+        Button(this.t('读取失败，点击重试')).onClick(() => { this.loadDownloads(); })
       } else if (this.tasks.length === 0) {
         Column() {
           CinematicPanel({ panelPadding: 28, cornerRadius: 20 }) {
             Column({ space: 10 }) {
               SymbolGlyph($r('sys.symbol.arrow_down_circle')).fontSize(42).fontColor([mpSecondaryText(this.isDark)])
-              Text('当前没有正在进行的下载任务').fontSize(15).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
-              Text('从站点资源或订阅命中推送后将在此实时显示进度。').fontSize(12).fontColor(mpSecondaryText(this.isDark))
+              Text(this.t('当前没有正在进行的下载任务')).fontSize(15).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
+              Text(this.t('从站点资源或订阅命中推送后将在此实时显示进度。')).fontSize(12).fontColor(mpSecondaryText(this.isDark))
             }
             .width('100%')
             .alignItems(HorizontalAlign.Center)
@@ -1877,10 +2039,10 @@ export struct HarmonyDownloadsPage {
                     Row({ space: 10 }) {
                       Blank()
                       if (editableDownload(this.target(task))) {
-                        Button('设置').height(32).fontSize(12).backgroundColor(this.accentHex)
+                        Button(this.t('设置')).height(32).fontSize(12).backgroundColor(this.accentHex)
                           .onClick(() => { this.openEditor(task); })
                       }
-                      Button(this.isPaused(task.state) ? '恢复' : '暂停')
+                      Button(this.t(this.isPaused(task.state) ? '恢复' : '暂停'))
                         .height(32).padding({ left: 14, right: 14 }).borderRadius(16).fontSize(12)
                         .backgroundColor(HarmonyThemeColors.chipFill(this.isDark)).fontColor(mpPrimaryText(this.isDark))
                         .onClick(() => { this.changeTask(task, false); })

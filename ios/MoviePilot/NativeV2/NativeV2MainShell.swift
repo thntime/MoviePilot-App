@@ -430,7 +430,9 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         }
       }
     ) {
-      NativeDiscoverModulesSheet(initialModules: discoverModules) { updated in
+      NativeDiscoverModulesSheet(
+        initialModules: discoverModules, currentLanguage: currentLanguage
+      ) { updated in
         await saveDiscoverModules(updated)
       }
       .nativeAdaptiveSheetSizing()
@@ -1394,6 +1396,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativeDiscoverPage(
         session: session,
         content: discovery,
+        currentLanguage: currentLanguage,
         artwork: { reference, role, useCookies in
           AnyView(
             NativeMediaArtwork(
@@ -1515,7 +1518,9 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           case .music(let seed):
             NativeMusicAlbumDetailPage(session: session, seed: seed)
           case .rail(let rail):
-            NativeDiscoverRailGrid(session: session, rail: rail) { page in
+            NativeDiscoverRailGrid(
+              session: session, rail: rail, currentLanguage: currentLanguage
+            ) { page in
               try await loadRailPage(rail.id, page: page)
             } destination: { identity in
               if identity.type == "音乐",
@@ -1598,7 +1603,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     case .subscribeCommunity:
       NativeSubscribeCommunityPage(session: session)
     case .downloads:
-      NativeDownloadsPage(session: session)
+      NativeDownloadsPage(session: session, currentLanguage: currentLanguage)
     case .calendar:
       NativeCalendarPage(session: session)
     case .resources:
@@ -1607,9 +1612,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativeResourceSearchPage(
         session: session, target: .lastResults, initialKeyword: keyword, browseHome: browseHome)
     case .history:
-      NativeTransferHistoryPage(session: session)
+      NativeTransferHistoryPage(session: session, currentLanguage: currentLanguage)
     case .historyQuery(let search):
-      NativeTransferHistoryPage(session: session, initialSearch: search)
+      NativeTransferHistoryPage(
+        session: session, currentLanguage: currentLanguage, initialSearch: search)
     case .sites:
       NativeSitesPage(session: session)
     case .messages:
@@ -1617,9 +1623,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     case .agent:
       NativeAgentChatPage(session: session)
     case .files:
-      NativeFileManagerPage(session: session)
+      NativeFileManagerPage(session: session, currentLanguage: currentLanguage)
     case .filesTarget(let storage, let path):
-      NativeFileManagerPage(session: session, initialStorage: storage, initialPath: path)
+      NativeFileManagerPage(
+        session: session, currentLanguage: currentLanguage, initialStorage: storage,
+        initialPath: path)
     case .workflows:
       NativeWorkflowsPage(session: session)
     case .settingsHub:
@@ -1675,6 +1683,8 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativeMediaServerAccountBindingsPage(session: session)
     case .playbackSettings:
       NativePlaybackPreferencesPage(session: session)
+    case .assistantSettings:
+      NativeAssistantSettingsPage(session: session)
     }
   }
 
@@ -3159,9 +3169,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     let resolvedServer = !server.isEmpty ? server : (item.server ?? server)
     let rawPercent = item.percent ?? 0
     let normalized = rawPercent > 1 ? rawPercent / 100.0 : rawPercent
-    let label =
-      rawPercent > 0
-      ? "看到 \(Int(min(max(normalized * 100, 0), 100).rounded()))%" : (item.subtitle ?? "继续观看")
     let media = NativeDiscoverMedia(
       id: "playing|\(identifier)",
       title: title,
@@ -3174,7 +3181,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       mediaServerItemType: item.type
     )
     return NativeDiscoverProgress(
-      media: media, progress: normalized, progressLabel: label,
+      media: media, progress: normalized,
       itemID: rawItemID, server: resolvedServer)
   }
 
@@ -3344,6 +3351,7 @@ enum NativeWorkspaceDestination: Hashable {
   case mediaServersManage
   case mediaServerBindings
   case playbackSettings
+  case assistantSettings
 }
 
 /// 发现导航栈只接收已加载的分区、可验证媒体身份、媒体服务器目标或受控业务页面。
@@ -3557,6 +3565,7 @@ struct NativeMediaArtwork: View {
       .frame(width: bounds.size.width, height: bounds.size.height, alignment: alignment)
       .clipped()
     }
+    .petCardEdge(role == .poster || role == .continueWatching)
     .task(id: key) { await load(for: key) }
     .accessibilityHidden(true)
   }

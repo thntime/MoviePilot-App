@@ -56,6 +56,19 @@ class NativeFixtureTests(unittest.TestCase):
         with response:
             return response.status, json.load(response)
 
+    def test_workflow_share_fixture_search_and_next_page(self):
+        """工作流广场夹具记录服务端搜索，重复批次之后仍能读取较旧页。"""
+        config = b'{"profile":"a","mode":"workflow-community-pages","reset":true}'
+        self.assertEqual(self.request("/__native/config", config)[0], 200)
+        endpoint = "/a/api/v1/workflow/shares?name=galaxy&count=30&page="
+        token = "synthetic-native-a"
+        status, first = self.request(endpoint + "1", token=token)
+        self.assertEqual((status, len(first["data"])), (200, 30))
+        self.assertEqual(self.request(endpoint + "2", token=token)[0], 503)
+        self.assertEqual(self.request(endpoint + "2", token=token)[1]["data"], first["data"])
+        status, final = self.request(endpoint + "3", token=token)
+        self.assertEqual((status, final["data"][0]["id"]), (200, 1161))
+
     def test_plugin_image_page_and_dashboard_share_synthetic_nodes(self):
         """页面和仪表盘提供同一份合成图片树，读取不会隐式执行按钮 API。"""
         self.assertEqual(self.request("/__native/config", b'{"profile":"a","mode":"plugin-images","reset":true}')[0], 200)
@@ -266,6 +279,24 @@ class NativeFixtureTests(unittest.TestCase):
         self.assertTrue(result["data"]["permissions"]["search"])
         self.assertFalse(result["data"]["permissions"]["subscribe"])
         self.assertFalse(result["data"]["permissions"]["discovery"])
+
+    def test_calendar_week_fixture_retries_second_page(self):
+        """周历场景校验本地周窗口，并在第二页重试后交付第 101 条排期。"""
+        config = b'{"profile":"a","mode":"calendar-week-pages","reset":true}'
+        self.assertEqual(self.request("/__native/config", config)[0], 200)
+        path = "/a/api/v1/subscribe/calendar"
+        window = "?start=2026-12-27&end=2027-01-03&count=100"
+        token = "synthetic-native-a"
+        self.assertEqual(self.request(path + "?start=2026-12-28&end=2027-01-04&count=100", token=token)[0], 422)
+        status, result = self.request(path + window + "&page=1", token=token)
+        page = result["data"]
+        self.assertEqual((status, len(page["items"]), page["total"]), (200, 100, 101))
+        self.assertEqual(self.request(path + window + "&page=2", token=token)[0], 503)
+        status, result = self.request(path + window + "&page=2", token=token)
+        page = result["data"]
+        self.assertEqual((status, len(page["items"]), page["total"]), (200, 1, 101))
+        self.assertEqual(page["items"][0]["date"], "2026-12-27")
+        self.assertEqual(page["items"][0]["subscribe"]["id"], 9801)
 
     def test_subscription_schedule_and_editor_groups_are_reachable(self):
         """排期与规则编辑使用真实 HTTP 路由，不能因处理器未登记而静默返回 404。"""
@@ -1564,6 +1595,30 @@ class NativeFixtureTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, after = self.request(base + "media/status", query, token=tok)
         self.assertTrue(after["data"][0]["subscribed"])
+
+    def test_subscribe_list_failure_and_large_body(self):
+        """订阅列表故障返回 503，恢复后超过旧版 4 MiB 的有效信封仍完整可读。"""
+        config = {"profile": "a", "mode": "subscribe-failed", "reset": True}
+        self.assertEqual(self.request("/__native/config", json.dumps(config).encode())[0], 200)
+        status, _ = self.request("/a/api/v1/subscribe/", token="synthetic-native-a")
+        self.assertEqual(status, 503)
+        config["mode"] = "subscribe-large-body"
+        config["reset"] = False
+        self.assertEqual(self.request("/__native/config", json.dumps(config).encode())[0], 200)
+        request = Request(
+            self.base + "/a/api/v1/subscribe/",
+            headers={"Authorization": "Bearer synthetic-native-a"},
+        )
+        with urlopen(request, timeout=10) as response:
+            raw = response.read()
+        self.assertGreater(len(raw), 4 * 1024 * 1024)
+        body = json.loads(raw)
+        self.assertTrue(body["success"])
+        self.assertEqual([row["id"] for row in body["data"]], [701, 702])
+        self.assertEqual(len(body["padding"]), 5 * 1024 * 1024)
+        _, counts = self.request("/__native/stats")
+        self.assertEqual(counts["a"]["GET api/v1/subscribe"], 2)
+        self.assertEqual(counts["unexpected"], {})
 
     def test_multipart_version_has_its_own_ordered_queue(self):
         """另一版本发现与各段播放清单使用独立条目标识和媒体源。"""

@@ -327,6 +327,19 @@ test('切换到音乐订阅时按音乐范围读取站点，返回常规列表�
   assert.deepEqual(requests, [['site/rss', 'music', false], ['site', undefined, true]])
 })
 
+test('关键词资源搜索采用独立读超时，区分有效空回执和失败', async () => {
+  const calls = []
+  let payload = { status: 200, body: '{"success":false,"message":"未搜索到任何资源"}' }
+  const { repo } = createRepoHarness(async (parts, query, _slash, _headers, timeout) => {
+    calls.push([parts.join('/'), query.keyword, query.sites, timeout])
+    return payload
+  })
+  assert.equal((await repo.searchSiteResources('长搜索', [3])).length, 0)
+  assert.deepEqual(calls, [['search/title', '长搜索', '3', 90000]])
+  payload = { status: 503, body: '{}' }
+  await assert.rejects(repo.searchSiteResources('长搜索', [3]), /资源搜索失败/)
+})
+
 test('源码接线约束：根壳路由/深链、更多页、仪表盘、媒体详情、订阅管理、系统设置与智能助手均受 resourceSearchEnable 门控', () => {
   const indexSrc = read('harmony/entry/src/main/ets/pages/Index.ets')
   const navSrc = read('harmony/commons/design_system/src/main/ets/components/CinematicSurfaces.ets')
@@ -369,7 +382,7 @@ test('源码接线约束：根壳路由/深链、更多页、仪表盘、媒体�
 
   // 2. MoreHubPage.ets 隐藏站点资源与下载管理，保留文件管理与整理历史
   assert.match(moreSrc, /@StorageProp\(MoviePilotRepository\.KEY_APP_RESOURCE_SEARCH_ENABLE\)\s+resourceSearchEnable:\s*boolean\s*=\s*true/)
-  assert.match(moreSrc, /if \(this\.resourceSearchEnable && this\.canSearch\)\s*\{[\s\S]*?this\.resourcesHeroBentoCard\(\)[\s\S]*?compactHorizontalBentoCard\('downloads',\s*'下载管理'[\s\S]*?\}\s*else if \(this\.canManage\)\s*\{[\s\S]*?compactHorizontalBentoCard\('files',\s*'文件管理'[\s\S]*?this\.historyStripBentoCard\(\)/)
+  assert.match(moreSrc, /if \(this\.resourceSearchEnable && this\.canSearch\)\s*\{[\s\S]*?this\.resourcesHeroBentoCard\(\)[\s\S]*?compactHorizontalBentoCard\('downloads',\s*harmonyText\(this\.locale, this\.getUIContext\(\), '下载管理'\)[\s\S]*?\}\s*else if \(this\.canManage\)\s*\{[\s\S]*?compactHorizontalBentoCard\('files',\s*harmonyText\(this\.locale, this\.getUIContext\(\), '文件管理'\)[\s\S]*?this\.historyStripBentoCard\(\)/)
 
   // 3. MediaDetailPage.ets 隐藏搜索资源、搜索本季、搜本集
   assert.match(mediaDetailSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\('搜索资源'\)/)
@@ -412,15 +425,15 @@ test('源码接线约束：根壳路由/深链、更多页、仪表盘、媒体�
   assert.match(settingsSrc, /ForEach\(userCategories\.filter\(\(item: string\[\]\) => item\[0\] !== 'search' \|\| this\.resourceSearchEnable\)/)
   assert.match(settingsSrc, /feature\[0\] !== 'search\.resource' \|\| this\.resourceSearchEnable/)
   assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*this\.serverUpdateVersionRow\(\s*'认证资源'/)
-  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\('站点管理'\)/)
-  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*HarmonySettingsRow\(\{\s*title:\s*'订阅与搜索'/)
-  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*HarmonySettingsRow\(\{\s*title:\s*'下载器'[\s\S]*?onTap:\s*\(\)\s*=>\s*\{\s*this\.openDownloadersSheet\(\);\s*\}[\s\S]*?Divider\(\)/)
+  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{[\s\S]*?Text\(this\.settingsText\('站点管理'\)\)/)
+  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*HarmonySettingsRow\(\{\s*title:\s*this\.settingsText\('订阅与搜索'\)/)
+  assert.match(settingsSrc, /if \(this\.resourceSearchEnable\)\s*\{\s*HarmonySettingsRow\(\{\s*title:\s*this\.settingsText\('下载器'\)[\s\S]*?onTap:\s*\(\)\s*=>\s*\{\s*this\.openDownloadersSheet\(\);\s*\}[\s\S]*?Divider\(\)/)
 
   // 7. DashboardPages.ets 隐藏下载器统计卡、跳过下载器速率请求并在模块定制弹窗隐藏下载器条目同时保留持久化配置
   assert.match(dashboardSrc, /@StorageProp\(MoviePilotRepository\.KEY_APP_RESOURCE_SEARCH_ENABLE\)\s+@Watch\('onResourceSearchPolicyChanged'\)\s+resourceSearchEnable:\s*boolean\s*=\s*true/)
   assert.match(dashboardSrc, /repo\.fetchDashboardStats\(false\)/)
   assert.match(dashboardSrc, /this\.rateMonitor\.update\(this\.dashboardVisible && this\.appForeground, this\.resourceSearchEnable && this\.isSuperuser && enabled/)
-  assert.match(dashboardSrc, /private isDashboardModuleVisible\(modId:\s*string\):\s*boolean\s*\{\s*return modId !== 'downloader' \|\| \(this\.resourceSearchEnable && this\.isSuperuser\);\s*\}/)
+  assert.match(dashboardSrc, /private isDashboardModuleVisible\(modId:\s*string\):\s*boolean\s*\{[\s\S]*?return modId !== 'downloader' \|\| \(this\.resourceSearchEnable && this\.isSuperuser\);\s*\}/)
   assert.match(dashboardSrc, /\} else if \(modId === 'downloader' && this\.resourceSearchEnable && this\.isSuperuser\)\s*\{/)
   assert.match(dashboardSrc, /modulesSheetBuilder\(\)[\s\S]*?ForEach\(this\.visibleDashboardModules\(\)/)
   assert.match(dashboardSrc, /private moveVisibleModule\(modId:\s*string,\s*delta:\s*number\):\s*void/)

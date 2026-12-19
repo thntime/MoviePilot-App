@@ -42,7 +42,8 @@ import {
   HarmonyFormSearchBar,
   mpPrimaryText,
   mpSecondaryText,
-  mpMutedText
+  mpMutedText,
+  harmonyText
 } from '@moviepilot/design_system';
 import {
   HarmonyPlaybackRequest,
@@ -61,13 +62,6 @@ const TRANSFER_MODES: string[][] = [
   ['rclone_move', 'Rclone 移动']
 ];
 
-const OVERWRITE_MODES: string[][] = [
-  ['never', '从不覆盖'],
-  ['size', '按大小覆盖'],
-  ['always', '总是覆盖'],
-  ['latest', '仅保留最新']
-];
-
 const MEDIA_TYPES: string[][] = [
   ['', '自动识别'],
   ['电影', '电影'],
@@ -83,6 +77,7 @@ const MEDIA_SOURCES: string[][] = [
   ['musicbrainz', 'MusicBrainz']
 ];
 
+/** 历史删除的稳定选项，标签和说明在渲染时翻译。 */
 interface DeleteModeOption {
   label: string;
   desc: string;
@@ -128,8 +123,8 @@ const BATCH_RENAME_RECOGNIZING: string = 'recognizing';
 const BATCH_RENAME_SUCCESS: string = 'success';
 const BATCH_RENAME_FAILURE: string = 'failure';
 
-/** 把服务端返回的媒体类型归一成中文标签，兼容 movie / tv 等英文枚举。 */
-function recognizeMediaTypeLabel(raw: string): string {
+/** 将已知的媒体类型归一到共享文案键。 */
+function recognizeMediaTypeKey(raw: string): string {
   const value = raw.trim();
   if (value.length === 0) { return ''; }
   const lower = value.toLowerCase();
@@ -139,7 +134,7 @@ function recognizeMediaTypeLabel(raw: string): string {
   if (lower === 'music' || value === '音乐') { return '音乐'; }
   if (lower === 'variety' || value === '综艺') { return '综艺'; }
   if (lower === 'documentary' || value === '纪录片') { return '纪录片'; }
-  return value;
+  return '';
 }
 
 /**
@@ -151,6 +146,7 @@ function recognizeMediaTypeLabel(raw: string): string {
 @Component
 export struct HarmonyLibraryPage {
   @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
+  @StorageLink(HarmonyAppearanceStore.KEY_LOCALE) locale: string = 'zh-CN';
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
@@ -165,11 +161,20 @@ export struct HarmonyLibraryPage {
   @State private storageOptionsReady: boolean = false;
   @State private currentPath: string = '/';
   @State private files: MpStorageFile[] = [];
+  @State private fileReadErrorKey: string = '';
   @State private fileSortId: string = 'name_asc';
   @State private fileFilterId: string = 'all';
   @State private fileQuery: string = '';
   @State private history: MpTransferHistoryItem[] = [];
   @State private historyQuery: string = '';
+  @State private historyTotal: number = 0;
+  @State private historyHasMore: boolean = false;
+  @State private historyLoadingMore: boolean = false;
+  @State private historyReadError: boolean = false;
+  @State private historyNextError: boolean = false;
+  private historyNextPage: number = 1;
+  private historyReadSequence: number = 0;
+  private historySearchTimer: number = -1;
   @State private loading: boolean = true;
   @State private notice: string = '';
   @State private playingStoragePath: string = '';
@@ -232,7 +237,6 @@ export struct HarmonyLibraryPage {
   @State private mtMatchedPathHint: string = '';
   @State private mtMatchedHistoryCount: number = 0;
   @State private mtTransferType: string = '';
-  @State private mtOverwriteMode: string = 'never';
   @State private mtMediaType: string = '';
   @State private mtMediaSource: string = '';
   @State private mtMediaId: string = '';
@@ -273,6 +277,10 @@ export struct HarmonyLibraryPage {
 
   onBack: () => void = () => {};
   onPlayMedia: (req: HarmonyPlaybackRequest) => void = () => {};
+  onOpenDeviceSmb: () => void = () => {};
+  onOpenBluRay: () => void = () => {};
+  /** 回传当前入口所属的目录与父目录标识，供切换主 Tab 时恢复。 */
+  onFileLocationChanged: (request: string, storage: string, path: string, directories: MpStorageFile[]) => void = () => {};
 
   /** 在播放入口固定实例，票据与 STRM 回退始终使用同一账号。 */
   private async playStorageFileItem(
@@ -286,9 +294,9 @@ export struct HarmonyLibraryPage {
     let catalog = this.storages;
     if (!this.storageOptionsReady) { catalog = await MoviePilotRepository.shared().fetchStorages(); }
     if (!this.pageActive || generation !== this.loadGeneration) { return; }
-    if (catalog.length === 0) { this.notice = '无法加载存储选项，请稍后重试'; return; }
+    if (catalog.length === 0) { this.notice = this.t('无法加载存储选项，请稍后重试'); return; }
     const cleanStorage = resolveStorage(catalog, (storage || 'local').trim());
-    const displayName = fileName.trim() || cleanPath.substring(cleanPath.lastIndexOf('/') + 1) || '存储媒体';
+    const displayName = fileName.trim() || cleanPath.substring(cleanPath.lastIndexOf('/') + 1) || this.t('存储媒体');
     const kind = RustCoreBridge.detectPlayableMediaKind(displayName.includes('.') ? displayName : cleanPath);
     if (!cleanPath || !kind || this.playingStoragePath.length > 0) {
       return;
@@ -319,7 +327,7 @@ export struct HarmonyLibraryPage {
 
       if (!isStrm) {
         this.playingStoragePath = '';
-        this.notice = '当前存储或后端版本暂不支持在线流式播放，请升级 MoviePilot 后端或检查存储配置';
+        this.notice = this.t('当前存储或后端版本暂不支持在线流式播放，请升级 MoviePilot 后端或检查存储配置');
         return;
       }
 
@@ -329,7 +337,7 @@ export struct HarmonyLibraryPage {
       const cacheDir = hostCtx ? hostCtx.cacheDir : '';
       if (!cacheDir) {
         this.playingStoragePath = '';
-        this.notice = '无法获取应用缓存目录';
+        this.notice = this.t('无法获取应用缓存目录');
         return;
       }
       const cachedPath = await repo.downloadStorageFileToCache(
@@ -344,7 +352,7 @@ export struct HarmonyLibraryPage {
       if (cachedPath.length > 0) {
         const strmSpec = resolveLocalStrmFile(cachedPath, true);
         if (!strmSpec) {
-          this.notice = '无法解析 STRM 文件中的有效播放直链';
+          this.notice = this.t('无法解析 STRM 文件中的有效播放直链');
           return;
         }
         this.notice = '';
@@ -358,12 +366,12 @@ export struct HarmonyLibraryPage {
           isSessionBound: false
         });
       } else {
-        this.notice = '读取 STRM 播放链接失败，请检查网络连接或存储配置';
+        this.notice = this.t('读取 STRM 播放链接失败，请检查网络连接或存储配置');
       }
     } catch {
       if (!this.pageActive || generation !== this.loadGeneration) { return; }
       this.playingStoragePath = '';
-      this.notice = '启动存储媒体播放失败';
+      this.notice = this.t('启动存储媒体播放失败');
     }
   }
 
@@ -391,16 +399,30 @@ export struct HarmonyLibraryPage {
   /** 离开后使列表、元数据和整理弹窗的全部在途回执失效。 */
   aboutToDisappear(): void {
     this.pageActive = false;
+    this.historyReadSequence++;
+    if (this.historySearchTimer >= 0) { clearTimeout(this.historySearchTimer); this.historySearchTimer = -1; }
     this.loadGeneration += 1;
     this.metadataGeneration += 1;
     this.transferGeneration += 1;
     AppStorage.setOrCreate('mp_file_can_navigate_up', false);
   }
 
-  /** 将本页返回上级目录能力同步给原生容器。 */
+  /** 将当前文件目录和目录内返回能力同步给原生容器。 */
   private syncBackInterceptFlag(): void {
     const canUp = this.activeTabIdx === 0 && this.currentPath !== '/';
     AppStorage.setOrCreate('mp_file_can_navigate_up', canUp);
+    if (this.pageActive && this.activeTabIdx === 0) {
+      this.onFileLocationChanged(this.initialFileRequest, this.activeStorage, this.currentPath, this.activeDirectoryChain());
+    }
+  }
+
+  /** 只携带同实例的当前目录及父链，保留云盘后端使用的 fileid。 */
+  private activeDirectoryChain(): MpStorageFile[] {
+    const current = this.currentPath.replace(/\\/g, '/').replace(/\/+$/, '');
+    return Array.from(this.directoryItems.values()).filter((directory: MpStorageFile): boolean => {
+      const path = directory.path.replace(/\\/g, '/').replace(/\/+$/, '');
+      return directory.storage === this.activeStorage && (current === path || current.startsWith(path + '/'));
+    });
   }
 
   /** 容器侧滑返回只在当前文件目录内生效。 */
@@ -434,9 +456,17 @@ export struct HarmonyLibraryPage {
       this.playingStoragePath = '';
       this.storageOptionsReady = false;
       this.directoryItems.clear();
+      const directories = item['directories'] as MpStorageFile[] | undefined;
+      if (Array.isArray(directories)) {
+        for (const directory of directories) {
+          if (directory.storage !== this.activeStorage) { continue; }
+          const key = JSON.stringify([directory.storage, directory.path.replace(/[\\/]+$/, '')]);
+          this.directoryItems.set(key, directory);
+        }
+      }
       this.loadGeneration += 1;
     } catch {
-      this.notice = '文件入口参数无效';
+      this.notice = this.t('文件入口参数无效');
     }
   }
 
@@ -452,12 +482,14 @@ export struct HarmonyLibraryPage {
     if (!this.pageActive) { return; }
     this.activeTabIdx = this.initialMode === 'history' ? 1 : 0;
     this.loadData();
+    this.loadData();
   }
 
   /** 公开选项加载成功后固定旧类型首项，失败不发送含糊的文件请求。 */
   private async initAndLoad(): Promise<void> {
     const generation = ++this.metadataGeneration;
     this.loading = true;
+    this.fileReadErrorKey = '';
     try {
       const sts = await MoviePilotRepository.shared().fetchStorages();
       if (!this.pageActive || generation !== this.metadataGeneration) { return; }
@@ -467,7 +499,7 @@ export struct HarmonyLibraryPage {
       this.storageOptionsReady = true;
     } catch {
       if (!this.pageActive || generation !== this.metadataGeneration) { return; }
-      this.notice = '无法加载存储选项，请刷新重试';
+      this.fileReadErrorKey = '无法加载存储选项，请刷新重试';
       this.loading = false;
       return;
     }
@@ -482,27 +514,28 @@ export struct HarmonyLibraryPage {
     const path = this.currentPath;
     const tab = this.activeTabIdx;
     this.loading = true;
+    this.fileReadErrorKey = '';
     this.syncBackInterceptFlag();
+    if (tab === 1) {
+      await this.loadHistoryPage(true);
+      return;
+    }
     const repo = MoviePilotRepository.shared();
     try {
-      if (tab === 0) {
-        if (!this.storageOptionsReady) {
-          this.loading = false;
-          await this.initAndLoad();
-          return;
-        }
-        this.files = [];
-        const key = JSON.stringify([storage, path.replace(/[\\/]+$/, '')]);
-        const files = await repo.fetchStorageFiles(storage, path, this.directoryItems.get(key));
-        if (!this.acceptsFileResponse(generation, storage, path, tab)) { return; }
-        this.files = files;
-      } else {
-        const history = await repo.fetchTransferHistory(1, 50);
-        if (!this.acceptsFileResponse(generation, storage, path, tab)) { return; }
-        this.history = history;
+      if (!this.storageOptionsReady) {
+        this.loading = false;
+        await this.initAndLoad();
+        return;
       }
+      this.files = [];
+      const key = JSON.stringify([storage, path.replace(/[\\/]+$/, '')]);
+      const files = await repo.fetchStorageFiles(storage, path, this.directoryItems.get(key));
+      if (!this.acceptsFileResponse(generation, storage, path, tab)) { return; }
+      this.files = files;
     } catch {
-      if (this.acceptsFileResponse(generation, storage, path, tab)) { this.notice = '加载目录或整理历史失败'; }
+      if (this.acceptsFileResponse(generation, storage, path, tab)) {
+        this.fileReadErrorKey = '暂时无法读取目录列表';
+      }
     } finally {
       if (this.acceptsFileResponse(generation, storage, path, tab)) { this.loading = false; }
     }
@@ -539,7 +572,18 @@ export struct HarmonyLibraryPage {
 
   /** 实例名用于文字，未知引用保留原样。 */
   private storageTitle(reference: string): string {
+    if (!this.storageOptionsReady && reference === 'local') { return this.t('本地存储'); }
     return findStorage(this.storages, reference)?.name || reference;
+  }
+
+  /** 根据当前窗口的实例语言读取共享文案。 */
+  private t(key: string, ...args: (string | number)[]): string {
+    return harmonyText(this.locale, this.getUIContext(), key, ...args);
+  }
+
+  /** 对于部分失败的批量操作，保留服务端原始错误。 */
+  private withFileDetail(summary: string, detail: string): string {
+    return detail.length > 0 ? this.t('%@：%@', summary, detail) : summary;
   }
 
   /** 品牌始终由提供方类型决定，不能把账号 ID 当作图标类型。 */
@@ -547,14 +591,64 @@ export struct HarmonyLibraryPage {
     return findStorage(this.storages, reference)?.type || reference;
   }
 
-  private filteredHistory(): MpTransferHistoryItem[] {
-    const q = this.historyQuery.trim().toLowerCase();
-    return this.history.filter((h: MpTransferHistoryItem) => {
-      if (this.historyFilterIdx === 1 && !h.status) { return false; }
-      if (this.historyFilterIdx === 2 && h.status) { return false; }
-      if (q.length > 0 && !(`${h.title} ${h.src} ${h.dest}`.toLowerCase().includes(q))) { return false; }
-      return true;
-    });
+  /** 切换服务端查询立刻撤销旧页。键入时等待一次短暂防抖。 */
+  private changeHistoryQuery(wait: boolean): void {
+    if (this.historySearchTimer >= 0) { clearTimeout(this.historySearchTimer); this.historySearchTimer = -1; }
+    this.historyReadSequence++;
+    this.history = [];
+    this.historyTotal = 0;
+    this.historyHasMore = false;
+    this.historyReadError = false;
+    this.historyNextError = false;
+    this.loading = true;
+    if (wait) {
+      this.historySearchTimer = setTimeout(() => this.loadHistoryPage(true), 250);
+    } else {
+      this.loadHistoryPage(true);
+    }
+  }
+
+  /** 首批失败与更多页失败分别显示，重试保留已取得的同查询记录。 */
+  private async loadHistoryPage(reset: boolean): Promise<void> {
+    if (!this.pageActive || this.activeTabIdx !== 1 ||
+      (!reset && (this.loading || this.historyLoadingMore || !this.historyHasMore))) { return; }
+    if (reset) {
+      if (this.historySearchTimer >= 0) { clearTimeout(this.historySearchTimer); this.historySearchTimer = -1; }
+      this.historyReadSequence++;
+      this.historyReadError = false;
+      this.loading = true;
+    }
+    this.historyLoadingMore = !reset;
+    this.historyNextError = false;
+    const sequence = this.historyReadSequence;
+    const page = reset ? 1 : this.historyNextPage;
+    const query = this.historyQuery.trim();
+    const filter = this.historyFilterIdx;
+    const repo = MoviePilotRepository.shared();
+    const auth = repo.settingsSessionGeneration();
+    const current = (): boolean => this.pageActive && this.activeTabIdx === 1 && sequence === this.historyReadSequence &&
+      this.historyQuery.trim() === query && this.historyFilterIdx === filter && auth === repo.settingsSessionGeneration();
+    try {
+      const result = await repo.fetchTransferHistoryPage(page, 30, query, filter === 0 ? undefined : filter === 1);
+      if (!current()) { return; }
+      const rows: MpTransferHistoryItem[] = reset ? [] : this.history.slice();
+      const existing = new Set(rows.map((row: MpTransferHistoryItem) => row.id));
+      result.list.forEach((row: MpTransferHistoryItem) => {
+        if (!existing.has(row.id)) { existing.add(row.id); rows.push(row); }
+      });
+      this.history = rows;
+      this.historyNextPage = page + 1;
+      this.historyTotal = result.total;
+      this.historyHasMore = result.list.length > 0 && page * 30 < result.total;
+    } catch {
+      if (current() && reset) { this.historyReadError = true; }
+      if (current() && !reset) { this.historyNextError = true; }
+    } finally {
+      if (current()) {
+        this.loading = false;
+        this.historyLoadingMore = false;
+      }
+    }
   }
 
   private resolveExtLower(f: MpStorageFile): string {
@@ -648,7 +742,7 @@ export struct HarmonyLibraryPage {
         ignored += 1;
       }
     }
-    if (ignored > 0) { this.notice = `已忽略 ${ignored} 个不支持的项目`; }
+    if (ignored > 0) { this.notice = this.t('已忽略 %d 个不支持的项目。', ignored); }
     return out;
   }
 
@@ -663,29 +757,32 @@ export struct HarmonyLibraryPage {
     try {
       const result = await MoviePilotRepository.shared().recognizeStoragePath(f.path);
       if (!result) {
-        this.notice = '未识别到媒体信息，请检查文件命名或稍后重试';
+        this.notice = this.t('未识别到媒体信息，请检查文件命名或稍后重试');
       } else {
         this.recognizeResult = result;
         this.hasRecognizeResult = true;
       }
     } catch {
-      this.notice = '识别失败';
+      this.notice = this.t('识别失败');
     } finally {
       this.recognizeBusy = false;
     }
   }
 
-  /** 识别结果类型标签：优先类型，其次媒体库分类。 */
-  private recognizeTypeLabel(): string {
-    const raw = this.recognizeResult.type.length > 0
+  /** 优先读取识别到的媒体类型，缺省时回退到分类。 */
+  private recognizeRawType(): string {
+    return this.recognizeResult.type.trim().length > 0
       ? this.recognizeResult.type : this.recognizeResult.category;
-    return recognizeMediaTypeLabel(raw);
   }
 
-  /** 识别结果类别：媒体库分类 + 中文类型标签，缺失时互相回退。 */
+  /** 识别结果同时显示媒体库分类和类型，重复标签只显示一次。 */
   private recognizeCategoryLabel(): string {
-    const typeLabel = this.recognizeTypeLabel();
-    const category = this.recognizeResult.category.trim();
+    const raw = this.recognizeRawType().trim();
+    const typeKey = recognizeMediaTypeKey(raw);
+    const typeLabel = typeKey.length > 0 ? this.t(typeKey) : raw;
+    const rawCategory = this.recognizeResult.category.trim();
+    const categoryKey = recognizeMediaTypeKey(rawCategory);
+    const category = categoryKey.length > 0 ? this.t(categoryKey) : rawCategory;
     if (category.length > 0 && typeLabel.length > 0 && category !== typeLabel) {
       return `${category} · ${typeLabel}`;
     }
@@ -695,7 +792,7 @@ export struct HarmonyLibraryPage {
   /** 电影不展示季集；其余类型仅在命中具体集号时展示当前集。 */
   private recognizeShowsEpisode(): boolean {
     if (this.recognizeResult.itemEpisode.length === 0) { return false; }
-    return this.recognizeTypeLabel() !== '电影';
+    return recognizeMediaTypeKey(this.recognizeRawType()) !== '电影';
   }
 
   /** 视频/音频编码合并展示。 */
@@ -718,10 +815,10 @@ export struct HarmonyLibraryPage {
   private showSubmitNotice(message: string): void {
     const submitted = message === '已提交服务器';
     AlertDialog.show({
-      title: submitted ? '已提交服务器' : '提交结果',
-      message: submitted ? '任务已提交到服务器，完成后由 MoviePilot 通知。' : message,
+      title: this.t(submitted ? '已提交服务器' : '提交结果'),
+      message: submitted ? this.t('任务已提交到服务器，完成后由 MoviePilot 通知。') : message,
       confirm: {
-        value: '知道了',
+        value: this.t('知道了'),
         action: () => {}
       }
     });
@@ -752,18 +849,20 @@ export struct HarmonyLibraryPage {
       this.exitSelectionMode();
       this.showSubmitNotice(failed === 0
         ? '已提交服务器'
-        : `已提交 ${supported.length - failed} 项，失败 ${failed} 项${firstError.length > 0 ? '：' + firstError : ''}`);
+        : this.withFileDetail(this.t('已提交 %d 项，失败 %d 项', supported.length - failed, failed), firstError));
     } catch {
-      this.notice = '刮削失败';
+      this.notice = this.t('刮削失败');
     }
   }
 
+  /** 保存本次选择的删除对象，再打开确认窗口。 */
   private beginDelete(list: MpStorageFile[]): void {
     if (list.length === 0) { return; }
     this.deleteFiles = list;
     this.showDeleteConfirm = true;
   }
 
+  /** 确认后逐项删除并刷新目录，保留首条失败详情。 */
   private async confirmDelete(): Promise<void> {
     if (this.deleteFiles.length === 0) { return; }
     const targets = this.deleteFiles;
@@ -779,13 +878,13 @@ export struct HarmonyLibraryPage {
         }
       }
       this.notice = failed === 0
-        ? `已删除 ${targets.length} 项`
-        : `已删除 ${targets.length - failed} 项，失败 ${failed} 项${firstError.length > 0 ? '：' + firstError : ''}`;
+        ? this.t('已删除 %d 项。', targets.length)
+        : this.withFileDetail(this.t('已删除 %d 项，失败 %d 项', targets.length - failed, failed), firstError);
       this.deleteFiles = [];
       this.exitSelectionMode();
       await this.loadData();
     } catch {
-      this.notice = '删除失败';
+      this.notice = this.t('删除失败');
     }
   }
 
@@ -821,19 +920,20 @@ export struct HarmonyLibraryPage {
         this.renameStatusError = true;
       }
     } catch {
-      this.renameStatus = '智能识别失败';
+      this.renameStatus = this.t('智能识别失败');
       this.renameStatusError = true;
     } finally {
       this.renameRecommending = false;
     }
   }
 
+  /** 提交当前改名草稿，只有成功时才关闭弹窗并刷新。 */
   private async submitRename(): Promise<void> {
     const target = this.renameFile;
     if (!target || this.renameBusy) { return; }
     const clean = this.renameName.trim();
     if (clean.length === 0) {
-      this.renameFeedback = '新名称不能为空';
+      this.renameFeedback = this.t('新名称不能为空');
       return;
     }
     this.renameBusy = true;
@@ -841,7 +941,7 @@ export struct HarmonyLibraryPage {
     const recursiveRename = this.renameRecursive && target.type === 'dir';
     if (recursiveRename) {
       this.renamePercent = 0;
-      this.renameProgressText = '正在准备批量重命名…';
+      this.renameProgressText = this.t('正在准备批量重命名…');
     }
     let cancelProgress: (() => void) | null = null;
     if (recursiveRename) {
@@ -859,13 +959,13 @@ export struct HarmonyLibraryPage {
         this.showRenameSheet = false;
         this.renameFile = null;
         this.exitSelectionMode();
-        this.notice = result.message;
+        this.notice = this.t('已重命名为「%@」。', clean);
         await this.loadData();
       } else {
         this.renameFeedback = result.message;
       }
     } catch {
-      this.renameFeedback = '重命名失败';
+      this.renameFeedback = this.t('重命名失败');
     } finally {
       if (cancelProgress) { cancelProgress(); }
       this.renameBusy = false;
@@ -949,7 +1049,7 @@ export struct HarmonyLibraryPage {
         }
       }
     } catch {
-      this.batchRenameError = '智能识别失败';
+      this.batchRenameError = this.t('智能识别失败');
     } finally {
       this.batchRenameBusy = false;
     }
@@ -979,18 +1079,18 @@ export struct HarmonyLibraryPage {
       const success = pending.length - failed;
       if (success > 0) {
         const summary = failed === 0
-          ? `已重命名 ${success} 项`
-          : `已重命名 ${success} 项，失败 ${failed} 项${firstError.length > 0 ? '：' + firstError : ''}`;
+          ? this.t('已重命名 %d 项。', success)
+          : this.withFileDetail(this.t('已重命名 %d 项，失败 %d 项', success, failed), firstError);
         this.showBatchRenameSheet = false;
         this.batchRenameItems = [];
         this.exitSelectionMode();
         this.notice = summary;
         await this.loadData();
       } else {
-        this.batchRenameError = firstError.length > 0 ? firstError : '重命名失败';
+        this.batchRenameError = firstError.length > 0 ? firstError : this.t('重命名失败');
       }
     } catch {
-      this.batchRenameError = '重命名失败';
+      this.batchRenameError = this.t('重命名失败');
     } finally {
       this.batchRenameBusy = false;
     }
@@ -1001,10 +1101,11 @@ export struct HarmonyLibraryPage {
     this.showNewFolderSheet = true;
   }
 
+  /** 在当前目录创建子文件夹，成功后读取最新列表。 */
   private async submitNewFolder(): Promise<void> {
     if (this.actionBusy) { return; }
     const clean = this.newFolderName.trim();
-    if (clean.length === 0) { this.notice = '文件夹名称不能为空'; return; }
+    if (clean.length === 0) { this.notice = this.t('文件夹名称不能为空'); return; }
     this.actionBusy = true;
     try {
       const directory: MpStorageFile = {
@@ -1017,14 +1118,14 @@ export struct HarmonyLibraryPage {
       };
       const result = await MoviePilotRepository.shared().createStorageFolder(
         directory, clean, this.activeStorage);
-      this.notice = result.message;
+      this.notice = result.ok ? this.t('已创建文件夹「%@」。', clean) : result.message;
       if (result.ok) {
         this.showNewFolderSheet = false;
         this.newFolderName = '';
         await this.loadData();
       }
     } catch {
-      this.notice = '创建文件夹失败';
+      this.notice = this.t('创建文件夹失败');
     } finally {
       this.actionBusy = false;
     }
@@ -1037,8 +1138,8 @@ export struct HarmonyLibraryPage {
       const options: picker.DocumentSelectOptions = {
         maxSelectNumber: 1,
         fileSuffixFilters: [
-          '视频|.mp4,.mkv,.avi,.mov,.ts,.m2ts,.webm,.flv',
-          '音频|.mp3,.flac,.m4a,.wav,.aac,.ogg,.opus,.ape'
+          this.t('视频') + '|.mp4,.mkv,.avi,.mov,.ts,.m2ts,.webm,.flv',
+          this.t('音频') + '|.mp3,.flac,.m4a,.wav,.aac,.ogg,.opus,.ape'
         ]
       };
       const uris = await docPicker.select(options);
@@ -1048,7 +1149,7 @@ export struct HarmonyLibraryPage {
       const name = decodeURIComponent(rawName) || `local_${Date.now()}`;
       const kind = RustCoreBridge.detectPlayableMediaKind(name);
       if (kind.length === 0) {
-        this.notice = '所选文件不是支持的音视频格式';
+        this.notice = this.t('所选文件不是支持的音视频格式');
         return;
       }
       const hostCtx = this.getUIContext().getHostContext();
@@ -1056,7 +1157,7 @@ export struct HarmonyLibraryPage {
       const src = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
       if (cacheDir.length === 0) {
         fileIo.closeSync(src);
-        this.notice = '无法获取应用缓存目录';
+        this.notice = this.t('无法获取应用缓存目录');
         return;
       }
       const destPath = `${cacheDir}/mp_local_${Date.now()}_${name}`;
@@ -1068,22 +1169,23 @@ export struct HarmonyLibraryPage {
       this.onPlayMedia({
         url: destPath,
         title: name,
-        subtitle: '本机媒体',
+        subtitle: this.t('本机媒体'),
         isAudio: kind === 'audio',
         isSessionBound: false
       });
     } catch {
-      this.notice = '未选择本地媒体或无读取权限';
+      this.notice = this.t('未选择本地媒体或无读取权限');
     }
   }
 
+  /** 通过固定排序 ID 在地址栏显示当选的简短标签。 */
   private currentFileSortShortLabel(): string {
     for (let i = 0; i < FILE_SORT_OPTIONS.length; i++) {
       if (FILE_SORT_OPTIONS[i].id === this.fileSortId) {
-        return FILE_SORT_OPTIONS[i].shortLabel;
+        return this.t(FILE_SORT_OPTIONS[i].shortLabel);
       }
     }
-    return '名称 ↑';
+    return this.t('名称 ↑');
   }
 
   /** 普通输入匹配名称子串，通配符匹配整名，只回退到最近一个星号。 */
@@ -1159,7 +1261,7 @@ export struct HarmonyLibraryPage {
 
   /** 根据条目类型展示扩展名、大小与修改时间。 */
   private formatFileMeta(f: MpStorageFile): string {
-    if (f.type === 'dir') { return '目录'; }
+    if (f.type === 'dir') { return this.t('目录'); }
     const parts: string[] = [];
     if (f.sizeBytes > 0) {
       parts.push(formatByteSize(f.sizeBytes));
@@ -1171,25 +1273,26 @@ export struct HarmonyLibraryPage {
     return parts.length > 0 ? parts.join(' · ') : formatByteSize(f.sizeBytes);
   }
 
+  /** 显示当前排序和类型筛选，不改变选项的稳定 ID。 */
   @Builder
   fileSortMenuBuilder() {
     Menu() {
-      MenuItemGroup({ header: '排列顺序' }) {
+      MenuItemGroup({ header: this.t('排列顺序') }) {
         ForEach(FILE_SORT_OPTIONS, (opt: FileSortOption) => {
           MenuItem({
-            content: this.fileSortId === opt.id ? `✓ ${opt.label}` : opt.label
+            content: this.fileSortId === opt.id ? ('✓ ' + this.t(opt.label)) : this.t(opt.label)
           })
             .onClick(() => {
               this.fileSortId = opt.id;
             })
         }, (opt: FileSortOption) => opt.id)
       }
-      MenuItemGroup({ header: '筛选' }) {
-        MenuItem({ content: this.fileFilterId === 'all' ? '✓ 全部项目' : '全部项目' })
+      MenuItemGroup({ header: this.t('筛选') }) {
+        MenuItem({ content: (this.fileFilterId === 'all' ? '✓ ' : '') + this.t('全部项目') })
           .onClick(() => { this.fileFilterId = 'all'; })
-        MenuItem({ content: this.fileFilterId === 'dirs' ? '✓ 仅文件夹' : '仅文件夹' })
+        MenuItem({ content: (this.fileFilterId === 'dirs' ? '✓ ' : '') + this.t('仅文件夹') })
           .onClick(() => { this.fileFilterId = 'dirs'; })
-        MenuItem({ content: this.fileFilterId === 'files' ? '✓ 仅文件' : '仅文件' })
+        MenuItem({ content: (this.fileFilterId === 'files' ? '✓ ' : '') + this.t('仅文件') })
           .onClick(() => { this.fileFilterId = 'files'; })
       }
     }
@@ -1221,16 +1324,22 @@ export struct HarmonyLibraryPage {
     this.switchStorage(storageReference(st));
   }
 
+  /** 展示已配置存储与设备本机媒体入口。 */
   @Builder
   storageMenuBuilder() {
     Menu() {
       MenuItem({
         content: this.activeStorage === storageReference(this.primaryStorageOption())
-          ? `✓ ${this.primaryStorageOption().name}` : this.primaryStorageOption().name
+          ? ('✓ ' + this.storageTitle(storageReference(this.primaryStorageOption())))
+          : this.storageTitle(storageReference(this.primaryStorageOption()))
       })
         .onClick(() => { this.selectStorageFromMenu(this.primaryStorageOption()); })
-      MenuItem({ content: '本机媒体' })
+      MenuItem({ content: this.t('本机媒体') })
         .onClick(() => { this.openLocalMediaPicker().catch(() => {}); })
+      MenuItem({ content: this.t('设备 SMB') })
+        .onClick(() => { this.onOpenDeviceSmb(); })
+      MenuItem({ content: this.t('蓝光光盘') })
+        .onClick(() => { this.onOpenBluRay(); })
       ForEach(this.otherStorages(), (st: MpStorageConfig) => {
         MenuItem({
           content: this.activeStorage === storageReference(st) ? `✓ ${st.name}` : st.name
@@ -1244,35 +1353,35 @@ export struct HarmonyLibraryPage {
   fileActionMenuBuilder(f: MpStorageFile) {
     Menu() {
       if (this.selectMode && this.selectedFiles().length > 1) {
-        MenuItem({ content: `刮削 (${this.selectedFiles().length})` })
+        MenuItem({ content: this.t('刮削 (%d)', this.selectedFiles().length) })
           .onClick(() => { this.scrapeFiles(this.selectedFiles()).catch(() => {}); })
-        MenuItem({ content: `整理 (${this.selectedFiles().length})` })
+        MenuItem({ content: this.t('整理 (%d)', this.selectedFiles().length) })
           .onClick(() => { this.openBatchManualTransfer(this.selectedFiles()).catch(() => {}); })
         if (this.canBatchRenameFiles(this.selectedFiles())) {
-          MenuItem({ content: `智能重命名 (${this.selectedFiles().length})` })
+          MenuItem({ content: this.t('智能重命名 (%d)', this.selectedFiles().length) })
             .onClick(() => { this.openBatchRename(this.selectedFiles()); })
         }
-        MenuItem({ content: `删除 (${this.selectedFiles().length})` })
+        MenuItem({ content: this.t('删除 (%d)', this.selectedFiles().length) })
           .onClick(() => { this.beginDelete(this.selectedFiles()); })
       } else {
         if (this.canRecognizeFile(this.actionTargetFor(f))) {
-          MenuItem({ content: '识别' })
+          MenuItem({ content: this.t('识别') })
             .onClick(() => { this.recognizeFile(this.actionTargetFor(f)).catch(() => {}); })
         }
         if (this.canScrapeFile(this.actionTargetFor(f))) {
-          MenuItem({ content: '刮削' })
+          MenuItem({ content: this.t('刮削') })
             .onClick(() => { this.scrapeFiles([this.actionTargetFor(f)]).catch(() => {}); })
         }
-        MenuItem({ content: '重命名' })
+        MenuItem({ content: this.t('重命名') })
           .onClick(() => { this.openRenameSheet(this.actionTargetFor(f)); })
         if (this.canTransferFile(this.actionTargetFor(f))) {
-          MenuItem({ content: '整理' })
+          MenuItem({ content: this.t('整理') })
             .onClick(() => {
               const target = this.actionTargetFor(f);
               this.openManualTransfer(target, null, this.activeStorage, target.name, target.path).catch(() => {});
             })
         }
-        MenuItem({ content: '删除' })
+        MenuItem({ content: this.t('删除') })
           .onClick(() => { this.beginDelete([this.actionTargetFor(f)]); })
       }
     }
@@ -1282,8 +1391,8 @@ export struct HarmonyLibraryPage {
   renameSheetBuilder() {
     Column({ space: 12 }) {
       HarmonySheetHeader({
-        title: '重命名',
-        cancelText: '关闭',
+        title: this.t('重命名'),
+        cancelText: this.t('关闭'),
         onCancel: () => {
           if (!this.renameBusy) { this.showRenameSheet = false; }
         }
@@ -1297,9 +1406,9 @@ export struct HarmonyLibraryPage {
             CinematicPanel({ panelPadding: 0, cornerRadius: 16 }) {
               Column() {
                 HarmonyFormInputRow({
-                  label: this.renameFileType() === 'dir' ? '新目录名' : '新文件名',
+                  label: this.renameFileType() === 'dir' ? this.t('新目录名') : this.t('新文件名'),
                   value: this.renameName,
-                  placeholder: '输入新名称',
+                  placeholder: this.t('输入新名称'),
                   enabledInput: !this.renameBusy,
                   onChange: (v: string) => {
                     this.renameName = v;
@@ -1309,15 +1418,15 @@ export struct HarmonyLibraryPage {
                 if (this.renameFileType() === 'dir') {
                   HarmonyFormDivider()
                   HarmonyFormToggleRow({
-                    label: '递归智能重命名目录内媒体',
-                    subtitle: '按当前命名规则同步识别并重命名目录内音视频与字幕文件',
+                    label: this.t('递归智能重命名目录内媒体'),
+                    subtitle: this.t('按当前命名规则同步识别并重命名目录内音视频与字幕文件'),
                     checked: this.renameRecursive,
                     onChange: (on: boolean) => { this.renameRecursive = on; }
                   })
                 }
               }.width('100%')
             }
-            Button(this.renameRecommending ? '正在智能识别命名…' : '智能识别推荐名称')
+            Button(this.renameRecommending ? this.t('正在智能识别命名…') : this.t('智能识别推荐名称'))
               .width('100%').height(42).borderRadius(14)
               .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
               .fontColor(this.accentHex).fontSize(13.5).fontWeight(FontWeight.Medium)
@@ -1333,7 +1442,7 @@ export struct HarmonyLibraryPage {
               Column({ space: 4 }) {
                 Progress({ value: this.renamePercent, total: 100, type: ProgressType.Linear })
                   .width('100%')
-                Text(this.renameProgressText.length > 0 ? this.renameProgressText : '正在准备批量重命名…')
+                Text(this.renameProgressText.length > 0 ? this.renameProgressText : this.t('正在准备批量重命名…'))
                   .fontSize(11).fontColor(mpSecondaryText(this.isDark)).maxLines(2).width('100%')
               }.width('100%')
             }
@@ -1341,11 +1450,11 @@ export struct HarmonyLibraryPage {
               Text(this.renameFeedback).fontSize(12).fontColor('#E84855').width('100%')
             }
             Row({ space: 10 }) {
-              Button('取消').layoutWeight(1).height(44).borderRadius(22)
+              Button(this.t('取消')).layoutWeight(1).height(44).borderRadius(22)
                 .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
                 .fontColor(mpPrimaryText(this.isDark))
                 .onClick(() => { if (!this.renameBusy) { this.showRenameSheet = false; } })
-              Button(this.renameBusy ? '提交中…' : '确认').layoutWeight(1).height(44).borderRadius(22)
+              Button(this.renameBusy ? this.t('提交中…') : this.t('确认')).layoutWeight(1).height(44).borderRadius(22)
                 .backgroundColor(this.accentHex).fontColor(Color.White).fontWeight(FontWeight.Bold)
                 .enabled(!this.renameBusy && this.renameName.trim().length > 0)
                 .onClick(() => { this.submitRename().catch(() => {}); })
@@ -1364,30 +1473,30 @@ export struct HarmonyLibraryPage {
   newFolderSheetBuilder() {
     Column({ space: 12 }) {
       HarmonySheetHeader({
-        title: '添加文件夹',
-        cancelText: '取消',
+        title: this.t('添加文件夹'),
+        cancelText: this.t('取消'),
         onCancel: () => { this.showNewFolderSheet = false; }
       })
       Scroll() {
         Column({ space: 12 }) {
-          Text(`将在 ${this.currentPath} 下创建新目录`)
+          Text(this.t('将在 %@ 下创建新目录。', this.currentPath))
             .fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
           CinematicPanel({ panelPadding: 0, cornerRadius: 16 }) {
             HarmonyFormInputRow({
-              label: '文件夹名称',
+              label: this.t('文件夹名称'),
               value: this.newFolderName,
-              placeholder: '输入目录名',
+              placeholder: this.t('输入目录名'),
               enabledInput: !this.actionBusy,
               onChange: (v: string) => { this.newFolderName = v; }
             })
           }
           Row({ space: 10 }) {
-            Button('取消').layoutWeight(1).height(44).borderRadius(22)
+            Button(this.t('取消')).layoutWeight(1).height(44).borderRadius(22)
               .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
               .fontColor(mpPrimaryText(this.isDark))
               .enabled(!this.actionBusy)
               .onClick(() => { this.showNewFolderSheet = false; })
-            Button(this.actionBusy ? '创建中…' : '创建').layoutWeight(1).height(44).borderRadius(22)
+            Button(this.actionBusy ? this.t('创建中…') : this.t('创建')).layoutWeight(1).height(44).borderRadius(22)
               .backgroundColor(this.accentHex).fontColor(Color.White).fontWeight(FontWeight.Bold)
               .enabled(!this.actionBusy && this.newFolderName.trim().length > 0)
               .onClick(() => { this.submitNewFolder().catch(() => {}); })
@@ -1401,10 +1510,11 @@ export struct HarmonyLibraryPage {
     }.padding({ left: 16, right: 16, top: 12, bottom: 16 }).width('100%').height('100%')
   }
 
+  /** 识别资料仅翻译字段名，结果文字由业务接口提供。 */
   @Builder
   recognizeInfoRow(label: string, value: string) {
     Row({ space: 8 }) {
-      Text(label)
+      Text(this.t(label))
         .fontSize(12).fontColor(mpSecondaryText(this.isDark)).width(88)
       Text(value)
         .fontSize(13).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
@@ -1416,14 +1526,14 @@ export struct HarmonyLibraryPage {
   recognizeSheetBuilder() {
     Column({ space: 10 }) {
       HarmonySheetHeader({
-        title: '识别媒体信息',
-        cancelText: '关闭',
+        title: this.t('识别媒体信息'),
+        cancelText: this.t('关闭'),
         onCancel: () => { this.showRecognizeSheet = false; }
       })
       if (this.recognizeBusy) {
         Row({ space: 10 }) {
           LoadingProgress().width(20).height(20).color(this.accentHex)
-          Text(`正在识别「${this.recognizeFileName}」…`)
+          Text(this.t('正在识别「%@」…', this.recognizeFileName))
             .fontSize(13).fontColor(mpPrimaryText(this.isDark))
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         }.width('100%')
@@ -1463,9 +1573,9 @@ export struct HarmonyLibraryPage {
             }
             if (this.recognizeResult.overview.length > 0) {
               Row() {
-                Text('简介').fontSize(12).fontColor(mpSecondaryText(this.isDark))
+                Text(this.t('简介')).fontSize(12).fontColor(mpSecondaryText(this.isDark))
                 Blank()
-                Text(this.recognizeOverviewExpanded ? '收起' : '展开')
+                Text(this.recognizeOverviewExpanded ? this.t('收起') : this.t('展开'))
                   .fontSize(12).fontColor(this.accentHex)
                   .padding({ left: 6, right: 2, top: 2, bottom: 2 })
                   .onClick(() => {
@@ -1497,7 +1607,7 @@ export struct HarmonyLibraryPage {
         .constraintSize({ maxHeight: this.windowHeightVp * 0.62 })
         .scrollBar(BarState.Auto)
       } else {
-        Text('未识别到媒体信息，请检查文件命名或稍后重试')
+        Text(this.t('未识别到媒体信息，请检查文件命名或稍后重试'))
           .fontSize(13).fontColor('#E84855').width('100%')
       }
     }.padding({ left: 16, right: 16, top: 12, bottom: 16 })
@@ -1508,13 +1618,13 @@ export struct HarmonyLibraryPage {
     Scroll() {
       Column({ space: 10 }) {
         HarmonySheetHeader({
-          title: '批量智能重命名',
-          cancelText: '关闭',
+          title: this.t('批量智能重命名'),
+          cancelText: this.t('关闭'),
           onCancel: () => {
             if (!this.batchRenameBusy) { this.showBatchRenameSheet = false; }
           }
         })
-        Text(`已选 ${this.batchRenameItems.length} 个文件`)
+        Text(this.t('已选 %d 个文件', this.batchRenameItems.length))
           .fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
         ForEach(this.batchRenameItems, (item: HarmonyBatchRenameItem, index: number) => {
           Row({ space: 10 }) {
@@ -1546,9 +1656,9 @@ export struct HarmonyLibraryPage {
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
               CinematicPanel({ panelPadding: 0, cornerRadius: 14 }) {
                 HarmonyFormInputRow({
-                  label: '新文件名',
+                  label: this.t('新文件名'),
                   value: item.newName,
-                  placeholder: '输入新文件名',
+                  placeholder: this.t('输入新文件名'),
                   enabledInput: !this.batchRenameBusy && item.state !== BATCH_RENAME_RECOGNIZING,
                   onChange: (v: string) => {
                     this.setBatchRenameName(index, v);
@@ -1557,17 +1667,17 @@ export struct HarmonyLibraryPage {
                 })
               }
               if (item.state === BATCH_RENAME_FAILURE) {
-                Text('未识别到媒体信息 · 点击左侧叉重新识别')
+                Text(this.t('未识别到媒体信息 · 点击左侧叉重新识别'))
                   .fontSize(11).fontColor('#E84855').width('100%')
               }
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }.width('100%').alignItems(VerticalAlign.Top)
         }, (item: HarmonyBatchRenameItem, index: number) => `${item.file.storage}|${item.file.path}|${index}`)
 
-        Button(this.batchRenameBusy ? '正在智能识别…'
+        Button(this.batchRenameBusy ? this.t('正在智能识别…')
           : (this.failedBatchRenameIndices().length > 0
-            ? `重新智能识别（仅失败 ${this.failedBatchRenameIndices().length} 项）`
-            : '智能识别推荐命名'))
+            ? this.t('重新智能识别（仅失败 %d 项）', this.failedBatchRenameIndices().length)
+            : this.t('智能识别推荐命名')))
           .width('100%').height(42).borderRadius(12)
           .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
           .fontColor(this.accentHex).fontSize(13.5)
@@ -1584,7 +1694,7 @@ export struct HarmonyLibraryPage {
             }
             this.recognizeBatchRows(indices).catch(() => {});
           })
-        Text('成功项不会重复识别；失败项可单独点左侧叉重试。')
+        Text(this.t('点击失败项左侧的叉号可单独重试。'))
           .fontSize(11).fontColor(mpSecondaryText(this.isDark)).width('100%')
         if (this.batchRenameStatus.length > 0) {
           Text(this.batchRenameStatus)
@@ -1595,10 +1705,10 @@ export struct HarmonyLibraryPage {
           Text(this.batchRenameError).fontSize(12).fontColor('#E84855').width('100%')
         }
         Row({ space: 10 }) {
-          Button('取消').layoutWeight(1)
+          Button(this.t('取消')).layoutWeight(1)
             .enabled(!this.batchRenameBusy)
             .onClick(() => { this.showBatchRenameSheet = false; })
-          Button(this.batchRenameBusy ? '提交中…' : `确认重命名 (${this.batchRenameSubmittableCount()})`)
+          Button(this.batchRenameBusy ? this.t('提交中…') : this.t('确认重命名 (%d)', this.batchRenameSubmittableCount()))
             .layoutWeight(1)
             .backgroundColor(this.accentHex)
             .fontColor(Color.White)
@@ -1617,16 +1727,16 @@ export struct HarmonyLibraryPage {
   deleteConfirmSheetBuilder() {
     Column({ space: 12 }) {
       HarmonySheetHeader({
-        title: '删除项目',
-        cancelText: '取消',
+        title: this.t('删除项目'),
+        cancelText: this.t('取消'),
         onCancel: () => { this.showDeleteConfirm = false; }
       })
-      Text(`确认删除选中的 ${this.deleteFiles.length} 个项目吗？此操作无法撤销。`)
+      Text(this.t('确认删除选中的 %d 个项目吗？此操作无法撤销。', this.deleteFiles.length))
         .fontSize(13).fontColor(mpPrimaryText(this.isDark)).width('100%')
       Row({ space: 10 }) {
-        Button('取消').layoutWeight(1)
+        Button(this.t('取消')).layoutWeight(1)
           .onClick(() => { this.showDeleteConfirm = false; })
-        Button(`删除 ${this.deleteFiles.length} 项`).layoutWeight(1)
+        Button(this.t('确认删除 %d 项', this.deleteFiles.length)).layoutWeight(1)
           .backgroundColor('#E84855')
           .onClick(() => { this.confirmDelete().catch(() => {}); })
       }.width('100%')
@@ -1638,10 +1748,10 @@ export struct HarmonyLibraryPage {
     Column({ space: 14 }) {
       Row({ space: 12 }) {
         LoadingProgress().width(24).height(24).color(this.accentHex)
-        Text(this.actionProgressText.length > 0 ? this.actionProgressText : '正在处理…')
+        Text(this.actionProgressText.length > 0 ? this.actionProgressText : this.t('正在处理…'))
           .fontSize(14).fontColor(mpPrimaryText(this.isDark)).layoutWeight(1).maxLines(3)
       }.width('100%')
-      Text('请保持页面打开，完成后会自动关闭')
+      Text(this.t('请保持页面打开，完成后会自动关闭'))
         .fontSize(11).fontColor(mpSecondaryText(this.isDark)).width('100%')
     }.padding({ left: 20, right: 20, top: 20, bottom: 20 })
   }
@@ -1671,7 +1781,6 @@ export struct HarmonyLibraryPage {
     if (this.mtSeason.trim().length > 0 && Number.isFinite(sn)) { map['season'] = Math.round(sn); }
     if (this.mtTransferType.length > 0 && (['link', 'softlink', 'reflink'].indexOf(this.mtTransferType) < 0
       || storageAllowsLinks(this.storages, this.mtSrcStorage, this.mtTargetStorage))) { map['transfer_type'] = this.mtTransferType; }
-    if (this.mtOverwriteMode.length > 0) { map['overwrite_mode'] = this.mtOverwriteMode; }
     if (this.mtEpFormat.trim().length > 0) { map['episode_format'] = this.mtEpFormat.trim(); }
     if (this.mtEpDetail.trim().length > 0) { map['episode_detail'] = this.mtEpDetail.trim(); }
     if (this.mtEpPart.trim().length > 0) { map['episode_part'] = this.mtEpPart.trim(); }
@@ -1710,7 +1819,7 @@ export struct HarmonyLibraryPage {
     }
     await this.openManualTransferSession(
       null, supported, null, this.activeStorage,
-      `已选 ${supported.length} 项`, `批量手动整理（${supported.length} 项）`
+      this.t('已选 %d 项', supported.length), this.t('批量手动整理（%d 项）', supported.length)
     );
   }
 
@@ -1739,7 +1848,6 @@ export struct HarmonyLibraryPage {
     this.mtMatchedPathHint = '';
     this.mtMatchedHistoryCount = 0;
     this.mtTransferType = '';
-    this.mtOverwriteMode = 'never';
     this.mtMediaType = '';
     this.mtMediaSource = '';
     this.mtMediaId = '';
@@ -1784,7 +1892,6 @@ export struct HarmonyLibraryPage {
       const target = this.mtTargetStorage;
       const path = this.mtTargetPath;
       const mode = this.mtTransferType;
-      const overwrite = this.mtOverwriteMode;
       const matchPayload = this.buildManualPayload(false, true);
       this.mtOptionsReady = true;
       const res = await Promise.all([
@@ -1804,9 +1911,6 @@ export struct HarmonyLibraryPage {
           || storageAllowsLinks(this.storages, this.mtSrcStorage, this.mtTargetStorage))) {
           this.mtTransferType = res[0].transferType;
         }
-        if (res[0].overwriteMode.length > 0 && this.mtOverwriteMode === overwrite) {
-          this.mtOverwriteMode = res[0].overwriteMode;
-        }
       }
       if (res[1]) {
         this.mtMatchedHistoryCount = res[1].historyCount;
@@ -1814,7 +1918,7 @@ export struct HarmonyLibraryPage {
       }
     } catch {
       if (this.ownsTransfer(generation) && !this.mtOptionsReady) {
-        this.mtFeedback = '无法加载整理选项，请关闭后重试';
+        this.mtFeedback = this.t('存储选项加载失败，请关闭后重试。');
         this.mtFeedbackErr = true;
       }
     }
@@ -1865,40 +1969,44 @@ export struct HarmonyLibraryPage {
       if (!this.ownsTransfer(generation) || payload !== this.buildManualPayload(preview)) { return; }
       if (preview) {
         this.mtPreviewItems = response.previewItems;
-        this.mtFeedback = response.previewItems.length > 0 ? `已生成 ${response.previewItems.length} 条目标路径预览` : response.message;
+        this.mtFeedback = response.message;
+        if (this.mtFeedback.length === 0 && (!response.success || response.previewItems.length === 0)) {
+          this.mtFeedback = this.t(response.success ? '未生成可预览的整理项。' : '预览失败');
+        }
         this.mtFeedbackErr = !response.success;
       } else if (response.success) {
         this.closeManualTransfer();
-        this.showSubmitNotice(this.mtBackground
-          ? '已提交服务器' : (response.message.length > 0 ? response.message : '整理完成'));
+        this.showSubmitNotice(response.message || this.t('已提交服务器'));
         if (this.activeTabIdx === 1) { await this.loadData(); }
       } else {
-        this.mtFeedback = response.message;
+        this.mtFeedback = response.message || this.t('整理请求失败，请重试');
         this.mtFeedbackErr = true;
       }
     } catch {
-      if (this.ownsTransfer(generation)) { this.mtFeedback = '整理请求失败，请重试'; this.mtFeedbackErr = true; }
+      if (this.ownsTransfer(generation)) { this.mtFeedback = this.t('整理请求失败，请重试'); this.mtFeedbackErr = true; }
     } finally {
       if (this.ownsTransfer(generation)) { this.mtPreviewing = false; this.mtSubmitting = false; }
     }
   }
 
+  /** 显示跟随目录设置、强制开启或强制关闭。 */
   private triStateLabel(state: number): string {
-    if (state === 1) { return '开启'; }
-    if (state === 2) { return '关闭'; }
-    return '自动';
+    if (state === 1) { return this.t('开启'); }
+    if (state === 2) { return this.t('关闭'); }
+    return this.t('跟随目录设置');
   }
 
+  /** 使用现有半模态显示四种可选删除范围。 */
   @Builder
   deleteHistorySheetBuilder() {
     Column({ space: 12 }) {
       HarmonySheetHeader({
-        title: '删除整理历史',
-        cancelText: '取消',
+        title: this.t('删除整理记录'),
+        cancelText: this.t('取消'),
         onCancel: () => { this.showDeleteHistorySheet = false; }
       })
       if (this.deletingHistoryItem) {
-        Text(`「${this.deletingHistoryItem.title}」· 请选择删除范围：`)
+        Text(this.t('「%@」· 请选择删除范围：', this.deletingHistoryItem.title))
           .fontSize(13)
           .fontColor(mpSecondaryText(this.isDark))
           .maxLines(2)
@@ -1915,12 +2023,12 @@ export struct HarmonyLibraryPage {
                     .fontSize(18)
                     .fontColor([opt.danger ? '#E84855' : this.accentHex])
                   Column({ space: 3 }) {
-                    Text(opt.label)
+                    Text(this.t(opt.label))
                       .fontSize(14.5)
                       .fontWeight(FontWeight.Bold)
                       .fontColor(opt.danger ? '#E84855' : mpPrimaryText(this.isDark))
                       .width('100%')
-                    Text(opt.desc)
+                    Text(this.t(opt.desc))
                       .fontSize(11.5)
                       .fontColor(mpSecondaryText(this.isDark))
                       .width('100%')
@@ -1940,7 +2048,7 @@ export struct HarmonyLibraryPage {
               const ok = await MoviePilotRepository.shared().deleteTransferHistory(target, opt.deleteSrc, opt.deleteDest);
               this.deletingHistoryBusy = false;
               this.showDeleteHistorySheet = false;
-              this.notice = ok ? `已执行「${opt.label}」` : '删除整理记录失败';
+              this.notice = ok ? this.t('已执行「%@」', this.t(opt.label)) : this.t('删除整理记录失败');
               if (ok) {
                 await this.loadData();
               }
@@ -1960,36 +2068,43 @@ export struct HarmonyLibraryPage {
     .height('100%')
   }
 
+  /** 历史行只翻译已知整理方式，其他值照服务端原样显示。 */
+  private historyTransferModeLabel(code: string): string {
+    const value = code.toLowerCase();
+    const known = TRANSFER_MODES.find((mode: string[]) => mode[0] === value);
+    return known ? this.t(known[1]) : code;
+  }
+
+  /** 显示已知整理方式，保留服务端自定义方式。 */
   private transferModeDisplayLabel(code: string): string {
     const found = TRANSFER_MODES.find((m: string[]) => m[0] === code);
-    return found ? found[1] : (code.length > 0 ? code : '自动');
+    return found ? this.t(found[1]) : (code.length > 0 ? code : this.t('自动'));
   }
 
-  private overwriteModeDisplayLabel(code: string): string {
-    const found = OVERWRITE_MODES.find((m: string[]) => m[0] === code);
-    return found ? found[1] : '从不覆盖';
-  }
-
+  /** 翻译媒体类型标签，提交继续使用选项的协议值。 */
   private mediaTypeDisplayLabel(code: string): string {
     const found = MEDIA_TYPES.find((m: string[]) => m[0] === code);
-    return found ? found[1] : '自动识别';
+    return found ? this.t(found[1]) : this.t('自动识别');
   }
 
+  /** 翻译默认数据源及内置品牌名称。 */
   private mediaSourceDisplayLabel(code: string): string {
     const found = MEDIA_SOURCES.find((s: string[]) => s[0] === code);
-    return found ? found[1] : '默认数据源';
+    return found ? this.t(found[1]) : this.t('默认数据源');
   }
 
+  /** 显示自动判断、专辑和单曲三种音乐实体选择。 */
   private musicTypeDisplayLabel(code: string): string {
-    if (code === 'album') { return '专辑'; }
-    if (code === 'recording') { return '单曲'; }
-    return '自动';
+    if (code === 'album') { return this.t('专辑'); }
+    if (code === 'recording') { return this.t('单曲'); }
+    return this.t('自动');
   }
 
+  /** 按实例语言显示专辑曲目对齐方式。 */
   private musicMatchDisplayLabel(code: string): string {
-    if (code === 'ignore_duration') { return '忽略时长'; }
-    if (code === 'sequential') { return '按路径顺序'; }
-    return '严格校验';
+    if (code === 'ignore_duration') { return this.t('忽略时长'); }
+    if (code === 'sequential') { return this.t('按路径顺序'); }
+    return this.t('严格校验');
   }
 
   private async refreshTargetMatchHint(): Promise<void> {
@@ -2024,7 +2139,7 @@ export struct HarmonyLibraryPage {
   @Builder
   private mtTargetDirMenuBuilder() {
     Menu() {
-      MenuItem({ content: `自动按目录规则匹配${this.mtTargetPath.length === 0 ? ' ✓' : ''}` })
+      MenuItem({ content: `${this.t('自动按目录规则匹配')}${this.mtTargetPath.length === 0 ? ' ✓' : ''}` })
         .onClick(() => { this.mtTargetPath = ''; })
       ForEach(this.availableTransferDirectories(), (d: MpDirectoryConfig) => {
         MenuItem({ content: `${d.name} (${d.libraryPath})${this.mtTargetPath === d.libraryPath ? ' ✓' : ''}` })
@@ -2044,19 +2159,9 @@ export struct HarmonyLibraryPage {
   private mtTransferModeMenuBuilder() {
     Menu() {
       ForEach(this.availableTransferModes(), (m: string[]) => {
-        MenuItem({ content: `${m[1]}${this.mtTransferType === m[0] ? ' ✓' : ''}` })
+        MenuItem({ content: `${this.t(m[1])}${this.mtTransferType === m[0] ? ' ✓' : ''}` })
           .onClick(() => { this.mtTransferType = m[0]; })
       }, (m: string[]) => `mt_menu_tm_${m[0]}`)
-    }
-  }
-
-  @Builder
-  private mtOverwriteModeMenuBuilder() {
-    Menu() {
-      ForEach(OVERWRITE_MODES, (m: string[]) => {
-        MenuItem({ content: `${m[1]}${this.mtOverwriteMode === m[0] ? ' ✓' : ''}` })
-          .onClick(() => { this.mtOverwriteMode = m[0]; })
-      }, (m: string[]) => `mt_menu_om_${m[0]}`)
     }
   }
 
@@ -2064,7 +2169,7 @@ export struct HarmonyLibraryPage {
   private mtMediaTypeMenuBuilder() {
     Menu() {
       ForEach(MEDIA_TYPES.filter((item: string[]) => this.musicEnabled || MoviePilotRepository.allowsMediaType(item[0])), (m: string[]) => {
-        MenuItem({ content: `${m[1]}${this.mtMediaType === m[0] ? ' ✓' : ''}` })
+        MenuItem({ content: `${this.t(m[1])}${this.mtMediaType === m[0] ? ' ✓' : ''}` })
           .onClick(() => { this.mtMediaType = m[0]; })
       }, (m: string[]) => `mt_menu_mty_${m[0]}`)
     }
@@ -2074,7 +2179,7 @@ export struct HarmonyLibraryPage {
   private mtMediaSourceMenuBuilder() {
     Menu() {
       ForEach(MEDIA_SOURCES.filter((item: string[]) => this.musicEnabled || MoviePilotRepository.allowsMediaSource(item[0])), (s: string[]) => {
-        MenuItem({ content: `${s[1]}${this.mtMediaSource === s[0] ? ' ✓' : ''}` })
+        MenuItem({ content: `${this.t(s[1])}${this.mtMediaSource === s[0] ? ' ✓' : ''}` })
           .onClick(() => { this.mtMediaSource = s[0]; })
       }, (s: string[]) => `mt_menu_msrc_${s[0]}`)
     }
@@ -2083,36 +2188,37 @@ export struct HarmonyLibraryPage {
   @Builder
   private mtMusicTypeMenuBuilder() {
     Menu() {
-      MenuItem({ content: `自动${this.mtMusicType === '' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicType = ''; })
-      MenuItem({ content: `专辑${this.mtMusicType === 'album' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicType = 'album'; })
-      MenuItem({ content: `单曲${this.mtMusicType === 'recording' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicType = 'recording'; })
+      MenuItem({ content: `${this.t('自动')}${this.mtMusicType === '' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicType = ''; })
+      MenuItem({ content: `${this.t('专辑')}${this.mtMusicType === 'album' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicType = 'album'; })
+      MenuItem({ content: `${this.t('单曲')}${this.mtMusicType === 'recording' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicType = 'recording'; })
     }
   }
 
   @Builder
   private mtMusicMatchMenuBuilder() {
     Menu() {
-      MenuItem({ content: `严格校验${this.mtMusicMatch === 'strict' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicMatch = 'strict'; })
-      MenuItem({ content: `忽略时长${this.mtMusicMatch === 'ignore_duration' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicMatch = 'ignore_duration'; })
-      MenuItem({ content: `按路径顺序${this.mtMusicMatch === 'sequential' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicMatch = 'sequential'; })
+      MenuItem({ content: `${this.t('严格校验')}${this.mtMusicMatch === 'strict' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicMatch = 'strict'; })
+      MenuItem({ content: `${this.t('忽略时长')}${this.mtMusicMatch === 'ignore_duration' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicMatch = 'ignore_duration'; })
+      MenuItem({ content: `${this.t('按路径顺序')}${this.mtMusicMatch === 'sequential' ? ' ✓' : ''}` }).onClick(() => { this.mtMusicMatch = 'sequential'; })
     }
   }
 
   @Builder
   private mtTriStateMenuBuilder(currentVal: number, onPick: (v: number) => void) {
     Menu() {
-      MenuItem({ content: `跟随目录设置${currentVal === 0 ? ' ✓' : ''}` }).onClick(() => onPick(0))
-      MenuItem({ content: `开启${currentVal === 1 ? ' ✓' : ''}` }).onClick(() => onPick(1))
-      MenuItem({ content: `关闭${currentVal === 2 ? ' ✓' : ''}` }).onClick(() => onPick(2))
+      MenuItem({ content: `${this.t('跟随目录设置')}${currentVal === 0 ? ' ✓' : ''}` }).onClick(() => onPick(0))
+      MenuItem({ content: `${this.t('开启')}${currentVal === 1 ? ' ✓' : ''}` }).onClick(() => onPick(1))
+      MenuItem({ content: `${this.t('关闭')}${currentVal === 2 ? ' ✓' : ''}` }).onClick(() => onPick(2))
     }
   }
 
+  /** 用现有半模态表单承载手动整理的选项与预览。 */
   @Builder
   manualTransferSheetBuilder() {
     Column({ space: 12 }) {
       HarmonySheetHeader({
-        title: this.mtLogId !== null ? '重新整理' : '手动整理',
-        cancelText: '关闭',
+        title: this.t(this.mtLogId !== null ? '重新整理' : '手动整理'),
+        cancelText: this.t('关闭'),
         onCancel: () => { this.closeManualTransfer(); }
       })
 
@@ -2144,12 +2250,12 @@ export struct HarmonyLibraryPage {
               if (!this.mtOptionsReady) {
                 Row({ space: 6 }) {
                   LoadingProgress().width(14).height(14).color(this.accentHex)
-                  Text('正在匹配目标目录配置…').fontSize(11.5).fontColor(mpSecondaryText(this.isDark))
+                  Text(this.t('正在匹配目标目录配置…')).fontSize(11.5).fontColor(mpSecondaryText(this.isDark))
                 }.margin({ top: 2 })
               } else if (this.mtMatchedPathHint.length > 0) {
                 Row({ space: 5 }) {
                   SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(13).fontColor(['#34C759'])
-                  Text(`已自动匹配目录：${this.mtMatchedPathHint}`)
+                  Text(this.t('已自动匹配目录：%@', this.mtMatchedPathHint))
                     .fontSize(11.5).fontColor('#34C759').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
                 }.width('100%').margin({ top: 2 })
               }
@@ -2159,20 +2265,20 @@ export struct HarmonyLibraryPage {
           // 历史整理命中提醒区（对齐 iOS：命中历史记录时直接前置展示跳过/重整理开关）
           if (this.mtMatchedHistoryCount > 0) {
             Column({ space: 6 }) {
-              HarmonyFormSectionHeader({ title: `已匹配历史整理记录 (${this.mtMatchedHistoryCount} 条)` })
+              HarmonyFormSectionHeader({ title: this.t('检测到 %d 条已成功的整理历史', this.mtMatchedHistoryCount) })
               CinematicPanel({ panelPadding: 0, cornerRadius: 18 }) {
                 Column() {
                   HarmonyFormToggleRow({
-                    label: '跳过已成功记录',
-                    subtitle: '避免重复整理已经成功入库的文件',
+                    label: this.t('跳过已成功记录'),
+                    subtitle: this.t('避免重复整理已经成功入库的文件'),
                     checked: this.mtSkipSuccess,
                     onChange: (v: boolean) => { this.mtSkipSuccess = v; }
                   })
                   if (!this.mtSkipSuccess) {
                     HarmonyFormDivider()
                     HarmonyFormToggleRow({
-                      label: '清理旧目标并重新整理',
-                      subtitle: '覆盖历史记录对应的目标文件',
+                      label: this.t('清理旧目标并重新整理'),
+                      subtitle: this.t('覆盖历史记录对应的目标文件'),
                       checked: this.mtReorganize,
                       onChange: (v: boolean) => { this.mtReorganize = v; }
                     })
@@ -2184,12 +2290,12 @@ export struct HarmonyLibraryPage {
 
           // 1. 目标存储与方式（设置分组单行选择器 + 右对齐录入风格）
           Column({ space: 6 }) {
-            HarmonyFormSectionHeader({ title: '目标存储与方式' })
+            HarmonyFormSectionHeader({ title: this.t('目标存储与方式') })
             CinematicPanel({ panelPadding: 0, cornerRadius: 18 }) {
               Column() {
                 Row() {
                   HarmonyFormValueRow({
-                    label: '目标存储',
+                    label: this.t('目标存储'),
                     value: this.storageTitle(this.mtTargetStorage),
                     isPicker: true
                   })
@@ -2199,10 +2305,10 @@ export struct HarmonyLibraryPage {
 
                 Row() {
                   HarmonyFormValueRow({
-                    label: '目标目录',
+                    label: this.t('目标目录'),
                     value: this.mtTargetPath.length > 0
                       ? this.mtTargetPath
-                      : (this.mtMatchedPathHint.length > 0 ? `自动 · ${this.mtMatchedPathHint}` : '自动按目录规则匹配'),
+                      : (this.mtMatchedPathHint.length > 0 ? this.t('自动 · %@', this.mtMatchedPathHint) : this.t('自动按目录规则匹配')),
                     isPicker: true,
                     showClear: this.mtTargetPath.length > 0,
                     onClear: () => { this.mtTargetPath = ''; }
@@ -2212,9 +2318,9 @@ export struct HarmonyLibraryPage {
                 HarmonyFormDivider()
 
                 HarmonyFormInputRow({
-                  label: '自定义路径',
+                  label: this.t('自定义路径'),
                   value: this.mtTargetPath,
-                  placeholder: this.mtMatchedPathHint.length > 0 ? `留空使用 ${this.mtMatchedPathHint}` : '留空按目录规则自动匹配',
+                  placeholder: this.mtMatchedPathHint.length > 0 ? this.t('留空使用 %@', this.mtMatchedPathHint) : this.t('留空按目录规则自动匹配'),
                   onChange: (v: string) => { this.mtTargetPath = v; }
                 })
 
@@ -2222,33 +2328,24 @@ export struct HarmonyLibraryPage {
 
                 Row() {
                   HarmonyFormValueRow({
-                    label: '整理方式',
+                    label: this.t('整理方式'),
                     value: this.transferModeDisplayLabel(this.mtTransferType),
                     isPicker: true
                   })
                 }.width('100%').bindMenu(this.mtTransferModeMenuBuilder())
 
-                HarmonyFormDivider()
-
-                Row() {
-                  HarmonyFormValueRow({
-                    label: '覆盖模式',
-                    value: this.overwriteModeDisplayLabel(this.mtOverwriteMode),
-                    isPicker: true
-                  })
-                }.width('100%').bindMenu(this.mtOverwriteModeMenuBuilder())
               }.width('100%')
             }
           }.width('100%')
 
           // 2. 媒体识别与定位（可选）
           Column({ space: 6 }) {
-            HarmonyFormSectionHeader({ title: '媒体识别与定位（可选）' })
+            HarmonyFormSectionHeader({ title: this.t('媒体识别与定位（可选）') })
             CinematicPanel({ panelPadding: 0, cornerRadius: 18 }) {
               Column() {
                 Row() {
                   HarmonyFormValueRow({
-                    label: '媒体类型',
+                    label: this.t('媒体类型'),
                     value: this.mediaTypeDisplayLabel(this.mtMediaType),
                     isPicker: true
                   })
@@ -2258,7 +2355,7 @@ export struct HarmonyLibraryPage {
 
                 Row() {
                   HarmonyFormValueRow({
-                    label: '数据源',
+                    label: this.t('数据源'),
                     value: this.mediaSourceDisplayLabel(this.mtMediaSource),
                     isPicker: true
                   })
@@ -2267,8 +2364,8 @@ export struct HarmonyLibraryPage {
                 HarmonyFormDivider()
 
                 HarmonyFormValueRow({
-                  label: '在线搜片指定',
-                  value: this.mtSelectedMediaTitle.length > 0 ? `${this.mtSelectedMediaTitle}` : (this.mtShowSearch ? '收起搜索' : '点击搜索片名'),
+                  label: this.t('在线搜片指定'),
+                  value: this.mtSelectedMediaTitle.length > 0 ? `${this.mtSelectedMediaTitle}` : this.t(this.mtShowSearch ? '收起搜索' : '点击搜索片名'),
                   valueColor: this.mtSelectedMediaTitle.length > 0 ? '#34C759' : this.accentHex,
                   showClear: this.mtSelectedMediaTitle.length > 0 || this.mtMediaId.length > 0,
                   onTap: () => { this.mtShowSearch = !this.mtShowSearch; },
@@ -2281,40 +2378,40 @@ export struct HarmonyLibraryPage {
                 HarmonyFormDivider()
 
                 HarmonyFormInputRow({
-                  label: '指定媒体 ID',
+                  label: this.t('指定媒体 ID'),
                   value: this.mtMediaId,
-                  placeholder: 'TMDB / 豆瓣 / Bangumi（留空自动）',
+                  placeholder: this.t('TMDB / 豆瓣 / Bangumi / MusicBrainz ID'),
                   onChange: (v: string) => { this.mtMediaId = v; }
                 })
 
                 if (this.mtMediaType === '电视剧' || this.mtSeason.length > 0 || this.mtEpDetail.length > 0 || this.mtEpOffset.length > 0) {
                   HarmonyFormDivider()
                   HarmonyFormInputRow({
-                    label: '指定季号',
+                    label: this.t('指定季号'),
                     value: this.mtSeason,
-                    placeholder: '如 1',
+                    placeholder: this.t('如 1'),
                     inputType: InputType.Number,
                     onChange: (v: string) => { this.mtSeason = v; }
                   })
                   HarmonyFormDivider()
                   HarmonyFormInputRow({
-                    label: '指定集数',
+                    label: this.t('指定集数'),
                     value: this.mtEpDetail,
-                    placeholder: '如 1-12',
+                    placeholder: this.t('如 1-12'),
                     onChange: (v: string) => { this.mtEpDetail = v; }
                   })
                   HarmonyFormDivider()
                   HarmonyFormInputRow({
-                    label: '集数偏移',
+                    label: this.t('集数偏移'),
                     value: this.mtEpOffset,
-                    placeholder: '如 EP+12',
+                    placeholder: this.t('如 EP+12'),
                     onChange: (v: string) => { this.mtEpOffset = v; }
                   })
                 } else if (this.musicEnabled && this.mtMediaType === '音乐') {
                   HarmonyFormDivider()
                   Row() {
                     HarmonyFormValueRow({
-                      label: '音乐整理模式',
+                      label: this.t('音乐整理模式'),
                       value: this.musicTypeDisplayLabel(this.mtMusicType),
                       isPicker: true
                     })
@@ -2323,7 +2420,7 @@ export struct HarmonyLibraryPage {
                     HarmonyFormDivider()
                     Row() {
                       HarmonyFormValueRow({
-                        label: '音轨匹配策略',
+                        label: this.t('音轨匹配策略'),
                         value: this.musicMatchDisplayLabel(this.mtMusicMatch),
                         isPicker: true
                       })
@@ -2341,7 +2438,7 @@ export struct HarmonyLibraryPage {
                   Row() {
                     HarmonyFormSearchBar({
                       value: this.mtSearchQuery,
-                      placeholder: '输入片名检索 TMDB / 豆瓣 / Bangumi ID…',
+                      placeholder: this.t('输入片名检索 TMDB / 豆瓣 / Bangumi ID…'),
                       onChange: (v: string) => { this.mtSearchQuery = v; },
                       onSubmit: async () => {
                         if (this.mtSearchQuery.trim().length === 0) { return; }
@@ -2355,7 +2452,7 @@ export struct HarmonyLibraryPage {
                       }
                     })
                   }.layoutWeight(1)
-                  Button(this.mtSearching ? '…' : '搜索')
+                  Button(this.mtSearching ? '…' : this.t('搜索'))
                     .height(42).padding({ left: 14, right: 14 }).borderRadius(14)
                     .backgroundColor(this.accentHex).fontColor(Color.White).fontSize(13)
                     .onClick(async () => {
@@ -2371,7 +2468,7 @@ export struct HarmonyLibraryPage {
                 }.width('100%')
 
                 if (this.mtSearching) {
-                  HarmonySkeletonHost({ loadingLabel: '正在检索匹配媒体' }) {
+                  HarmonySkeletonHost({ loadingLabel: this.t('正在检索匹配媒体') }) {
                     Column({ space: 8 }) {
                       ForEach([0, 1, 2], (idx: number) => {
                         Row({ space: 10 }) {
@@ -2401,7 +2498,7 @@ export struct HarmonyLibraryPage {
                         Text(`${m.type}${m.year ? ' · ' + m.year : ''} · ID: ${m.tmdbId || m.doubanId || m.mediaId || m.id}`)
                           .fontSize(11).fontColor(mpSecondaryText(this.isDark))
                       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-                      Text('选用').fontSize(12.5).fontColor(this.accentHex).fontWeight(FontWeight.Bold)
+                      Text(this.t('选用')).fontSize(12.5).fontColor(this.accentHex).fontWeight(FontWeight.Bold)
                     }
                     .width('100%').padding({ top: 4, bottom: 4 })
                     .onClick(() => {
@@ -2419,12 +2516,12 @@ export struct HarmonyLibraryPage {
 
           // 3. 执行选项与高级参数
           Column({ space: 6 }) {
-            HarmonyFormSectionHeader({ title: '执行选项' })
+            HarmonyFormSectionHeader({ title: this.t('执行选项') })
             CinematicPanel({ panelPadding: 0, cornerRadius: 18 }) {
               Column() {
                 HarmonyFormToggleRow({
-                  label: '后台异步执行',
-                  subtitle: '提交至服务端队列运行，无需等待完成',
+                  label: this.t('后台异步执行'),
+                  subtitle: this.t('提交至服务端队列运行，无需等待完成'),
                   checked: this.mtBackground,
                   onChange: (v: boolean) => { this.mtBackground = v; }
                 })
@@ -2432,7 +2529,7 @@ export struct HarmonyLibraryPage {
                 if (this.mtLogId !== null) {
                   HarmonyFormDivider()
                   HarmonyFormToggleRow({
-                    label: '复用历史识别信息',
+                    label: this.t('复用历史识别信息'),
                     checked: this.mtFromHistory,
                     onChange: (v: boolean) => { this.mtFromHistory = v; }
                   })
@@ -2441,7 +2538,7 @@ export struct HarmonyLibraryPage {
                 HarmonyFormDivider()
 
                 Row() {
-                  Text('更多高级参数')
+                  Text(this.t('更多高级参数'))
                     .fontSize(15).fontColor(this.accentHex).fontWeight(FontWeight.Medium).layoutWeight(1)
                   SymbolGlyph($r(this.mtShowAdvanced ? 'sys.symbol.chevron_up' : 'sys.symbol.chevron_down'))
                     .fontSize(14).fontColor([this.accentHex])
@@ -2453,8 +2550,8 @@ export struct HarmonyLibraryPage {
                   HarmonyFormDivider()
                   Row() {
                     HarmonyFormValueRow({
-                      label: '自动刮削元数据',
-                      value: this.mtScrape === 0 ? '跟随目录设置' : this.triStateLabel(this.mtScrape),
+                      label: this.t('自动刮削元数据'),
+                      value: this.triStateLabel(this.mtScrape),
                       isPicker: true
                     })
                   }.width('100%').bindMenu(this.mtTriStateMenuBuilder(this.mtScrape, (v: number) => { this.mtScrape = v; }))
@@ -2462,8 +2559,8 @@ export struct HarmonyLibraryPage {
                   HarmonyFormDivider()
                   Row() {
                     HarmonyFormValueRow({
-                      label: '按类型分类子目录',
-                      value: this.mtTypeFolder === 0 ? '跟随目录设置' : this.triStateLabel(this.mtTypeFolder),
+                      label: this.t('按类型分类子目录'),
+                      value: this.triStateLabel(this.mtTypeFolder),
                       isPicker: true
                     })
                   }.width('100%').bindMenu(this.mtTriStateMenuBuilder(this.mtTypeFolder, (v: number) => { this.mtTypeFolder = v; }))
@@ -2471,17 +2568,17 @@ export struct HarmonyLibraryPage {
                   HarmonyFormDivider()
                   Row() {
                     HarmonyFormValueRow({
-                      label: '按二级分类子目录',
-                      value: this.mtCatFolder === 0 ? '跟随目录设置' : this.triStateLabel(this.mtCatFolder),
+                      label: this.t('按二级分类子目录'),
+                      value: this.triStateLabel(this.mtCatFolder),
                       isPicker: true
                     })
                   }.width('100%').bindMenu(this.mtTriStateMenuBuilder(this.mtCatFolder, (v: number) => { this.mtCatFolder = v; }))
 
                   HarmonyFormDivider()
                   HarmonyFormInputRow({
-                    label: '最小文件体积 (MB)',
+                    label: this.t('最低文件大小阈值 (MiB)'),
                     value: this.mtMinFilesize,
-                    placeholder: '0 表示不限制',
+                    placeholder: this.t('0 表示不限制'),
                     inputType: InputType.Number,
                     onChange: (v: string) => { this.mtMinFilesize = v; }
                   })
@@ -2489,23 +2586,23 @@ export struct HarmonyLibraryPage {
                   if (this.mtMediaType !== '音乐') {
                     HarmonyFormDivider()
                     HarmonyFormInputRow({
-                      label: '自定义剧集格式',
+                      label: this.t('自定义剧集格式'),
                       value: this.mtEpFormat,
-                      placeholder: '如 {ep}（可选）',
+                      placeholder: this.t('如 {ep}（可选）'),
                       onChange: (v: string) => { this.mtEpFormat = v; }
                     })
                     HarmonyFormDivider()
                     HarmonyFormInputRow({
-                      label: '指定 PART 分段',
+                      label: this.t('指定 PART 分段'),
                       value: this.mtEpPart,
-                      placeholder: '如 part1（可选）',
+                      placeholder: this.t('如 part1（可选）'),
                       onChange: (v: string) => { this.mtEpPart = v; }
                     })
                     HarmonyFormDivider()
                     HarmonyFormInputRow({
-                      label: '剧集组 ID',
+                      label: this.t('剧集组 ID'),
                       value: this.mtEpGroup,
-                      placeholder: 'TMDB 剧集组 ID（可选）',
+                      placeholder: this.t('TMDB 剧集组 ID（可选）'),
                       onChange: (v: string) => { this.mtEpGroup = v; }
                     })
                   }
@@ -2524,7 +2621,7 @@ export struct HarmonyLibraryPage {
 
           if (this.mtPreviewItems.length > 0) {
             Column({ space: 6 }) {
-              HarmonyFormSectionHeader({ title: `整理路径预览 (${this.mtPreviewItems.length} 项)` })
+              HarmonyFormSectionHeader({ title: this.t('整理预览（%d 项）', this.mtPreviewItems.length) })
               CinematicPanel({ panelPadding: 0, cornerRadius: 18 }) {
                 Column() {
                   ForEach(this.mtPreviewItems, (pv: MpManualTransferPreviewItem, idx: number) => {
@@ -2537,12 +2634,14 @@ export struct HarmonyLibraryPage {
                           Text(pv.title).fontSize(13).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark)).width('100%')
                         }
                         if (pv.src.length > 0) {
-                          Text(`源：${pv.src}`).fontSize(11).fontColor(mpSecondaryText(this.isDark)).width('100%')
+                          Text(this.t('源：%@', pv.src)).fontSize(11).fontColor(mpSecondaryText(this.isDark)).width('100%')
                         }
-                        Text(`至：${pv.dest || pv.src}`)
-                          .fontSize(11.5)
-                          .fontColor(pv.status === 'failed' || pv.status === 'error' ? '#E84855' : '#34C759')
-                          .width('100%')
+                        if (pv.dest.length > 0) {
+                          Text(this.t('至：%@', pv.dest)).fontSize(11.5).fontColor('#34C759').width('100%')
+                        }
+                        if (pv.status === 'failed' || pv.status === 'error' || pv.dest.length === 0) {
+                          Text(pv.message || this.t('预览失败')).fontSize(11.5).fontColor('#E84855').width('100%')
+                        }
                       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                     }
                     .width('100%')
@@ -2572,7 +2671,7 @@ export struct HarmonyLibraryPage {
             } else {
               SymbolGlyph($r('sys.symbol.eye')).fontSize(15).fontColor([mpPrimaryText(this.isDark)])
             }
-            Text(this.mtPreviewing ? '预览中…' : '预览整理')
+            Text(this.t(this.mtPreviewing ? '预览中…' : '预览整理'))
               .fontSize(14).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
           }
         }
@@ -2588,7 +2687,7 @@ export struct HarmonyLibraryPage {
             } else {
               SymbolGlyph($r('sys.symbol.folder')).fontSize(15).fontColor([Color.White])
             }
-            Text(this.mtSubmitting ? '提交中…' : (this.mtBackground ? '加入整理队列' : '开始整理'))
+            Text(this.t(this.mtSubmitting ? '提交中…' : (this.mtBackground ? '添加到整理队列' : '开始整理')))
               .fontSize(14).fontWeight(FontWeight.Bold).fontColor(Color.White)
           }
         }
@@ -2600,22 +2699,23 @@ export struct HarmonyLibraryPage {
     }.padding(20).width('100%').height('100%')
   }
 
+  /** 文件管理和历史标签共用顶栏，目录内容保持现有浏览布局。 */
   build() {
     Column({ space: 10 }) {
       NativeBackHeader({
         title: this.activeTabIdx === 0
-          ? (this.selectMode ? `已选 ${this.selectedFiles().length} 项`
-            : (this.loading ? '文件管理' : `文件管理 (${this.files.length})`))
-          : (this.loading ? '整理历史' : `整理历史 (${this.history.length})`),
+          ? (this.selectMode ? this.t('已选 %d 项', this.selectedFiles().length)
+            : (this.loading ? this.t('文件管理') : this.t('文件管理 (%d)', this.files.length)))
+          : (this.loading ? this.t('整理历史') : this.t('整理历史 (%d)', this.historyTotal)),
         subtitle: this.activeTabIdx === 0
-          ? (this.selectMode ? '点击项目切换选中' : this.storageTitle(this.activeStorage)) : '',
+          ? (this.selectMode ? this.t('点击项目切换选中') : this.storageTitle(this.activeStorage)) : '',
         secondarySymbol: this.activeTabIdx === 0
           ? (this.selectMode ? 'sys.symbol.checkmark' : 'sys.symbol.folder') : '',
-        secondaryAccessibility: this.selectMode ? '全选' : '添加文件夹',
+        secondaryAccessibility: this.t(this.selectMode ? '全选' : '添加文件夹'),
         trailingSymbol: this.activeTabIdx === 0
           ? (this.selectMode ? 'sys.symbol.xmark' : 'sys.symbol.checkmark_circle_fill')
           : 'sys.symbol.arrow_clockwise',
-        trailingAccessibility: this.selectMode ? '退出多选' : '多选或刷新',
+        trailingAccessibility: this.t(this.activeTabIdx === 1 ? '刷新' : (this.selectMode ? '退出多选' : '多选')),
         onBack: () => {
           if (this.selectMode) {
             this.exitSelectionMode();
@@ -2653,7 +2753,7 @@ export struct HarmonyLibraryPage {
       })
 
       HarmonyPillTabBar({
-        tabs: ['文件管理', '整理历史'],
+        tabs: [this.t('文件管理'), this.t('整理历史')],
         selectedIndex: this.activeTabIdx,
         onSelect: (idx: number) => {
           this.activeTabIdx = idx;
@@ -2689,7 +2789,7 @@ export struct HarmonyLibraryPage {
           .constraintSize({ maxWidth: 150 })
           .bindMenu(this.storageMenuBuilder())
 
-          Text(this.currentPath)
+          Text(this.currentPath === '/' ? this.t('根目录') : this.currentPath)
             .fontSize(12).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             .onClick(() => {
@@ -2710,13 +2810,13 @@ export struct HarmonyLibraryPage {
           .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
           .bindMenu(this.fileSortMenuBuilder())
 
-          Text(`${this.sortedFiles().length} 项`)
+          Text(this.t('%d 项', this.sortedFiles().length))
             .fontSize(11).fontColor(mpSecondaryText(this.isDark)).maxLines(1)
         }.width('100%').padding({ left: 16, right: 16 })
         Row() {
           HarmonyFormSearchBar({
             value: this.fileQuery,
-            placeholder: '筛选当前目录（支持 * ?）',
+            placeholder: this.t('筛选当前目录（支持 * ?）'),
             onChange: (v: string) => { this.fileQuery = v; }
           })
         }.padding({ left: 16, right: 16 })
@@ -2724,16 +2824,20 @@ export struct HarmonyLibraryPage {
         Row() {
           HarmonyFormSearchBar({
             value: this.historyQuery,
-            placeholder: '搜索片名或路径…',
-            onChange: (v: string) => { this.historyQuery = v; }
+            placeholder: this.t('搜索片名或路径'),
+            onChange: (v: string) => { this.historyQuery = v; this.changeHistoryQuery(true); }
           })
         }.padding({ left: 16, right: 16 })
 
         Column() {
           HarmonySegmentedSwitch({
-            options: ['全部', '成功', '失败'],
+            options: [this.t('全部'), this.t('成功'), this.t('失败')],
             selectedIndex: this.historyFilterIdx,
-            onSelect: (idx: number) => { this.historyFilterIdx = idx; }
+            onSelect: (idx: number) => {
+              if (this.historyFilterIdx === idx) { return; }
+              this.historyFilterIdx = idx;
+              this.changeHistoryQuery(false);
+            }
           })
         }.padding({ left: 16, right: 16 })
       }
@@ -2752,18 +2856,30 @@ export struct HarmonyLibraryPage {
             bottomPadding: 40
           })
         }
-      } else if (this.activeTabIdx === 0 && this.sortedFiles().length === 0) {
+      } else if (this.activeTabIdx === 0 && this.fileReadErrorKey.length > 0) {
         Column({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.folder')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
-          Text(this.files.length === 0 ? '当前目录为空' : '无符合筛选条件的项目').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+          Text(this.t(this.fileReadErrorKey)).fontSize(14).fontColor(mpSecondaryText(this.isDark))
+          NativeAdaptivePill({ title: this.t('重试'), onTap: () => { this.loadData(); } })
         }
         .width('100%')
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
-      } else if (this.activeTabIdx === 1 && this.filteredHistory().length === 0) {
+      } else if (this.activeTabIdx === 0 && this.sortedFiles().length === 0) {
+        Column({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.folder')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
+          Text(this.t(this.files.length === 0 ? '当前目录为空' : '无符合筛选条件的项目')).fontSize(14).fontColor(mpSecondaryText(this.isDark))
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else if (this.activeTabIdx === 1 && this.history.length === 0) {
         Column({ space: 8 }) {
           SymbolGlyph($r('sys.symbol.clock')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
-          Text('暂无匹配的整理历史记录').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+          if (this.historyReadError) {
+            NativeAdaptivePill({ title: this.t('读取失败，重试'), onTap: () => this.loadHistoryPage(true) })
+          } else {
+            Text(this.t('暂无匹配的整理记录')).fontSize(14).fontColor(mpSecondaryText(this.isDark))
+          }
         }
         .width('100%')
         .layoutWeight(1)
@@ -2865,6 +2981,7 @@ export struct HarmonyLibraryPage {
                       .backgroundColor(this.selectMode && this.selectedKeys.indexOf(this.fileSelectionKey(f)) >= 0
                         ? HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '30' : '1A')
                         : HarmonyThemeColors.chipFill(this.isDark))
+                      .accessibilityText(this.t('更多操作'))
                       .bindMenu(this.fileActionMenuBuilder(f))
                     }.width('100%').alignItems(VerticalAlign.Center)
                   }
@@ -2879,7 +2996,7 @@ export struct HarmonyLibraryPage {
               }
             }, (f: MpStorageFile) => JSON.stringify([f.storage, f.path, f.fileId || '', f.name]))
           } else {
-            ForEach(this.filteredHistory(), (h: MpTransferHistoryItem) => {
+            ForEach(this.history, (h: MpTransferHistoryItem) => {
               GridItem() {
                 CinematicPanel({ panelPadding: 13, cornerRadius: 18 }) {
                   Row({ space: 12 }) {
@@ -2909,23 +3026,23 @@ export struct HarmonyLibraryPage {
                           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
                           .onClick(() => this.openManualTransfer(null, h.id, h.srcStorage, h.title, h.src))
                         NativeAdaptiveBadge({
-                          text: h.status ? '成功' : '失败',
+                          text: this.t(h.status ? '成功' : '失败'),
                           tintHex: h.status ? '#34C759' : '#E84855'
                         })
                       }.width('100%')
 
-                      Text(`${h.mode} · ${h.date}`).fontSize(11).fontColor(mpSecondaryText(this.isDark)).width('100%')
+                      Text(`${this.historyTransferModeLabel(h.mode)} · ${h.date}`).fontSize(11).fontColor(mpSecondaryText(this.isDark)).width('100%')
 
                       Row({ space: 5 }) {
                         HarmonyEntityLogo({ kind: 'storage', value: this.storageProvider(h.srcStorage), logoSize: 13, cornerRadius: 3 })
-                        Text(`${this.storageTitle(h.srcStorage)}：${h.src}`)
+                        Text(this.t('%@：%@', this.storageTitle(h.srcStorage), h.src))
                           .fontSize(11).fontColor(mpSecondaryText(this.isDark))
                           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
                       }.width('100%')
 
                       Row({ space: 5 }) {
                         HarmonyEntityLogo({ kind: 'storage', value: this.storageProvider(h.destStorage), logoSize: 13, cornerRadius: 3 })
-                        Text(`${this.storageTitle(h.destStorage)}：${h.dest}`)
+                        Text(this.t('%@：%@', this.storageTitle(h.destStorage), h.dest))
                           .fontSize(11).fontColor(this.accentHex)
                           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
                       }.width('100%')
@@ -2934,7 +3051,7 @@ export struct HarmonyLibraryPage {
                         if (h.status && h.dest.length > 0 && RustCoreBridge.detectPlayableMediaKind(h.dest).length > 0) {
                           Row({ space: 4 }) {
                             SymbolGlyph($r('sys.symbol.play_fill')).fontSize(12).fontColor([Color.White])
-                            Text(this.playingStoragePath === h.dest ? '缓冲中…' : '播放')
+                            Text(this.t(this.playingStoragePath === h.dest ? '缓冲中…' : '播放'))
                               .fontSize(12)
                               .fontWeight(FontWeight.Bold)
                               .fontColor(Color.White)
@@ -2956,7 +3073,7 @@ export struct HarmonyLibraryPage {
 
                         Row({ space: 4 }) {
                           SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(12).fontColor([this.accentHex])
-                          Text('重新整理').fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.accentHex)
+                          Text(this.t('重新整理')).fontSize(12).fontWeight(FontWeight.Medium).fontColor(this.accentHex)
                         }
                         .padding({ left: 10, right: 10, top: 5, bottom: 5 })
                         .borderRadius(12)
@@ -2971,7 +3088,7 @@ export struct HarmonyLibraryPage {
                         .width(32)
                         .height(32)
                         .backgroundColor(HarmonyThemeColors.softDangerBg(this.isDark))
-                        .accessibilityText('删除整理记录')
+                        .accessibilityText(this.t('删除整理记录'))
                         .onClick(() => {
                           this.deletingHistoryItem = h;
                           this.showDeleteHistorySheet = true;
@@ -2982,8 +3099,24 @@ export struct HarmonyLibraryPage {
                 }
               }
             }, (h: MpTransferHistoryItem) => String(h.id))
+            if (this.historyHasMore || this.historyReadError) {
+              GridItem() {
+                Column() {
+                  if (this.historyLoadingMore) { LoadingProgress().width(26).height(26) }
+                  else if (!this.loading) {
+                    NativeAdaptivePill({
+                      title: this.t(this.historyReadError || this.historyNextError ? '读取失败，重试' : '加载更多'),
+                      onTap: () => this.loadHistoryPage(this.historyReadError)
+                    })
+                  }
+                }.width('100%').padding(4)
+              }
+            }
           }
         }
+        .onReachEnd(() => {
+          if (!this.historyReadError && !this.historyNextError) { this.loadHistoryPage(false); }
+        })
         .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(this.windowWidthVp))
         .columnsGap(10)
         .rowsGap(10)

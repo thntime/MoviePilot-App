@@ -18,6 +18,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
@@ -53,6 +55,7 @@ class BlurayMenuEngine(
 
     /** 引擎自有 IO 作用域：不随 Composable 退出而取消，保证原生句柄能安全关闭。 */
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val openLock = Mutex()
 
     @Volatile
     private var handle: Long = 0L
@@ -186,10 +189,17 @@ class BlurayMenuEngine(
     private val _selected = MutableSharedFlow<Title?>(replay = 1, extraBufferCapacity = 4)
     val selected = _selected.asSharedFlow()
 
+    /** 打开原生盘，确保离页时不会释放仍在初始化的句柄。 */
     suspend fun open(): Boolean = withContext(Dispatchers.IO) {
+        openLock.withLock { openDisc() }
+    }
+
+    /** 在打开锁内创建盘句柄，关闭操作负责统一释放。 */
+    private fun openDisc(): Boolean {
+        if (closed) return false
         if (!BlurayNative.available) {
             _error.value = "当前设备架构不支持原生蓝光菜单"
-            return@withContext false
+            return false
         }
         // 网络存储先并行预取 BDMV 元数据，避免 bd_open 串行读几十个 MPLS/CLPI。
         val prefetchStartedAt = System.currentTimeMillis()
@@ -222,23 +232,18 @@ class BlurayMenuEngine(
         )
         if (handle == 0L) {
             _error.value = _error.value ?: "无法创建蓝光引擎"
-            return@withContext false
+            return false
         }
-        if (closed) {
-            BlurayNative.close(handle)
-            handle = 0L
-            return@withContext false
-        }
+        if (closed) return false
         val openStartedAt = System.currentTimeMillis()
         opened = BlurayNative.open(handle)
         if (closed) {
-            BlurayNative.close(handle)
-            handle = 0L
-            return@withContext false
+            opened = false
+            return false
         }
         if (!opened) {
             _error.value = _error.value ?: "无法打开蓝光原盘"
-            return@withContext false
+            return false
         }
         android.util.Log.i(
             "BlurayMenu",
@@ -248,7 +253,7 @@ class BlurayMenuEngine(
             disc = BlurayNative.discSummary(handle).orEmpty(),
         )
         android.util.Log.i("BlurayMenu", "disc summary=${_debugInfo.value.disc}")
-        true
+        return true
     }
 
     /**
@@ -424,33 +429,14 @@ class BlurayMenuEngine(
     /**
      * 判断是否为 BD-J 菜单盘：
      * 先看 libbluray 的 disc info（bdj_detected / BD-J 标题 / First Play / Top Menu），
-     * 再用目录结构兜底（BDMV/BDJO 或 BDMV/JAR 存在）。命中任一即视为 BD-J。
+     * 再用盘内实际 BDJO 或 JAR 文件兜底。
      */
     suspend fun isBdjDisc(): Boolean = withContext(Dispatchers.IO) {
         val mask = runCatching { BlurayNative.discBdjMask(handle) }.getOrDefault(0)
         if ((mask and 0x0F) != 0) return@withContext true
-        val bdmv = runCatching { listDirNames("BDMV") }.getOrDefault(emptyList())
-        val structured = bdmv.any {
-            it.equals("BDJO", ignoreCase = true) || it.equals("JAR", ignoreCase = true)
-        }
+        val structured = runCatching { hasBdjFiles(vfs) }.getOrDefault(false)
         android.util.Log.i("BlurayMenu", "bdj detect mask=$mask structured=$structured")
         structured
-    }
-
-    /** 枚举目录项名称；失败返回空列表。 */
-    private fun listDirNames(path: String): List<String> {
-        val token = vfs.openDir(path)
-        if (token == 0L) return emptyList()
-        return try {
-            buildList {
-                while (true) {
-                    val name = vfs.readDir(token) ?: break
-                    add(name)
-                }
-            }
-        } finally {
-            vfs.closeDir(token)
-        }
     }
 
     /** 等待菜单背景片段解析完成；超时或没有菜单时返回 null。 */
@@ -726,19 +712,22 @@ class BlurayMenuEngine(
     /** 正片里当前的顶层菜单浮层是否可再次唤出（已呼出过、只是被 App 隐藏）。 */
     fun hasTopMenuOverlay(): Boolean = topMenuOverMovie
 
+    /** 停止菜单读取并等待原生开盘结束，再统一释放盘句柄和文件读取器。 */
+    @Synchronized
     override fun close() {
+        if (closed) return
         closed = true
         opened = false
         val job = pollJob
         pollJob = null
         ioScope.launch {
             job?.cancelAndJoin()
-            val current = handle
-            handle = 0L
-            if (current != 0L) {
-                BlurayNative.close(current)
+            openLock.withLock {
+                val current = handle
+                handle = 0L
+                if (current != 0L) runCatching { BlurayNative.close(current) }
+                runCatching { vfs.close() }
             }
-            runCatching { vfs.close() }
             ioScope.cancel()
         }
     }

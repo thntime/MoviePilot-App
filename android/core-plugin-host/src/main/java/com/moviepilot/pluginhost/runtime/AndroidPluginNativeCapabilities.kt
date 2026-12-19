@@ -34,6 +34,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -96,6 +97,12 @@ internal fun buildResolvedMediaSessionStateParams(
     } else {
         PlaybackState.STATE_PAUSED to 0f
     }
+}
+
+/** 允许解码器的末尾时钟有少量偏差，明显缺少尾部音频时不发出完成事件。 */
+internal fun inlineAudioEndedEarly(positionMs: Int, durationMs: Int): Boolean {
+    val toleranceMs = (durationMs / 20).coerceIn(100, 1_500)
+    return durationMs > 0 && durationMs - positionMs.coerceAtLeast(0) > toleranceMs
 }
 
 /**
@@ -241,9 +248,17 @@ class AndroidPluginNativeCapabilities(
     private var recordingTickRunnable: Runnable? = null
 
     // Inline audio playback & real-time spectrum state (#79 / #89)
+    /** 原生音频中断后只用该曲目的原地址和请求头重新建立连接。 */
+    private data class InlineAudioStream(val url: String, val headers: Map<String, String>?)
+
     private var mediaPlayer: MediaPlayer? = null
     private var playbackId: String? = null
     private var playbackTempFile: File? = null
+    private var inlineAudioStream: InlineAudioStream? = null
+    private var expectedAudioDurationMs = 0
+    private var inlineAudioPreparing = false
+    private var inlineAudioInterrupted = false
+    private var inlineAudioRetried = false
     private var playbackState: String = "idle"
     private var playbackDesiredPlaying: Boolean = false
     private var isMediaBuffering: Boolean = false
@@ -471,6 +486,38 @@ class AndroidPluginNativeCapabilities(
                             add(JsonPrimitive("PROCESS_LIFETIME"))
                             add(JsonPrimitive("POSITIVE_DELAY_ROUNDED_UP_TO_MILLISECONDS"))
                         })
+                    })
+                    put("audio.setNowPlaying", buildJsonObject {
+                        put("support", "supported")
+                        put("parameters", buildJsonObject {
+                            listOf("timedLyrics", "commandForwarding", "customActions", "customButtons")
+                                .forEach { put(it, "supported") }
+                        })
+                        put("limitations", buildJsonArray {})
+                    })
+                    put("audio.setSpectrum", buildJsonObject {
+                        put("support", "partial")
+                        put("parameters", buildJsonObject { put("enabled", "supported") })
+                        put("permission", if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+                            PackageManager.PERMISSION_GRANTED) "granted" else "undetermined")
+                        put("limitations", buildJsonArray { add("VISUALIZER_PERMISSION_AND_DEVICE_DEPENDENT") })
+                    })
+                    put("audio.record.start", buildJsonObject {
+                        put("support", "partial")
+                        put("parameters", buildJsonObject {
+                            put("format.m4a", "supported")
+                            put("format.wav", "unsupported")
+                        })
+                        put("limitations", buildJsonArray { add("AAC_M4A_ONLY"); add("MICROPHONE_PERMISSION_REQUIRED") })
+                    })
+                    put("device.saveMedia", buildJsonObject {
+                        put("support", "partial")
+                        put("parameters", buildJsonObject {
+                            put("destination.photos", "supported")
+                            put("destination.documents", "unsupported")
+                            put("mimeType", "supported")
+                        })
+                        put("limitations", buildJsonArray { add("IMAGES_ONLY") })
                     })
                 })
             },
@@ -928,12 +975,11 @@ class AndroidPluginNativeCapabilities(
         sendError(current.requestId, code, status, message)
     }
 
+    /** 用解码器提供的 MIME 写入图片库，失败时移除悬空的待发布记录。 */
     private fun handleSaveMedia(requestId: String, payload: JsonObject) {
         val rawB64 = payload["base64"]?.strOrNull().orEmpty()
         val rawApi = payload["apiPath"]?.strOrNull().orEmpty()
         val rawUrl = payload["url"]?.strOrNull().orEmpty()
-        val mime = payload["mimeType"]?.strOrNull().orEmpty().ifBlank { "image/png" }
-        val fileName = payload["fileName"]?.strOrNull().orEmpty().ifBlank { "moviepilot_${System.currentTimeMillis()}.png" }
 
         val bytes: ByteArray? = when {
             rawB64.isNotBlank() -> runCatching { Base64.decode(stripDataUriPrefix(rawB64), Base64.DEFAULT) }.getOrNull()
@@ -961,6 +1007,17 @@ class AndroidPluginNativeCapabilities(
             sendError(requestId, "INVALID_MEDIA", 400, "无法获取待保存的媒体字节数据")
             return
         }
+        val imageInfo = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, imageInfo)
+        val mime = imageInfo.outMimeType
+        if (mime == null || !mime.startsWith("image/") || imageInfo.outWidth <= 0 || imageInfo.outHeight <= 0) {
+            sendError(requestId, "INVALID_MEDIA", 400, "仅支持将有效图片保存至系统相册")
+            return
+        }
+        val suffix = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+        val defaultName = listOfNotNull("moviepilot_${System.currentTimeMillis()}", suffix).joinToString(".")
+        val fileName = payload["fileName"]?.strOrNull()?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.ifBlank { defaultName } ?: defaultName
 
         runCatching {
             val values = ContentValues().apply {
@@ -972,12 +1029,21 @@ class AndroidPluginNativeCapabilities(
             val resolver = appContext.contentResolver
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: error("无法创建相册媒体记录")
-            resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("无法写入相册文件")
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            try {
+                resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("无法写入相册文件")
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                check(resolver.update(uri, values, null, null) > 0) { "无法发布相册记录" }
+            } catch (error: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw error
+            }
         }.onSuccess {
-            sendSuccess(requestId, buildJsonObject { put("saved", true) })
+            sendSuccess(requestId, buildJsonObject {
+                put("saved", true)
+                put("mimeType", mime)
+                put("destination", "photos")
+            })
         }.onFailure { err ->
             sendError(requestId, "SAVE_MEDIA_FAILED", 500, err.message ?: "保存媒体到相册失败")
         }
@@ -1005,7 +1071,12 @@ class AndroidPluginNativeCapabilities(
 
     // MARK: - Audio Recording (`audio.record.*`)
 
+    /** 在请求权限前校验录音容器，当前 Android 录音器使用 AAC/M4A。 */
     private fun handleRecordStart(requestId: String, payload: JsonObject) {
+        if (payload.containsKey("format") && payload["format"]?.strOrNull() != "m4a") {
+            sendError(requestId, "UNSUPPORTED_PARAMETER", 400, "当前设备桥支持 M4A 录音")
+            return
+        }
         val sampleRate = ((payload["sampleRate"] as? JsonPrimitive)?.intOrNull ?: 24_000).coerceIn(8_000, 48_000)
         val channels = ((payload["channels"] as? JsonPrimitive)?.intOrNull ?: 1).coerceIn(1, 2)
         val bitRate = ((payload["bitRate"] as? JsonPrimitive)?.intOrNull ?: 96_000).coerceIn(16_000, 256_000)
@@ -1277,6 +1348,8 @@ class AndroidPluginNativeCapabilities(
         val volume = ((payload["volume"] as? JsonPrimitive)?.doubleOrNull ?: 1.0).toFloat().coerceIn(0f, 1f)
         val rate = ((payload["rate"] as? JsonPrimitive)?.doubleOrNull ?: 1.0).toFloat().coerceIn(0.5f, 2.0f)
         val startPosMs = ((payload["startPositionMs"] as? JsonPrimitive)?.intOrNull ?: 0).coerceAtLeast(0)
+        val expectedDuration = (payload["durationMs"] as? JsonPrimitive)?.doubleOrNull
+            ?.takeIf { it.isFinite() && it > 0 && it <= Int.MAX_VALUE }?.toInt() ?: 0
         val showInStatusBar = (payload["showInStatusBar"] as? JsonPrimitive)?.booleanOrNull ?: true
         val playTitle = payload["title"]?.strOrNull()?.trim().orEmpty()
         val playArtist = payload["artist"]?.strOrNull()?.trim().orEmpty()
@@ -1352,6 +1425,8 @@ class AndroidPluginNativeCapabilities(
             val isLocalTempSource = tempFile != null
             playbackId = playId
             playbackTempFile = tempFile
+            inlineAudioStream = dataSourceUrl?.let { InlineAudioStream(it, headers) }
+            expectedAudioDurationMs = expectedDuration
             playbackLoop = loop
             playbackVolume = volume
             playbackRate = rate
@@ -1369,12 +1444,12 @@ class AndroidPluginNativeCapabilities(
             // 起播缓冲阶段先把状态栏播控与前端状态置于 buffering（speed=0f），防止未出声期间进度条提前空跑。
             if (showInStatusBar && playTitle.isNotBlank()) {
                 applyNowPlayingNotification(
-            widgetGeneration = widgetGeneration,
+                    widgetGeneration = widgetGeneration,
                     title = playTitle,
                     artist = playArtist,
                     album = playAlbum,
                     artworkUrl = playArtworkUrl,
-                    durationMs = null,
+                    durationMs = expectedDuration.takeIf { it > 0 }?.toLong(),
                     positionMs = startPosMs.toLong(),
                     isPlaying = true,
                     rate = rate,
@@ -1385,162 +1460,251 @@ class AndroidPluginNativeCapabilities(
             }
             emitPlaybackState()
 
-            runCatching {
-                val mp = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build(),
-                    )
-                    isLooping = loop
-                    setVolume(volume, volume)
-                    if (tempFile != null) {
-                        setDataSource(tempFile.absolutePath)
-                    } else if (headers != null && headers.isNotEmpty()) {
-                        setDataSource(appContext, Uri.parse(dataSourceUrl!!), headers)
-                    } else {
-                        setDataSource(dataSourceUrl!!)
-                    }
-                    setOnInfoListener { player, what, _ ->
-                        if (playbackId != playId) return@setOnInfoListener false
-                        when (what) {
-                            MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
-                                if (playbackDesiredPlaying) {
-                                    isMediaBuffering = true
-                                    pinnedBufferingPositionMs = runCatching { player.currentPosition }
-                                        .getOrDefault(pinnedBufferingPositionMs)
-                                        .coerceAtLeast(0)
-                                    if (playbackState != "buffering") {
-                                        playbackState = "buffering"
-                                        releaseVisualizer()
-                                        emitPlaybackState()
-                                    }
-                                }
-                            }
-                            MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
-                                isMediaBuffering = false
-                                maybePromoteBufferingToPlaying(player)
-                            }
-                            MEDIA_INFO_AUDIO_RENDERING_START_CODE -> {
-                                hasRenderedAudioSinceStartOrSeek = true
-                                isMediaBuffering = false
-                                maybePromoteBufferingToPlaying(player)
-                            }
-                        }
-                        false
-                    }
-                    setOnSeekCompleteListener { player ->
-                        if (playbackId != playId) return@setOnSeekCompleteListener
-                        isSeekPending = false
-                        val settledPos = runCatching { player.currentPosition }
-                            .getOrDefault(pinnedBufferingPositionMs)
-                            .coerceAtLeast(0)
-                        playbackAnchorPositionMs = settledPos
-                        pinnedBufferingPositionMs = settledPos
-                        maybePromoteBufferingToPlaying(player)
-                    }
-                    setOnPreparedListener { player ->
-                        if (playbackId != playId) return@setOnPreparedListener
-                        isMediaBuffering = false
-                        if (startPosMs > 0) {
-                            isSeekPending = !isLocalTempSource
-                            playbackAnchorPositionMs = startPosMs
-                            pinnedBufferingPositionMs = startPosMs
-                            runCatching { player.seekTo(startPosMs) }
-                        } else {
-                            playbackAnchorPositionMs = 0
-                            pinnedBufferingPositionMs = 0
-                        }
-                        if (rate != 1.0f) {
-                            runCatching { player.playbackParams = player.playbackParams.setSpeed(rate) }
-                        }
-                        if (playbackDesiredPlaying) {
-                            player.start()
-                        }
-                        playbackState = when {
-                            !playbackDesiredPlaying -> "paused"
-                            isLocalTempSource -> "playing"
-                            hasRenderedAudioSinceStartOrSeek && !isSeekPending && !isMediaBuffering -> "playing"
-                            else -> "buffering"
-                        }
-                        startPlaybackProgressTicker()
-                        val specActive = syncVisualizerState()
-                        val durMs = player.duration.coerceAtLeast(0)
-                        if (showInStatusBar && playTitle.isNotBlank()) {
-                            applyNowPlayingNotification(
-                                widgetGeneration = widgetGeneration,
-                                title = playTitle,
-                                artist = playArtist,
-                                album = playAlbum,
-                                artworkUrl = playArtworkUrl,
-                                durationMs = durMs.toLong(),
-                                positionMs = pinnedBufferingPositionMs.toLong(),
-                                isPlaying = playbackDesiredPlaying,
-                                rate = rate,
-                                canNext = nowPlayingCanNext,
-                                canPrevious = nowPlayingCanPrevious,
-                                canSeek = true,
-                            )
-                        }
-                        emitPlaybackState()
-                        sendSuccess(
-                            requestId,
-                            buildJsonObject {
-                                put("playbackId", playId)
-                                put("state", playbackState)
-                                put("durationMs", durMs)
-                                put("spectrumActive", specActive)
-                            },
+            prepareInlineAudioPlayer(
+                playId,
+                onReady = { duration, spectrumActive ->
+                    if (showInStatusBar && playTitle.isNotBlank()) {
+                        applyNowPlayingNotification(
+                            widgetGeneration = widgetGeneration,
+                            title = playTitle,
+                            artist = playArtist,
+                            album = playAlbum,
+                            artworkUrl = playArtworkUrl,
+                            durationMs = duration.toLong(),
+                            positionMs = pinnedBufferingPositionMs.toLong(),
+                            isPlaying = playbackDesiredPlaying,
+                            rate = playbackRate,
+                            canNext = nowPlayingCanNext,
+                            canPrevious = nowPlayingCanPrevious,
+                            canSeek = true,
                         )
                     }
-                    setOnCompletionListener { player ->
-                        if (playbackId != playId) return@setOnCompletionListener
-                        if (!playbackLoop) {
-                            playbackDesiredPlaying = false
-                            isMediaBuffering = false
-                            isSeekPending = false
-                            playbackState = "ended"
-                            stopPlaybackProgressTicker()
-                            releaseVisualizer()
-                            sendDeviceEvent(
-                                "audio.play.ended",
-                                buildJsonObject {
-                                    put("playbackId", playId)
-                                    put("durationMs", player.duration.coerceAtLeast(0))
-                                },
-                            )
-                            emitPlaybackState()
-                        }
-                    }
-                    setOnErrorListener { _, what, extra ->
-                        if (playbackId == playId) {
-                            playbackDesiredPlaying = false
-                            isMediaBuffering = false
-                            isSeekPending = false
-                            playbackState = "error"
-                            stopPlaybackProgressTicker()
-                            releaseVisualizer()
-                            sendDeviceEvent(
-                                "audio.play.error",
-                                buildJsonObject {
-                                    put("playbackId", playId)
-                                    put("code", "MEDIA_ERROR_${what}_$extra")
-                                    put("message", "音频播放异常 ($what/$extra)")
-                                },
-                            )
-                            sendError(requestId, "AUDIO_PLAY_FAILED", 500, "音频播放异常 ($what/$extra)")
-                        }
-                        true
-                    }
-                    prepareAsync()
-                }
-                mediaPlayer = mp
-            }.onFailure { err ->
-                stopInlinePlayback(emitEvent = false)
-                sendError(requestId, "AUDIO_PLAY_FAILED", 500, err.message ?: "无法启动原生音频播放")
-            }
+                    sendSuccess(requestId, buildJsonObject {
+                        put("playbackId", playId)
+                        put("state", playbackState)
+                        put("durationMs", duration)
+                        put("spectrumActive", spectrumActive)
+                    })
+                },
+                onStartupFailure = { message -> sendError(requestId, "AUDIO_PLAY_FAILED", 500, message) },
+            )
         }
+    }
+
+    /** 为当前曲目装载新解码器，恢复时复用播放身份、位置和用户控制状态。 */
+    private fun prepareInlineAudioPlayer(
+        playId: String,
+        onReady: ((Int, Boolean) -> Unit)? = null,
+        onStartupFailure: ((String) -> Unit)? = null,
+    ) {
+        val tempFile = playbackTempFile
+        val source = inlineAudioStream
+        inlineAudioPreparing = true
+        var prepared = false
+        runCatching {
+            val mp = MediaPlayer()
+            mediaPlayer = mp
+            mp.apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                isLooping = playbackLoop && tempFile != null
+                setVolume(playbackVolume, playbackVolume)
+                if (tempFile != null) {
+                    setDataSource(tempFile.absolutePath)
+                } else if (!source?.headers.isNullOrEmpty()) {
+                    val stream = checkNotNull(source)
+                    setDataSource(appContext, Uri.parse(stream.url), stream.headers)
+                } else {
+                    setDataSource(checkNotNull(source).url)
+                }
+                setOnInfoListener { player, what, _ ->
+                    if (playbackId != playId || mediaPlayer !== player || inlineAudioInterrupted) {
+                        return@setOnInfoListener false
+                    }
+                    when (what) {
+                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                            if (playbackDesiredPlaying) {
+                                isMediaBuffering = true
+                                if (!isSeekPending && !inlineAudioPreparing) {
+                                    val position = runCatching { player.currentPosition }.getOrDefault(0)
+                                    if (position > 0) pinnedBufferingPositionMs = position
+                                }
+                                if (playbackState != "buffering") {
+                                    playbackState = "buffering"
+                                    releaseVisualizer()
+                                    emitPlaybackState()
+                                }
+                            }
+                        }
+                        MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                            isMediaBuffering = false
+                            maybePromoteBufferingToPlaying(player)
+                        }
+                        MEDIA_INFO_AUDIO_RENDERING_START_CODE -> {
+                            hasRenderedAudioSinceStartOrSeek = true
+                            isMediaBuffering = false
+                            maybePromoteBufferingToPlaying(player)
+                        }
+                    }
+                    false
+                }
+                setOnSeekCompleteListener { player ->
+                    if (playbackId != playId || mediaPlayer !== player || inlineAudioInterrupted) {
+                        return@setOnSeekCompleteListener
+                    }
+                    isSeekPending = false
+                    val settledPos = runCatching { player.currentPosition }
+                        .getOrDefault(pinnedBufferingPositionMs)
+                        .coerceAtLeast(0)
+                    playbackAnchorPositionMs = settledPos
+                    pinnedBufferingPositionMs = settledPos
+                    if (playbackDesiredPlaying && !runCatching { player.isPlaying }.getOrDefault(false)) {
+                        runCatching { startInlineAudio(player) }.onFailure {
+                            handleInlineAudioTerminal(playId, player, "AUDIO_PLAY_FAILED")
+                            return@setOnSeekCompleteListener
+                        }
+                    }
+                    maybePromoteBufferingToPlaying(player)
+                }
+                setOnPreparedListener { player ->
+                    if (playbackId != playId || mediaPlayer !== player) return@setOnPreparedListener
+                    inlineAudioPreparing = false
+                    isMediaBuffering = false
+                    val startPosMs = pinnedBufferingPositionMs
+                    val ready = runCatching {
+                        if (startPosMs > 0) {
+                            isSeekPending = true
+                            playbackAnchorPositionMs = startPosMs
+                            player.seekTo(startPosMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+                        } else if (playbackDesiredPlaying) {
+                            startInlineAudio(player)
+                        }
+                    }
+                    if (ready.isFailure) {
+                        onStartupFailure?.invoke("无法启动原生音频播放")
+                        handleInlineAudioTerminal(playId, player, "AUDIO_PLAY_FAILED")
+                        return@setOnPreparedListener
+                    }
+                    prepared = true
+                    playbackState = when {
+                        !playbackDesiredPlaying -> "paused"
+                        tempFile != null && !isSeekPending -> "playing"
+                        hasRenderedAudioSinceStartOrSeek && !isSeekPending && !isMediaBuffering -> "playing"
+                        else -> "buffering"
+                    }
+                    startPlaybackProgressTicker()
+                    val specActive = syncVisualizerState()
+                    val duration = inlineAudioDuration(player)
+                    emitPlaybackState()
+                    onReady?.invoke(duration, specActive)
+                }
+                setOnCompletionListener { player ->
+                    handleInlineAudioTerminal(playId, player, null)
+                }
+                setOnErrorListener { player, what, extra ->
+                    if (playbackId == playId && mediaPlayer === player) {
+                        if (!prepared && onStartupFailure != null) {
+                            onStartupFailure("音频播放异常 ($what/$extra)")
+                        }
+                        handleInlineAudioTerminal(playId, player, "MEDIA_ERROR_${what}_$extra")
+                    }
+                    true
+                }
+                prepareAsync()
+            }
+        }.onFailure {
+            if (onStartupFailure != null) onStartupFailure("无法启动原生音频播放")
+            mediaPlayer?.let { player -> handleInlineAudioTerminal(playId, player, "AUDIO_PLAY_FAILED") }
+                ?: pauseInlineAudioAfterInterruption(playId, "AUDIO_PLAY_FAILED")
+        }
+    }
+
+    /** 开始输出后应用设定倍速，避免设置倍速导致暂停中的播放器启动。 */
+    private fun startInlineAudio(player: MediaPlayer) {
+        player.start()
+        if (playbackRate != 1.0f) {
+            runCatching { player.playbackParams = player.playbackParams.setSpeed(playbackRate) }
+        }
+    }
+
+    /** 以可信总时长核对实际进度，远端异常先保留曲目并续读一次。 */
+    private fun handleInlineAudioTerminal(playId: String, player: MediaPlayer, errorCode: String?) {
+        if (playbackId != playId || mediaPlayer !== player || inlineAudioInterrupted ||
+            playbackState == "ended" || playbackState == "error") return
+        val duration = if (errorCode == null) inlineAudioDuration(player) else expectedAudioDurationMs
+        val position = if (errorCode == null) {
+            maxOf(pinnedBufferingPositionMs, runCatching { player.currentPosition }.getOrDefault(0))
+        } else {
+            pinnedBufferingPositionMs
+        }
+        val early = inlineAudioStream != null && inlineAudioEndedEarly(position, duration)
+        if (errorCode != null || early) {
+            pinnedBufferingPositionMs = position
+            if (inlineAudioStream != null && playbackDesiredPlaying && position > 0 &&
+                !inlineAudioRetried && !inlineAudioPreparing) {
+                inlineAudioRetried = true
+                restartInlineAudio(playId)
+            } else {
+                pauseInlineAudioAfterInterruption(playId, errorCode ?: "AUDIO_INTERRUPTED")
+            }
+            return
+        }
+        if (playbackLoop) {
+            if (inlineAudioStream != null && playbackDesiredPlaying) {
+                performInlineSeek(0)
+            }
+            return
+        }
+        playbackDesiredPlaying = false
+        isMediaBuffering = false
+        isSeekPending = false
+        playbackState = "ended"
+        stopPlaybackProgressTicker()
+        releaseVisualizer()
+        sendDeviceEvent("audio.play.ended", buildJsonObject {
+            put("playbackId", playId)
+            put("durationMs", duration)
+        })
+        emitPlaybackState()
+    }
+
+    /** 同一曲目重新建连，不重新发布初始播放响应。 */
+    private fun restartInlineAudio(playId: String) {
+        if (inlineAudioPreparing) return
+        stopPlaybackProgressTicker()
+        releaseVisualizer()
+        val oldPlayer = mediaPlayer
+        mediaPlayer = null
+        runCatching { oldPlayer?.release() }
+        inlineAudioInterrupted = false
+        isMediaBuffering = true
+        isSeekPending = false
+        hasRenderedAudioSinceStartOrSeek = false
+        playbackState = "buffering"
+        emitPlaybackState()
+        prepareInlineAudioPlayer(playId)
+    }
+
+    /** 中断后的手动继续使用原曲断点；起播失败仍按现有协议报错。 */
+    private fun pauseInlineAudioAfterInterruption(playId: String, code: String) {
+        inlineAudioPreparing = false
+        inlineAudioInterrupted = true
+        playbackDesiredPlaying = false
+        isMediaBuffering = false
+        isSeekPending = false
+        playbackState = if (pinnedBufferingPositionMs > 0 && inlineAudioStream != null) "paused" else "error"
+        stopPlaybackProgressTicker()
+        releaseVisualizer()
+        sendDeviceEvent("audio.play.error", buildJsonObject {
+            put("playbackId", playId)
+            put("code", if (playbackState == "paused") "AUDIO_INTERRUPTED" else code)
+            put("message", if (playbackState == "paused") "音频流读取中断，可继续播放" else "音频播放异常")
+        })
+        emitPlaybackState()
     }
 
     /** 当网络流完成缓冲且真正开始消费 PCM 音频帧后，将状态从 `buffering` 切换为 `playing` 并恢复通知栏进度推进。 */
@@ -1561,10 +1725,11 @@ class AndroidPluginNativeCapabilities(
         }
     }
 
+    /** 暂停包括正在重读的播放器。 */
     private fun handleAudioPause(requestId: String) {
         playbackDesiredPlaying = false
         mediaPlayer?.let {
-            pinnedBufferingPositionMs = runCatching { it.currentPosition }.getOrDefault(pinnedBufferingPositionMs).coerceAtLeast(0)
+            pinnedBufferingPositionMs = currentEffectivePlaybackPositionMs()
             if (runCatching { it.isPlaying }.getOrDefault(false)) {
                 runCatching { it.pause() }
             }
@@ -1575,16 +1740,23 @@ class AndroidPluginNativeCapabilities(
         sendSuccess(requestId, currentPlaybackStatusJson())
     }
 
+    /** 播放中断后为当前曲目重新发起流请求。 */
     private fun handleAudioResume(requestId: String) {
         playbackDesiredPlaying = true
-        mediaPlayer?.let {
-            val curPos = runCatching { it.currentPosition }.getOrDefault(pinnedBufferingPositionMs).coerceAtLeast(0)
-            playbackAnchorPositionMs = curPos
-            pinnedBufferingPositionMs = curPos
-            runCatching { it.start() }
-            playbackState = if (isMediaBuffering || isSeekPending) "buffering" else "playing"
-            startPlaybackProgressTicker()
-            syncVisualizerState()
+        val id = playbackId
+        if (inlineAudioInterrupted && inlineAudioStream != null && id != null) {
+            inlineAudioRetried = false
+            restartInlineAudio(id)
+        } else if (!inlineAudioPreparing) {
+            mediaPlayer?.let { player ->
+                val curPos = currentEffectivePlaybackPositionMs()
+                playbackAnchorPositionMs = curPos
+                pinnedBufferingPositionMs = curPos
+                if (!isSeekPending) runCatching { startInlineAudio(player) }
+                playbackState = if (isMediaBuffering || isSeekPending) "buffering" else "playing"
+                startPlaybackProgressTicker()
+                syncVisualizerState()
+            }
         }
         emitPlaybackState()
         sendSuccess(requestId, currentPlaybackStatusJson())
@@ -1603,7 +1775,7 @@ class AndroidPluginNativeCapabilities(
         playbackAnchorPositionMs = clampedPos
         nowPlayingPositionMs = clampedPos.toLong()
         val mp = mediaPlayer
-        if (mp != null) {
+        if (mp != null && !inlineAudioPreparing && !inlineAudioInterrupted) {
             val isRemoteStream = playbackTempFile == null
             if (isRemoteStream && playbackDesiredPlaying) {
                 isSeekPending = true
@@ -1647,6 +1819,7 @@ class AndroidPluginNativeCapabilities(
         )
     }
 
+    /** 停止曲目并清除中断状态，避免旧播放器影响新请求。 */
     private fun stopInlinePlayback(emitEvent: Boolean) {
         val oldId = playbackId
         stopPlaybackProgressTicker()
@@ -1659,11 +1832,16 @@ class AndroidPluginNativeCapabilities(
         playbackAnchorPositionMs = 0
         pinnedBufferingPositionMs = 0
         nowPlayingExplicitBuffering = false
-        runCatching { mediaPlayer?.stop() }
-        runCatching { mediaPlayer?.release() }
+        val oldPlayer = mediaPlayer
         mediaPlayer = null
+        runCatching { oldPlayer?.release() }
         runCatching { playbackTempFile?.delete() }
         playbackTempFile = null
+        inlineAudioStream = null
+        expectedAudioDurationMs = 0
+        inlineAudioPreparing = false
+        inlineAudioInterrupted = false
+        inlineAudioRetried = false
         playbackId = null
         playbackState = "idle"
         AndroidPluginCapsuleManager.syncAudioPlaybackState(
@@ -2037,7 +2215,7 @@ class AndroidPluginNativeCapabilities(
                         return
                     }
                     val pos = runCatching { mp.currentPosition }.getOrDefault(pinnedBufferingPositionMs).coerceAtLeast(0)
-                    val dur = runCatching { mp.duration }.getOrDefault(0).coerceAtLeast(0)
+                    val dur = inlineAudioDuration(mp)
                     pinnedBufferingPositionMs = pos
                     sendDeviceEvent(
                         "audio.play.progress",
@@ -2073,17 +2251,28 @@ class AndroidPluginNativeCapabilities(
     }
 
     private fun currentEffectivePlaybackPositionMs(): Int {
-        if (playbackState == "buffering" || playbackState == "loading" || isSeekPending) {
+        if (inlineAudioPreparing || inlineAudioInterrupted || playbackState == "buffering" ||
+            playbackState == "loading" || isSeekPending) {
             return pinnedBufferingPositionMs.coerceAtLeast(0)
         }
         val mp = mediaPlayer ?: return pinnedBufferingPositionMs.coerceAtLeast(0)
         return runCatching { mp.currentPosition }.getOrDefault(pinnedBufferingPositionMs).coerceAtLeast(0)
     }
 
+    /** 维持已知整曲时长，防止中断后的短响应缩小时间轴。 */
+    private fun inlineAudioDuration(player: MediaPlayer?): Int {
+        // Android 在准备中或错误态查询 duration 会使解码器进入错误态。
+        if (inlineAudioPreparing || inlineAudioInterrupted) return expectedAudioDurationMs
+        val reported = runCatching { player?.duration ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+        expectedAudioDurationMs = maxOf(expectedAudioDurationMs, reported)
+        return expectedAudioDurationMs
+    }
+
+    /** 返回当前插件桥可见的播放状态。 */
     private fun currentPlaybackStatusJson(): JsonObject {
         val mp = mediaPlayer
         val pos = currentEffectivePlaybackPositionMs()
-        val dur = runCatching { mp?.duration ?: 0 }.getOrDefault(0).coerceAtLeast(0)
+        val dur = inlineAudioDuration(mp)
         return buildJsonObject {
             put("state", playbackState)
             playbackId?.let { put("playbackId", it) }

@@ -60,6 +60,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import com.moviepilot.designsystem.NativeFormInputRow
@@ -107,20 +108,28 @@ import com.moviepilot.designsystem.NativeInlineChipRowSkeleton
 import com.moviepilot.designsystem.NativeNetworkEntityLogo
 import com.moviepilot.designsystem.SkeletonCardStyle
 import com.moviepilot.designsystem.SkeletonSurfaceRole
+import com.moviepilot.designsystem.moviePilotText
 import com.moviepilot.rustbridge.DirectoryConfigDto
 import com.moviepilot.rustbridge.DownloadTaskDto
 import com.moviepilot.rustbridge.MoviePilotRepository
 import com.moviepilot.rustbridge.ResourceFilterResultDto
 import com.moviepilot.rustbridge.ResourceGroupDto
 import com.moviepilot.rustbridge.ResourceItemDto
+import com.moviepilot.rustbridge.ResourceSearchBusinessException
+import com.moviepilot.rustbridge.ResourceSearchStreamProgress
 import com.moviepilot.rustbridge.ServiceConfigDto
 import com.moviepilot.rustbridge.SiteItemDto
 import com.moviepilot.rustbridge.StorageConfigDto
 import com.moviepilot.rustbridge.StorageIdentity
+import java.io.InterruptedIOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * 站点资源搜索与浏览页（统一升级为 `ExpressiveTintedScaffold`）：
@@ -153,6 +162,13 @@ fun ResourceSearchScreen(
 
     var rawItems by remember { mutableStateOf<List<ResourceItemDto>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var isStreamingSearch by remember { mutableStateOf(false) }
+    var streamProgressText by remember { mutableStateOf<String?>(null) }
+    var streamProgressValue by remember { mutableStateOf<Double?>(null) }
+    var streamTotalCount by remember { mutableStateOf(0) }
+    var streamFilteredEmptyMessage by remember { mutableStateOf<String?>(null) }
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
     var sortMode by rememberSaveable { mutableStateOf("seeders") } // seeders | size_desc | size_asc | group_count
     var showSortMenu by remember { mutableStateOf(false) }
     var showAllFiltersSheet by remember { mutableStateOf(false) }
@@ -172,7 +188,6 @@ fun ResourceSearchScreen(
 
     var selectedGroupForDownload by remember { mutableStateOf<ResourceGroupDto?>(null) }
     var previewTarget by remember { mutableStateOf<ResourceItemDto?>(null) }
-    var searchError by remember { mutableStateOf<String?>(null) }
     var downloadToast by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     val sortLabels = remember {
@@ -208,22 +223,76 @@ fun ResourceSearchScreen(
         selectedSeasons = emptySet()
     }
 
+    /** 只接受最后一次搜索的结果；关键词搜索优先通过 SSE 边搜边渲染，网络异常自动回退普通接口，失败且未收到新结果时保留此前结果。 */
     fun triggerSearch(
         mode: String = siteScopeMode,
         customIds: Set<Int> = selectedBrowseSiteIds,
     ) {
-        scope.launch {
-            isLoading = true
-            val idsList = resolvedSearchSiteIds(mode, customIds)
-            val fetched = repository.searchResources(keyword, idsList)
-            searchError = repository.lastSearchError
-            rawItems = if (fetched.isNotEmpty() || keyword.isNotBlank() || idsList.isNotEmpty()) {
-                fetched
-            } else {
-                val firstActive = sites.firstOrNull { it.isActive }
-                if (firstActive != null) repository.searchResources("", listOf(firstActive.id)) else emptyList()
+        val term = keyword
+        val idsList = resolvedSearchSiteIds(mode, customIds)
+        val useStream = term.isNotBlank()
+        val previousItems = rawItems
+        searchJob?.cancel()
+        isLoading = true
+        isStreamingSearch = useStream
+        streamProgressText = if (useStream) "正在搜索站点资源…" else null
+        streamProgressValue = null
+        streamTotalCount = 0
+        streamFilteredEmptyMessage = null
+        searchError = null
+        if (useStream) {
+            rawItems = emptyList()
+        }
+        searchJob = scope.launch {
+            var receivedAnyUpdate = false
+            try {
+                if (useStream) {
+                    val finalResults = repository.streamSearchResources(term, idsList) { snapshot: ResourceSearchStreamProgress ->
+                        if (!isActive) return@streamSearchResources
+                        receivedAnyUpdate = receivedAnyUpdate || snapshot.items.isNotEmpty() || snapshot.finalResultApplied
+                        rawItems = snapshot.items
+                        streamProgressText = snapshot.progressText ?: streamProgressText
+                        streamProgressValue = snapshot.progressValue ?: streamProgressValue
+                        streamTotalCount = maxOf(snapshot.totalItems, snapshot.items.size)
+                        streamFilteredEmptyMessage = snapshot.filteredEmptyMessage
+                    }
+                    if (isActive) {
+                        rawItems = finalResults
+                        streamTotalCount = maxOf(streamTotalCount, finalResults.size)
+                    }
+                } else {
+                    val fetched = repository.searchResources(term, idsList)
+                    val first = sites.firstOrNull { it.isActive }
+                    val results = if (fetched.isEmpty() && idsList.isEmpty() && first != null) {
+                        repository.searchResources("", listOf(first.id))
+                    } else {
+                        fetched
+                    }
+                    if (isActive) rawItems = results
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (business: ResourceSearchBusinessException) {
+                if (isActive) {
+                    searchError = business.message ?: "资源搜索失败"
+                }
+            } catch (_: InterruptedIOException) {
+                if (isActive) {
+                    if (useStream && !receivedAnyUpdate && rawItems.isEmpty()) rawItems = previousItems
+                    // 正常空结果也会写入 lastSearchError（如「未搜索到任何资源」），只在异常分支用它补充原因。
+                    searchError = (if (useStream) repository.lastSearchError else null) ?: "资源搜索超时，请重试"
+                }
+            } catch (_: Exception) {
+                if (isActive) {
+                    if (useStream && !receivedAnyUpdate && rawItems.isEmpty()) rawItems = previousItems
+                    searchError = (if (useStream) repository.lastSearchError else null) ?: "资源搜索失败，请重试"
+                }
+            } finally {
+                if (isActive) {
+                    isLoading = false
+                    isStreamingSearch = false
+                }
             }
-            isLoading = false
         }
     }
 
@@ -243,15 +312,7 @@ fun ResourceSearchScreen(
                 }
             }
         }
-        val fetched = repository.searchResources(keyword, resolvedSearchSiteIds())
-        searchError = repository.lastSearchError
-        rawItems = if (fetched.isNotEmpty()) {
-            fetched
-        } else {
-            val firstActive = loadedSites.firstOrNull { it.isActive }
-            if (firstActive != null) repository.searchResources("", listOf(firstActive.id)) else emptyList()
-        }
-        isLoading = false
+        if (searchJob == null) triggerSearch()
     }
 
     val seasonOptions = remember(rawItems) {
@@ -718,7 +779,71 @@ fun ResourceSearchScreen(
 
             Spacer(Modifier.height(10.dp))
 
-            if (isLoading) {
+            if (isLoading && isStreamingSearch) {
+                val discoveredCount = maxOf(streamTotalCount, rawItems.size)
+                val progressFraction = streamProgressValue?.let { (it / 100.0).coerceIn(0.0, 1.0).toFloat() }
+                CinematicPanel(
+                    padding = 12.dp,
+                    cornerRadius = 18.dp,
+                    showsShadow = false,
+                    modifier = Modifier.padding(horizontal = margin),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accent,
+                            )
+                            Text(
+                                text = streamProgressText?.takeIf { it.isNotBlank() } ?: "正在搜索站点资源…",
+                                color = colors.textPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (discoveredCount > 0) {
+                                NativeAdaptiveBadge("已找到 $discoveredCount 个", tint = colors.accent)
+                            }
+                            streamProgressValue?.let { pct ->
+                                Text(
+                                    text = "${pct.roundToInt().coerceIn(0, 100)}%",
+                                    color = colors.textSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        if (progressFraction != null) {
+                            LinearProgressIndicator(
+                                progress = { progressFraction },
+                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                                color = colors.accent,
+                                trackColor = colors.chipFill,
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                                color = colors.accent,
+                                trackColor = colors.chipFill,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+
+            val error = searchError
+            if (error != null && displayedGroups.isNotEmpty()) {
+                Text(error, color = colors.warning, modifier = Modifier.padding(horizontal = margin))
+            }
+            if (isLoading && rawItems.isEmpty()) {
                 NativeCardListSkeleton(
                     style = SkeletonCardStyle.ResourceCard,
                     count = 5,
@@ -729,20 +854,22 @@ fun ResourceSearchScreen(
                 Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = margin), contentAlignment = Alignment.TopCenter) {
                     CinematicPanel(padding = 28.dp, showsShadow = false) {
                         Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            val err = searchError
-                            Icon(Icons.Rounded.Search, contentDescription = null, tint = if (err != null) colors.danger else colors.textMuted, modifier = Modifier.size(38.dp))
+                            Icon(Icons.Rounded.Search, contentDescription = null, tint = if (error != null) colors.danger else colors.textMuted, modifier = Modifier.size(38.dp))
                             Text(
-                                if (err != null) "搜索失败" else "暂无匹配的站点资源",
-                                color = if (err != null) colors.danger else colors.textPrimary,
+                                if (error != null) "搜索失败" else streamFilteredEmptyMessage ?: "暂无匹配的站点资源",
+                                color = if (error != null) colors.danger else colors.textPrimary,
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                err ?: "可输入关键词搜索，或选择具体站点后点击「浏览」查看最新种子。",
-                                color = colors.textSecondary,
-                                fontSize = 13.sp,
                                 textAlign = TextAlign.Center,
                             )
+                            if (error != null) {
+                                Text(error, color = colors.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
+                                TextButton(onClick = { triggerSearch() }) { Text("重试") }
+                            } else if (streamFilteredEmptyMessage != null) {
+                                Text("可放宽系统过滤规则或调整搜索关键词后重试。", color = colors.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
+                            } else {
+                                Text("可输入关键词搜索，或选择具体站点后点击「浏览」查看最新种子。", color = colors.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
+                            }
                         }
                     }
                 }
@@ -1433,7 +1560,9 @@ fun DownloadsScreen(
     var settingsTask by remember { mutableStateOf<DownloadTaskDto?>(null) }
     // 同一下载器的 hash 才构成任务身份；忙碌状态同步写入，防止下一次重组前重复点按。
     val pendingTaskActions = remember { mutableStateMapOf<Pair<String, String>, String>() }
+    /** 轮询更新不会改变同一实例中的任务身份。 */
     fun taskKey(task: DownloadTaskDto) = task.downloader to task.hash
+    /** 对当前快照发一次启停请求，读取回执后更新卡片。 */
     fun toggleTask(target: DownloadTaskDto) {
         val key = taskKey(target)
         if (pendingTaskActions.containsKey(key)) return
@@ -1456,6 +1585,7 @@ fun DownloadsScreen(
     var isLoading by remember { mutableStateOf(true) }
     var isRefreshing by remember { mutableStateOf(false) }
 
+    /** 首次加载和用户刷新复用同一下载器筛选。 */
     suspend fun reloadTasks(showSpinner: Boolean = false) {
         if (showSpinner) isLoading = true
         tasks = repository.fetchDownloads(selectedDownloaderFilter)
@@ -1478,13 +1608,13 @@ fun DownloadsScreen(
     }
 
     ExpressiveTintedScaffold(
-        title = if (tasks.isEmpty()) "正在下载" else "正在下载 (${tasks.size})",
-        subtitle = selectedDownloaderFilter?.let { "当前筛选：$it" },
+        title = if (tasks.isEmpty()) moviePilotText("正在下载") else moviePilotText("正在下载 (%d)", tasks.size),
+        subtitle = selectedDownloaderFilter?.let { moviePilotText("当前筛选：%@", it) },
         onBack = onBack,
         actions = {
             ExpressiveHeaderActionButton(
                 icon = Icons.Rounded.FilterList,
-                contentDescription = "筛选下载器",
+                contentDescription = moviePilotText("筛选下载器"),
                 onClick = { showFilterSheet = true },
             )
         },
@@ -1525,10 +1655,11 @@ fun DownloadsScreen(
                                 ) {
                                     Icon(Icons.Rounded.ArrowDownward, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(26.dp))
                                 }
-                                Text("当前没有正在下载的任务", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                                Text(moviePilotText("当前没有正在下载的任务"), color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                                 Text(
-                                    if (selectedDownloaderFilter != null) "下载器「$selectedDownloaderFilter」暂无活动种子，可右上角切换为全部下载器。"
-                                    else "新添加的种子或订阅下载会实时显示在这里（每 3 秒自动刷新）。",
+                                    selectedDownloaderFilter?.let {
+                                        moviePilotText("下载器「%@」暂无活动种子，可右上角切换为全部下载器。", it)
+                                    } ?: moviePilotText("新添加的种子或订阅下载会实时显示在这里（每 3 秒自动刷新）。"),
                                     color = colors.textSecondary,
                                     fontSize = 13.sp,
                                     textAlign = TextAlign.Center,
@@ -1578,10 +1709,10 @@ fun DownloadsScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text("按下载器筛选", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(moviePilotText("按下载器筛选"), color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     NativeAdaptivePill(
-                        title = "全部下载器",
+                        title = moviePilotText("全部下载器"),
                         leadingContent = {
                             NativeEntityLogo("downloader", "default", size = 18.dp, cornerRadius = 5.dp)
                         },
@@ -1616,6 +1747,7 @@ fun DownloadsScreen(
         val paused = target.state != "downloading"
         val actionPending = pendingTaskActions.containsKey(taskKey(target))
         val displayTitle = target.name.ifBlank { target.title }
+        val copiedTitleMessage = moviePilotText("已复制任务标题")
         NativeGlassSheet(onDismissRequest = { actionSheetTask = null }) {
             Column(
                 modifier = Modifier
@@ -1644,7 +1776,7 @@ fun DownloadsScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
-                            Text(if (paused) "恢复下载任务" else "暂停下载任务", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            Text(moviePilotText(if (paused) "恢复下载任务" else "暂停下载任务"), color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         }
                         HorizontalDivider(color = colors.divider)
                         Row(
@@ -1659,7 +1791,7 @@ fun DownloadsScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Icon(DownloadTaskIcons.Settings, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(20.dp))
-                            Text("任务设置", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            Text(moviePilotText("任务设置"), color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         }
                         HorizontalDivider(color = colors.divider)
                         Row(
@@ -1671,14 +1803,14 @@ fun DownloadsScreen(
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                         cm?.setPrimaryClip(ClipData.newPlainText("torrent_title", displayTitle))
                                     }
-                                    scope.launch { snackbar?.showSnackbar("已复制任务标题") }
+                                    scope.launch { snackbar?.showSnackbar(copiedTitleMessage) }
                                 }
                                 .padding(horizontal = 14.dp, vertical = 13.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Icon(Icons.Rounded.Check, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(20.dp))
-                            Text("复制任务名称", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            Text(moviePilotText("复制任务名称"), color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         }
                         HorizontalDivider(color = colors.divider)
                         Row(
@@ -1693,7 +1825,7 @@ fun DownloadsScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger, modifier = Modifier.size(20.dp))
-                            Text("删除下载任务", color = colors.danger, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Text(moviePilotText("删除下载任务"), color = colors.danger, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -1718,10 +1850,13 @@ fun DownloadsScreen(
     confirmDeleteTask?.let { target ->
         AlertDialog(
             onDismissRequest = { confirmDeleteTask = null },
-            title = { Text("确认删除下载任务及文件") },
-            text = { Text("确定要从下载器「${target.downloader}」中删除任务「${target.name.ifBlank { target.title }}」及其源文件吗？此操作不可撤销。") },
+            title = { Text(moviePilotText("确认删除下载任务及文件")) },
+            text = { Text(moviePilotText(
+                "确定要从下载器「%@」中删除任务「%@」及其源文件吗？此操作不可撤销。",
+                target.downloader, target.name.ifBlank { target.title },
+            )) },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteTask = null }) { Text("取消") }
+                TextButton(onClick = { confirmDeleteTask = null }) { Text(moviePilotText("取消")) }
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -1741,7 +1876,7 @@ fun DownloadsScreen(
                         snackbar?.showSnackbar(message)
                     }
                 }) {
-                    Text("确认删除", color = colors.danger)
+                    Text(moviePilotText("确认删除"), color = colors.danger)
                 }
             },
         )

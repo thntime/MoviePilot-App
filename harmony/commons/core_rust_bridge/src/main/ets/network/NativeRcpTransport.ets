@@ -50,6 +50,7 @@ interface TransportSessionSnapshot {
  */
 export class NativeRcpTransport {
   private baseUrl: string = '';
+  private requestLanguage: string = 'zh-CN';
   private sessionGeneration: number = 0;
   private sessionToken: string = '';
   private allowSelfSigned: boolean = false;
@@ -58,6 +59,11 @@ export class NativeRcpTransport {
   private cookieJar: Map<string, string> = new Map<string, string>();
   onAuthExpired: (() => void) | null = null;
   cfAccessTokenProvider: ((requestUrl: string) => string) | null = null;
+
+  /** 为当前 MoviePilot 实例的后续原生请求选取固定提示语言。 */
+  setRequestLanguage(tag: string): void {
+    this.requestLanguage = tag === 'zh-TW' || tag === 'en-US' ? tag : 'zh-CN';
+  }
 
   /** 绑定当前受信任的 MoviePilot 实例根地址（用于同源凭据守卫）。 */
   setBaseUrl(url: string): void {
@@ -290,14 +296,15 @@ export class NativeRcpTransport {
     }
   }
 
-  /** 执行 REST JSON / Form 请求（仅对同源实例附加 Authorization 与 Cookie）。 */
+  /** 执行 REST JSON / Form 请求，慢业务可单独指定读超时。 */
   async execute(
     url: string,
     method: string = 'GET',
     token: string = '',
     body: string = '',
     contentType: string = 'application/json',
-    extraHeaders?: Record<string, string>
+    extraHeaders?: Record<string, string>,
+    readTimeoutMs: number = 35000
   ): Promise<NativeHttpResponse> {
     const session = this.captureSession(token);
     const header: Record<string, string> = {};
@@ -311,6 +318,7 @@ export class NativeRcpTransport {
       header['Authorization'] = `Bearer ${token}`;
     }
     if (sameOrigin) {
+      header['X-MoviePilot-Locale'] = this.requestLanguage;
       const cookieStr = this.getCookieHeader();
       if (cookieStr.length > 0) {
         header['Cookie'] = cookieStr;
@@ -344,7 +352,7 @@ export class NativeRcpTransport {
       extraData: body.length > 0 ? body : undefined,
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: 15000,
-      readTimeout: 35000,
+      readTimeout: readTimeoutMs,
       usingCache: false
     };
     if (this.allowSelfSigned) {
@@ -404,6 +412,7 @@ export class NativeRcpTransport {
       header['Authorization'] = `Bearer ${token}`;
     }
     if (sameOrigin) {
+      header['X-MoviePilot-Locale'] = this.requestLanguage;
       const cookieStr = this.getCookieHeader();
       if (cookieStr.length > 0) {
         header['Cookie'] = cookieStr;
@@ -833,6 +842,7 @@ export class NativeRcpTransport {
       header['Authorization'] = `Bearer ${token}`;
     }
     if (sameOrigin) {
+      header['X-MoviePilot-Locale'] = this.requestLanguage;
       const cookieStr = this.getCookieHeader();
       if (cookieStr.length > 0) {
         header['Cookie'] = cookieStr;
@@ -898,6 +908,7 @@ export class NativeRcpTransport {
       header['Authorization'] = `Bearer ${token}`;
     }
     if (sameOrigin) {
+      header['X-MoviePilot-Locale'] = this.requestLanguage;
       const cookieStr = this.getCookieHeader();
       if (cookieStr.length > 0) { header['Cookie'] = cookieStr; }
       this.applyCloudflareHeaders(header, url);
@@ -1039,6 +1050,161 @@ export class NativeRcpTransport {
   }
 
   /**
+   * 发起受 `verify_resource_token` 保护的同源资源 Cookie GET SSE 流（如 `/api/v1/search/title/stream`）：
+   * - 仅对同源目标附带资源 Cookie、`X-MoviePilot-Locale` 与 Cloudflare 头，不外泄主 Bearer Token；
+   * - 实时解析 UTF-8 分块与 `text/event-stream` MIME 校验；
+   * - 遇到 HTTP 401 时抛出 `SSE_RESOURCE_UNAUTHORIZED` 交由上层单次续签资源 Cookie 重试，不强制登出主会话。
+   */
+  startResourceSseGet(
+    url: string,
+    token: string,
+    extraHeaders: Record<string, string>,
+    onEvent: (ev: SseEventChunk) => void
+  ): NativeSsePostRequest {
+    const session = this.captureSession(token);
+    const client = http.createHttp();
+    const requestID = this.nextSsePostID++;
+    const header: Record<string, string> = {};
+    header['Accept'] = 'text/event-stream';
+    header['Cache-Control'] = 'no-store';
+    const sameOrigin = this.isSameOriginUrl(url);
+    if (sameOrigin) {
+      header['X-MoviePilot-Locale'] = this.requestLanguage;
+      const cookieStr = this.getCookieHeader();
+      if (cookieStr.length > 0) { header['Cookie'] = cookieStr; }
+      this.applyCloudflareHeaders(header, url);
+    }
+    const keys = Object.keys(extraHeaders);
+    for (let i = 0; i < keys.length; i++) { header[keys[i]] = extraHeaders[keys[i]]; }
+    const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+    const parser = new NativeSseParser(4 * 1024 * 1024);
+    let disposed = false;
+    let headerSeen = false;
+    let isSse = false;
+    let receivedBytes = 0;
+    let preheaderDecoded = '';
+    let resolveCompletion: (code: number) => void = (_code: number) => {};
+    let rejectCompletion: (error: Error) => void = (_error: Error) => {};
+    const completion = new Promise<number>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+    completion.catch(() => {});
+
+    const settle = (code: number, error: Error | null): void => {
+      if (disposed) { return; }
+      disposed = true;
+      preheaderDecoded = '';
+      this.activeSsePosts.delete(requestID);
+      try { client.off('headersReceive'); } catch { /* 其他监听仍须分别释放。 */ }
+      try { client.off('dataReceive'); } catch { /* 网络栈可已自动结束。 */ }
+      try { client.destroy(); } catch { /* 终态仍须完成，不能再次销毁。 */ }
+      if (error) { rejectCompletion(error); } else { resolveCompletion(code); }
+    };
+    const revoke = (): void => { settle(0, null); };
+    const cancel = (): void => { settle(0, new Error('SSE_CANCELLED')); };
+    this.activeSsePosts.set(requestID, revoke);
+
+    const deliver = (frames: NativeSseFrame[]): void => {
+      for (let i = 0; i < frames.length; i++) {
+        if (disposed || !this.isCurrentSession(session)) { return; }
+        const frame = frames[i];
+        onEvent({
+          event: frame.event,
+          data: frame.data,
+          id: frame.id,
+          isDone: frame.isDone
+        });
+      }
+    };
+    const consume = (text: string): void => {
+      if (!headerSeen) {
+        preheaderDecoded += text;
+        return;
+      }
+      if (isSse) { deliver(parser.push(text)); }
+    };
+
+    client.on('headersReceive', (headers: Object) => {
+      if (disposed || !this.isCurrentSession(session)) { return; }
+      try {
+        this.captureSetCookies(session, url, headers);
+        const mime = NativeRcpTransport.sseHeader(headers, 'content-type').split(';')[0].trim().toLowerCase();
+        isSse = mime === 'text/event-stream';
+        headerSeen = true;
+      } catch {
+        settle(0, new Error('SSE_HEADERS_INVALID'));
+        return;
+      }
+      const pending = preheaderDecoded;
+      preheaderDecoded = '';
+      if (isSse && pending.length > 0) {
+        try {
+          deliver(parser.push(pending));
+        } catch {
+          settle(0, new Error('SSE_EVENT_INVALID'));
+        }
+      }
+    });
+    client.on('dataReceive', (buffer: ArrayBuffer) => {
+      if (disposed || !this.isCurrentSession(session)) { return; }
+      try {
+        receivedBytes += buffer.byteLength;
+        if (receivedBytes > 24 * 1024 * 1024) {
+          settle(0, new Error('SSE_RESPONSE_TOO_LARGE'));
+          return;
+        }
+        consume(decoder.decodeToString(new Uint8Array(buffer), { stream: true }));
+      } catch {
+        settle(0, new Error('SSE_EVENT_INVALID'));
+      }
+    });
+
+    const options: http.HttpRequestOptions = {
+      method: http.RequestMethod.GET,
+      header: header,
+      connectTimeout: 20000,
+      readTimeout: 180000,
+      usingCache: false
+    };
+    if (this.allowSelfSigned) { options.remoteValidation = 'skip'; }
+    try {
+      client.requestInStream(url, options).then((code: number) => {
+        if (disposed) { return; }
+        if (!this.isCurrentSession(session)) { revoke(); return; }
+        try {
+          const tail = decoder.decodeToString(new Uint8Array(0), { stream: false });
+          if (code === 401) {
+            settle(0, new Error('SSE_RESOURCE_UNAUTHORIZED'));
+            return;
+          }
+          if (code < 200 || code >= 300) {
+            settle(0, new Error(`SSE_HTTP_${code}`));
+            return;
+          }
+          if (!isSse) {
+            settle(0, new Error('SSE_CONTENT_TYPE_INVALID'));
+            return;
+          }
+          deliver(parser.push(tail));
+          if (disposed) { return; }
+          deliver(parser.finish());
+          if (!disposed) { settle(code, null); }
+        } catch {
+          settle(0, new Error('SSE_EVENT_INVALID'));
+        }
+      }).catch(() => {
+        if (disposed) { return; }
+        if (!this.isCurrentSession(session)) { revoke(); return; }
+        settle(0, new Error('SSE_NETWORK_ERROR'));
+      });
+    } catch {
+      settle(0, new Error('SSE_NETWORK_ERROR'));
+    }
+    return { completion: completion, cancel: cancel };
+  }
+
+  /**
    * 发起真实 SSE 流式 GET 请求并返回取消函数，用于 `/system/progress/{type}` 进度订阅。
    */
   startSseGet(
@@ -1056,6 +1222,7 @@ export class NativeRcpTransport {
       header['Authorization'] = `Bearer ${token}`;
     }
     if (sameOrigin) {
+      header['X-MoviePilot-Locale'] = this.requestLanguage;
       const cookieStr = this.getCookieHeader();
       if (cookieStr.length > 0) {
         header['Cookie'] = cookieStr;

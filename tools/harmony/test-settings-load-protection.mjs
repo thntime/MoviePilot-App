@@ -34,7 +34,7 @@ vm.runInNewContext(compile(fs.readFileSync(path.join(root,
   'harmony/commons/core_rust_bridge/src/main/ets/api/UserFormOptions.ets'), 'utf8')), { exports: userOptions })
 
 const systemTypes = {}
-for (const name of ['SystemField', 'SystemForm', 'SystemPolicy', 'ScrapingField', 'ScrapingForm', 'ScrapingPolicy', 'DirectoryPolicy']) {
+for (const name of ['SystemField', 'SystemForm', 'SystemPolicy', 'ScrapingField', 'ScrapingForm', 'ScrapingPolicy']) {
   const source = fs.readFileSync(path.join(root, 'harmony/commons/core_rust_bridge/src/main/ets/api', name + '.ets'), 'utf8')
   vm.runInNewContext(compile(source), { exports: systemTypes, require: () => systemTypes })
 }
@@ -42,7 +42,7 @@ for (const name of ['SystemField', 'SystemForm', 'SystemPolicy', 'ScrapingField'
 /** 提供合成传输回执，读取/解析/写入保护执行真实仓库实现。 */
 function repository() {
   const exports = {}
-  vm.runInNewContext(compiledRepo, { exports, require: module => module === '@kit.ArkTS' ? { JSON: { parse: JSON.parse, stringify: JSON.stringify, BigIntMode: { PARSE_AS_BIGINT: 1 } } } : module === './UserFormOptions' ? userOptions : ['./SystemPolicy', './ScrapingPolicy', './DirectoryPolicy'].includes(module) ? systemTypes : {} })
+  vm.runInNewContext(compiledRepo, { exports, require: module => module === '@kit.ArkTS' ? { JSON: { parse: JSON.parse, stringify: JSON.stringify, BigIntMode: { PARSE_AS_BIGINT: 1 } } } : module === './UserFormOptions' ? userOptions : ['./SystemPolicy', './ScrapingPolicy'].includes(module) ? systemTypes : {} })
   const repo = Object.create(exports.MoviePilotRepository.prototype)
   repo.resolveImageUrl = value => value ?? ''
   const values = {
@@ -79,21 +79,24 @@ function method(name) {
 const pageMethods = ['userEditorOriginal', 'userEditorOriginalSettings', 'userEditorOriginalFeature', 'userEditorProfileFields',
   'openUserEditor', 'canSubmitUserForm', 'saveUserForm', 'setUserFeatures', 'visibleUserFeatures', 'selectUserCategory',
   'userCategoryEnabled', 'setUserCategory', 'openSubscribeSearchSettings', 'selectedRuleGroups', 'toggleRuleGroup', 'subscriptionEnvironment', 'subscriptionValues', 'pendingSubscriptionKeys', 'saveSubscribeSearchSettings',
-  'openMediaSourcesSettings', 'saveMediaSourcesSettings', 'openDirectoryOptions', 'closeDirectoryOptions', 'editOption', 'optionsChanged',
-  'directoryTemplates', 'directorySources', 'saveDirectoryOptions', 'loadScrapingSettings', 'closeScrapingSheet', 'scrapingRows', 'scrapingGroups',
+  'openMediaSourcesSettings', 'saveMediaSourcesSettings', 'loadScrapingSettings', 'closeScrapingSheet', 'scrapingRows', 'scrapingGroups',
   'setScrapingValue', 'scrapingChanged', 'saveScrapingSettings',
-  'openSystemEnvSheet', 'setSystemValue', 'systemRows', 'systemGroups', 'systemChanged', 'closeSystemEnvSheet', 'saveSystemEnvSettings', 'openDefaultSubscribeRuleEditor',
+  'openSystemEnvSheet', 'openAssistantSettingsSheet', 'openScopedSystemEnvSheet', 'isSystemGroupInScope',
+  'setSystemValue', 'systemRows', 'systemGroups', 'systemChanged', 'closeSystemEnvSheet', 'saveSystemEnvSettings', 'openDefaultSubscribeRuleEditor',
   'openDanmakuAdminSheet', 'applyDanmakuConfigToForm', 'buildDanmakuConfigPayload', 'clearDanmakuCacheNow', 'saveNotifChannel', 'executeDeleteItem']
 const compiledPage = compile(`exports.Page = class { ${pageMethods.map(method).join('\n')} }`)
 
 /** 初始化各分区状态；网络、表单和错误处理均执行生产方法。 */
 function page(repo) {
   const exports = {}
-  vm.runInNewContext(compiledPage, { exports, ...userOptions, ...systemTypes, MoviePilotRepository: { shared: () => repo, allowsMediaSource: () => true } })
+  vm.runInNewContext(compiledPage, {
+    exports, ...userOptions, ...systemTypes,
+    MoviePilotRepository: { shared: () => repo, allowsMediaSource: () => true },
+    HarmonyAgentPetManager: { shared: () => ({ refresh: async () => {} }) },
+  })
   return Object.assign(new exports.Page(), {
     userEditorRevision: 0, userName: "admin", musicEnabled: true, resourceSearchEnable: true, subRulesLoadSeq: 0, savingSubSearch: false, loadingSubRules: false, subRulesLoaded: false,
     mediaSourcesLoadSeq: 0, savingMediaSources: false, loadingMediaSources: false, mediaSourcesLoaded: false,
-    optionSequence: 0, optionBusy: false, directoryPolicy: null,
     scrapingLoadSeq: 0, scrapingLoading: false, scrapingPolicy: null, scrapingSaving: false, showDirectoriesSheet: true,
     sysEnvLoadSeq: 0, sysEnvLoading: false, sysEnvLoaded: false, sysEnvSaving: false,
     dmLoadSeq: 0, dmLoaded: false, dmLoading: false, dmBusy: false, defaultRuleLoadSeq: 0,
@@ -138,6 +141,67 @@ test('订阅规则只接受明确成功封套，成功读取才允许保持已�
     repo.get = async segments => ({ status: 200, body: JSON.stringify({ success, data:
       segments[0] === 'rule' ? { rule_groups: [{ name: '4K' }] } : { value: [] } }) })
     assert.equal(await repo.fetchSubscribeRuleSettings(), null)
+  }
+})
+
+/** 用共享序列驱动当前设置面板与仓库，记录服务端实际收到的字段。 */
+test('共享设置合同覆盖未知读取与部分保存后只重试失败字段', async () => {
+  const file = path.join(root, 'shared/fixtures/contracts/settings-outcomes.json')
+  const fixture = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(fixture.contractVersion, 1)
+  const explicitNull = fixture.cases.find(item => item.id === 'settings-explicit-null')
+  assert.equal(explicitNull.valid, true)
+  const unconfigured = repository().repo
+  unconfigured.get = async () => response(explicitNull.instance)
+  assert.equal(await unconfigured.fetchSystemSettingString('SubscribeSearchStrategy', 'smart'), 'smart')
+  for (const sequence of fixture.sequences) {
+    const { repo, values, env } = repository()
+    const view = page(repo)
+    const writes = []
+    let batch = {}
+    let outcomes = {}
+    const get = repo.get
+    values.SubscribeSearchStrategy = sequence.initial.baseline?.SubscribeSearchStrategy ?? explicitNull.instance.value
+    if (sequence.initial.baseline) env.SUBSCRIBE_MODE = sequence.initial.baseline.SUBSCRIBE_MODE
+    repo.postJson = async (segments, body) => {
+      const payload = JSON.parse(body)
+      const [key, value] = segments[1] === 'env' ? Object.entries(payload)[0] : [segments[2], payload]
+      assert.equal(typeof outcomes[key], 'boolean')
+      batch[key] = value
+      if (outcomes[key]) {
+        if (segments[1] === 'env') env[key] = value
+        else values[key] = value
+      }
+      return outcomes[key] ? response(null) : { status: 200, body: '{"success":false}' }
+    }
+    if (sequence.initial.loaded) await view.openSubscribeSearchSettings()
+    for (const action of sequence.actions) {
+      if (action.kind === 'readFailure') {
+        repo.get = async segments => {
+          if (segments.at(-1) === 'SubscribeSearchStrategy') throw new Error(action.value.message)
+          return get(segments)
+        }
+        await view.openSubscribeSearchSettings()
+        assert.equal(view.subRulesLoaded, false)
+      } else if (action.kind === 'edit') {
+        if (action.key === 'SubscribeSearchStrategy') view.searchStrategy = action.value
+        else {
+          assert.equal(action.key, 'SUBSCRIBE_MODE')
+          view.subscribeMode = action.value
+        }
+      } else {
+        assert.equal(action.kind, 'save')
+        batch = {}
+        outcomes = action.outcomes ?? {}
+        await view.saveSubscribeSearchSettings()
+        if (Object.keys(batch).length) writes.push(batch)
+      }
+    }
+    assert.deepEqual(writes, sequence.expected.writes, sequence.id)
+    if ('loaded' in sequence.expected) assert.equal(view.subRulesLoaded, sequence.expected.loaded)
+    for (const [key, value] of Object.entries(sequence.expected.baseline ?? {})) {
+      assert.equal(JSON.parse(view.subscribeBaseline[key]), value)
+    }
   }
 })
 
@@ -308,71 +372,6 @@ test('媒体源全部成功才完成，读取失败与保存异常均保留草�
   assert.equal(view.showMediaSourcesSheet, false)
 })
 
-test('整理选项按实例恢复默认模板，部分失败只补写清理开关，隐藏音乐和未修改项不提交', async () => {
-  const { repo, env, values, writes } = repository()
-  const view = page(repo)
-  view.musicEnabled = false
-  const get = repo.get
-  Object.assign(env, { SCRAP_SOURCE: 'legacy', MOVIE_RENAME_FORMAT: 'old', TV_RENAME_FORMAT: 'tv', MUSIC_RENAME_FORMAT: 'music' })
-  repo.get = async parts => parts[2] === 'describe'
-    ? response({ setting_key: parts[3], definition: { default: '{{title}}' } }) : get(parts)
-  repo.fetchMediaSearchSources = async () => [{ id: 'douban', displayName: '豆瓣', mediaTypes: ['电影'] }]
-  repo.postJson = async (parts, text) => {
-    const key = parts.at(-1)
-    const data = JSON.parse(text)
-    writes.push({ key, data })
-    if (key === 'env') Object.assign(env, data, { MOVIE_RENAME_FORMAT: '{{title}}' })
-    else if (writes.length === 2) return { status: 403, body: '{}' }
-    else values[key] = data
-    return response(null)
-  }
-  await view.openDirectoryOptions()
-  assert.equal(view.showDirectoriesSheet, false)
-  assert.equal(view.optionsChanged(), false)
-  assert.deepEqual(Array.from(view.directoryTemplates()), ['MOVIE_RENAME_FORMAT', 'TV_RENAME_FORMAT'])
-  assert.deepEqual(Array.from(view.directorySources()), ['douban'])
-  assert.equal(view.optionDraft.MountedLocalDiskDeleteEmptyDirs, 'true')
-  view.editOption('SCRAP_SOURCE', 'douban')
-  view.editOption('MOVIE_RENAME_FORMAT', '')
-  view.editOption('MountedLocalDiskDeleteEmptyDirs', 'false')
-  await view.saveDirectoryOptions()
-  assert.deepEqual(writes[0], { key: 'env', data: { MOVIE_RENAME_FORMAT: null, SCRAP_SOURCE: 'douban' } })
-  assert.equal(view.optionsChanged(), true)
-  assert.match(view.optionNotice, /失败/)
-  await view.saveDirectoryOptions()
-  assert.deepEqual(writes.slice(1), Array(2).fill({ key: 'MountedLocalDiskDeleteEmptyDirs', data: false }))
-  assert.equal(view.optionsChanged(), false)
-  assert.equal(view.optionDraft.MOVIE_RENAME_FORMAT, '{{title}}')
-  assert.equal(view.optionDraft.MountedLocalDiskDeleteEmptyDirs, 'false')
-  assert.match(view.optionNotice, /已保存/)
-})
-
-test('整理选项拒绝错误开关、模板冲突和换号，关闭后迟到的读取不恢复草稿', async () => {
-  const { repo, env, values, writes } = repository()
-  const view = page(repo)
-  repo.fetchMediaSearchSources = async () => []
-  env.TV_RENAME_FORMAT = 'old'
-  values.MountedLocalDiskDeleteEmptyDirs = 1
-  await view.openDirectoryOptions()
-  assert.equal(view.directoryPolicy, null)
-  values.MountedLocalDiskDeleteEmptyDirs = false
-  await view.openDirectoryOptions()
-  view.editOption('TV_RENAME_FORMAT', 'edited')
-  env.TV_RENAME_FORMAT = 'concurrent'
-  await view.saveDirectoryOptions()
-  assert.equal(writes.length, 0)
-  assert.equal(view.optionDraft.TV_RENAME_FORMAT, 'edited')
-  env.TV_RENAME_FORMAT = 'old'
-  repo.nativePasskeySessionGeneration++
-  await view.saveDirectoryOptions()
-  assert.equal(writes.length, 0)
-  const reading = view.openDirectoryOptions()
-  view.closeDirectoryOptions()
-  await reading
-  assert.equal(view.directoryPolicy, null)
-  assert.equal(view.showDirectoryOptions, false)
-})
-
 test('刮削读取失败不写，旧布尔值和覆盖别名正确展示，失败保留草稿，回读确认后禁止重复保存', async () => {
   const { repo, writes, values } = repository()
   const view = page(repo)
@@ -475,6 +474,46 @@ test('高级设置未知不可写，成功快照仅保存修改字段，不把�
     repo.get = async () => response(data)
     await assert.rejects(() => repo.fetchSystemEnv())
   }
+})
+
+test('智能助手设置独立读写模型组，非管理员仅在允许悬浮入口时打开', async () => {
+  const { repo, writes, env } = repository()
+  Object.assign(env, { AI_AGENT_ENABLE: true, LLM_MODEL: 'synthetic' })
+  const send = repo.postJson
+  repo.postJson = async (segments, body) => {
+    Object.assign(env, JSON.parse(body))
+    return send(segments, body)
+  }
+  const view = page(repo)
+  await view.openSystemEnvSheet()
+  assert.equal(view.systemRows('智能助手').length, 0)
+  assert.equal(view.systemRows('模型与音频').length, 0)
+  view.setSystemValue('LLM_MODEL', 'outside-scope')
+  assert.equal(view.sysDraft.LLM_MODEL, 'synthetic')
+  view.closeSystemEnvSheet()
+
+  await view.openAssistantSettingsSheet()
+  assert.deepEqual(Array.from(view.systemGroups()), ['智能助手', '模型与音频'])
+  view.setSystemValue('LLM_MODEL', 'updated-model')
+  view.setSystemValue('DEBUG', 'true')
+  await view.saveSystemEnvSettings()
+  assert.deepEqual(writes, [{ key: 'env', value: { LLM_MODEL: 'updated-model' } }])
+
+  repo.isSuperuser = false
+  let reads = 0
+  const get = repo.get
+  repo.get = async segments => {
+    reads++
+    return get(segments)
+  }
+  await view.openAssistantSettingsSheet()
+  assert.equal(view.showSystemEnvSheet, false)
+  view.agentFloatingAvailable = true
+  await view.openAssistantSettingsSheet()
+  assert.equal(view.showSystemEnvSheet, true)
+  assert.equal(view.sysEnvLoaded, false)
+  assert.equal(view.sysPolicy, null)
+  assert.equal(reads, 0)
 })
 
 test('默认规则读取失败不创建编辑器；成功规则的未知字段保存时保留', async () => {
@@ -828,7 +867,7 @@ test('快捷订阅由服务端继承默认规则，仅打开对应 ID 的有效�
 /** 执行订阅页真实选择、详情读取与退出方法，菜单和网络使用可控制的替身。 */
 function subscriptionPage(repo) {
   const source = fs.readFileSync(path.join(root, 'harmony/features/subscribe/src/main/ets/SubscribePages.ets'), 'utf8')
-  const methods = ['chooseDefaultRule', 'onRulePermissionChanged', 'openEditor', 'finishEditing', 'aboutToDisappear'].map(name => {
+  const methods = ['chooseDefaultRule', 'onRulePermissionChanged', 'openEditor', 'finishEditing', 'aboutToDisappear', 'invalidatePopularPage'].map(name => {
     const start = source.search(new RegExp('^  (?:private )?(?:async )?' + name + '\\(', 'm'))
     assert.ok(start >= 0)
     return source.slice(start, source.indexOf('\n  }', start) + 4)
@@ -837,7 +876,7 @@ function subscriptionPage(repo) {
   vm.runInNewContext(compile('exports.Page = class { ' + methods.join('\n') + ' }'), {
     exports, MoviePilotRepository: { shared: () => repo, allowsMediaType: () => true },
   })
-  const page = Object.assign(new exports.Page(), { editorRequest: 0, canAdmin: true, musicEnabled: true, showEditor: false,
+  const page = Object.assign(new exports.Page(), { editorRequest: 0, popularGeneration: 0, canAdmin: true, musicEnabled: true, showEditor: false,
     getUIContext: () => ({ getPromptAction: () => ({ showActionMenu: async options => {
       page.choices = Array.from(options.buttons, button => button.text)
       return { index: 2 }
@@ -1055,4 +1094,11 @@ test('高级设置保留未知模块，兼容旧更新开关并在部分成功�
   assert.equal(view.sysEnvLoaded, false)
   repo.isSuperuser = false
   await assert.rejects(() => repo.readSystemPolicy(repo.settingsSessionGeneration()))
+})
+
+test('高级设置位于基础配置分组底部，且枚举与非长文本字段统一右对齐布局', () => {
+  assert.match(pageSource, /title:\s*this\.settingsText\('播放偏好'\)[\s\S]*?if \(this\.isSuperuser\)\s*\{[\s\S]*?title:\s*this\.settingsText\('高级设置'\)[\s\S]*?通知与个性化/)
+  assert.match(pageSource, /isSystemMultilineField\(row\)/)
+  assert.match(pageSource, /HarmonyFormValueRow\(\{[\s\S]*?value:\s*this\.systemOptionLabel\(row\),[\s\S]*?isPicker:\s*true[\s\S]*?bindMenu\(this\.systemOptionMenuBuilder\(row\)\)/)
+  assert.match(pageSource, /HarmonyFormMultilineRow\(\{[\s\S]*?label:\s*row\.title/)
 })

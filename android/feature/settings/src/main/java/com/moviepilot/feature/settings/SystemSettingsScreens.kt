@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -53,7 +54,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -70,14 +70,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.moviepilot.designsystem.rememberMoviePilotStrings
 import com.moviepilot.designsystem.AdaptiveDeviceLayout
 import com.moviepilot.designsystem.CinematicPanel
 import com.moviepilot.designsystem.ExpressiveHeaderActionButton
 import com.moviepilot.designsystem.ExpressiveTintedScaffold
+import com.moviepilot.designsystem.LocalAppearanceStore
 import com.moviepilot.designsystem.LocalBottomOverlayInset
 import com.moviepilot.designsystem.LocalMoviePilotColors
 import com.moviepilot.designsystem.LocalSnackbarHostState
@@ -92,6 +95,7 @@ import com.moviepilot.designsystem.NativeFormMultilineRow
 import com.moviepilot.designsystem.NativeFormToggleRow
 import com.moviepilot.designsystem.NativeGlassSheet
 import com.moviepilot.feature.subscribe.SubscribeEditorSheet
+import com.moviepilot.pluginhost.runtime.AndroidAgentPetManager
 import com.moviepilot.designsystem.NativeNetworkEntityLogo
 import com.moviepilot.designsystem.NativeSkeletonBlock
 import com.moviepilot.designsystem.PlaybackPreferencesStore
@@ -106,8 +110,8 @@ import com.moviepilot.rustbridge.DirectoryCategory
 import com.moviepilot.rustbridge.DirectoryConfigDto
 import com.moviepilot.rustbridge.MediaServerAccountBindingDto
 import com.moviepilot.rustbridge.MoviePilotRepository
-import com.moviepilot.rustbridge.DirectoryPolicy
 import com.moviepilot.rustbridge.ScrapingForm
+import com.moviepilot.rustbridge.ScrapingPolicy
 import com.moviepilot.rustbridge.SystemPolicy
 import com.moviepilot.rustbridge.DownloaderSettings
 import com.moviepilot.rustbridge.DownloaderMapping
@@ -484,78 +488,194 @@ private fun UserGroupSection(
     }
 }
 
-/** 高级配置按所属实例隔离，切换账号或离开页面立即丢弃含私密字段的草稿。 */
+/** 收口到「智能助手」设置页的服务端配置分组。 */
+private val ASSISTANT_SYSTEM_GROUPS = setOf("智能助手", "模型与音频")
+
+/** 高级设置中需要多行输入区的长文本参数键，其余单行参数统一右对齐放置在行尾。 */
+private val SYSTEM_MULTILINE_FIELD_KEYS = setOf(
+    "DOH_RESOLVERS",
+    "DOH_DOMAINS",
+    "AI_RECOMMEND_USER_PREFERENCE",
+    "LLM_USER_AGENT",
+    "LOG_FILE_FORMAT",
+    "PLUGIN_LOCAL_REPO_PATHS",
+)
+
+/** 高级配置按所属实例隔离，切换账号或离开页面立即丢弃含私密字段的草稿；智能助手与模型音频配置统一收口于「智能助手」设置页。 */
 @Composable
 fun SystemSettingsScreen(repository: MoviePilotRepository, onBack: () -> Unit) {
+    SystemEnvSettingsScaffold(
+        repository = repository,
+        title = "高级系统设置",
+        isAdmin = true,
+        assistantOnly = false,
+        canShowFloatingAssistant = false,
+        onBack = onBack,
+    )
+}
+
+/** 原生智能助手设置页：整合客户端悬浮智能助手开关与服务端智能助手、模型及音频参数。 */
+@Composable
+fun AssistantSettingsScreen(
+    repository: MoviePilotRepository,
+    isAdmin: Boolean,
+    canShowFloatingAssistant: Boolean,
+    onBack: () -> Unit,
+) {
+    SystemEnvSettingsScaffold(
+        repository = repository,
+        title = "智能助手",
+        isAdmin = isAdmin,
+        assistantOnly = true,
+        canShowFloatingAssistant = canShowFloatingAssistant,
+        onBack = onBack,
+    )
+}
+
+/** 共享系统环境变量设置脚手架，按作用域分别承载高级系统设置与智能助手设置。 */
+@Composable
+private fun SystemEnvSettingsScaffold(
+    repository: MoviePilotRepository,
+    title: String,
+    isAdmin: Boolean,
+    assistantOnly: Boolean,
+    canShowFloatingAssistant: Boolean,
+    onBack: () -> Unit,
+) {
     val owner by repository.globalSearchSession.collectAsState()
     val search by repository.resourceSearchEnabled.collectAsState()
     val colors = LocalMoviePilotColors.current
+    val appearance = LocalAppearanceStore.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val bottom = LocalBottomOverlayInset.current
     val scope = rememberCoroutineScope()
-    var policy by remember(owner) { mutableStateOf<SystemPolicy?>(null) }
-    var draft by remember(owner) { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var notice by remember(owner) { mutableStateOf("") }
-    var saving by remember(owner) { mutableStateOf(false) }
-    var loading by remember(owner) { mutableStateOf(true) }
-    var attempt by remember(owner) { mutableStateOf(0) }
-    LaunchedEffect(owner, attempt) {
+    var policy by remember(owner, assistantOnly) { mutableStateOf<SystemPolicy?>(null) }
+    var draft by remember(owner, assistantOnly) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var notice by remember(owner, assistantOnly) { mutableStateOf("") }
+    var saving by remember(owner, assistantOnly) { mutableStateOf(false) }
+    var loading by remember(owner, assistantOnly) { mutableStateOf(isAdmin) }
+    var attempt by remember(owner, assistantOnly) { mutableStateOf(0) }
+    LaunchedEffect(owner, attempt, isAdmin, assistantOnly) {
+        if (!isAdmin) {
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         notice = ""
         repository.readSystemPolicy(owner).fold(
             onSuccess = { policy = it; draft = it.initial },
-            onFailure = { notice = "无法读取高级设置，请重试" },
+            onFailure = { notice = if (assistantOnly) "无法读取智能助手设置，请重试" else "无法读取高级设置，请重试" },
         )
         loading = false
     }
     val snapshot = policy
-    val visible = snapshot?.fields.orEmpty().filter { it.visible(draft, search) }
-    val changed = snapshot != null && visible.any { draft[it.key] != snapshot.initial[it.key] }
+    val visible = snapshot?.fields.orEmpty().filter { field ->
+        val matchesScope = if (assistantOnly) {
+            field.group in ASSISTANT_SYSTEM_GROUPS
+        } else {
+            field.group !in ASSISTANT_SYSTEM_GROUPS
+        }
+        matchesScope && field.visible(draft, search)
+    }
+    val changed = isAdmin && snapshot != null && visible.any { draft[it.key] != snapshot.initial[it.key] }
     ExpressiveTintedScaffold(
-        title = "高级系统设置",
-        subtitle = listOfNotNull(draft["VERSION"], draft["DB_TYPE"], draft["TZ"]).joinToString(" · "),
+        title = title,
         onBack = onBack,
         actions = {
-            Surface(onClick = {
-                if (snapshot != null && changed && !saving) {
-                    saving = true
-                    scope.launch {
-                        try {
-                            repository.saveSystemPolicy(snapshot, draft).fold(
-                                onSuccess = { policy = it; draft = it.initial; notice = "系统设置已保存" },
-                                onFailure = { notice = "未能保存全部设置，请检查输入和服务端变化后重试" },
-                            )
-                        } finally { saving = false }
+            if (isAdmin) {
+                Surface(onClick = {
+                    if (snapshot != null && changed && !saving) {
+                        saving = true
+                        scope.launch {
+                            try {
+                                repository.saveSystemPolicy(snapshot, draft).fold(
+                                    onSuccess = {
+                                        policy = it
+                                        draft = it.initial
+                                        notice = if (assistantOnly) "智能助手设置已保存" else "系统设置已保存"
+                                        if (assistantOnly) {
+                                            AndroidAgentPetManager.refresh(repository)
+                                        }
+                                    },
+                                    onFailure = { notice = "未能保存全部设置，请检查输入和服务端变化后重试" },
+                                )
+                            } finally { saving = false }
+                        }
                     }
+                }, enabled = changed && !saving, shape = CircleShape, color = colors.accent, contentColor = colors.primaryButtonFg) {
+                    Text(if (saving) "保存中" else "保存", modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp))
                 }
-            }, enabled = changed && !saving, shape = CircleShape, color = colors.accent, contentColor = colors.primaryButtonFg) {
-                Text(if (saving) "保存中" else "保存", modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp))
             }
         },
     ) {
         Column(Modifier.fillMaxSize()) {
             if (notice.isNotEmpty()) Text(notice, color = colors.textPrimary, modifier = Modifier.padding(horizontal = margin))
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            else if (snapshot == null) TextButton(onClick = { attempt++ }) { Text("重试") }
-            else LazyColumn(
+            if (isAdmin && loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            LazyColumn(
                 contentPadding = PaddingValues(start = margin, end = margin, top = 10.dp, bottom = bottom + 24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                visible.groupBy { it.group }.forEach { (name, fields) ->
-                    item(key = name) {
-                        NativeFormSection(title = name) {
-                            fields.forEachIndexed { index, field ->
-                                androidx.compose.runtime.key(field.key) {
-                                    if (index > 0) NativeFormDivider()
-                                    val value = draft.getValue(field.key)
-                                    val edit: (String) -> Unit = { draft = draft + (field.key to it); notice = "" }
-                                    when {
-                                        field.kind == "toggle" -> NativeFormToggleRow(field.title, value == "true",
-                                            { edit(it.toString()) }, enabled = !saving)
-                                        field.options.isNotEmpty() -> SubscriptionChoice(field.title, value, field.options,
-                                            !saving, onChoose = edit)
-                                        else -> NativeFormInputRow(field.title, value, edit, enabled = !saving,
-                                            isPassword = field.kind == "secret")
+                if (assistantOnly && canShowFloatingAssistant) {
+                    item(key = "assistant-floating-entry") {
+                        NativeFormSection(title = "悬浮入口") {
+                            NativeFormToggleRow(
+                                label = "悬浮智能助手",
+                                checked = appearance.showAgentMascot,
+                                onCheckedChange = { enabled ->
+                                    if (AndroidAgentPetManager.canShowFloatingAssistant) {
+                                        appearance.updateShowAgentMascot(enabled)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                } else if (assistantOnly && !isAdmin) {
+                    item(key = "assistant-floating-unavailable") {
+                        NativeFormSection {
+                            Text(
+                                "服务端当前未开启悬浮智能助手入口。",
+                                color = colors.textSecondary,
+                                fontSize = 13.5.sp,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            )
+                        }
+                    }
+                }
+                if (isAdmin && !loading && snapshot == null) {
+                    item(key = "system-settings-retry") {
+                        TextButton(onClick = { attempt++ }) { Text("重试") }
+                    }
+                }
+                if (isAdmin && snapshot != null) {
+                    visible.groupBy { it.group }.forEach { (name, fields) ->
+                        item(key = name) {
+                            NativeFormSection(title = name) {
+                                fields.forEachIndexed { index, field ->
+                                    androidx.compose.runtime.key(field.key) {
+                                        if (index > 0) NativeFormDivider()
+                                        val value = draft.getValue(field.key)
+                                        val edit: (String) -> Unit = { draft = draft + (field.key to it); notice = "" }
+                                        when {
+                                            field.kind == "toggle" -> NativeFormToggleRow(field.title, value == "true",
+                                                { edit(it.toString()) }, enabled = !saving)
+                                            field.options.isNotEmpty() -> SubscriptionChoice(field.title, value, field.options,
+                                                !saving, onChoose = edit)
+                                            field.kind == "list" || field.key in SYSTEM_MULTILINE_FIELD_KEYS ->
+                                                NativeFormMultilineRow(field.title, value, edit, placeholder = "未设置", enabled = !saving)
+                                            else -> NativeFormInputRow(
+                                                field.title,
+                                                value,
+                                                edit,
+                                                placeholder = "未设置",
+                                                enabled = !saving,
+                                                isPassword = field.kind == "secret",
+                                                keyboardOptions = when (field.kind) {
+                                                    "integer" -> KeyboardOptions(keyboardType = KeyboardType.Number)
+                                                    "decimal" -> KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                                                    else -> KeyboardOptions.Default
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1783,37 +1903,33 @@ private fun formatStorageLabel(type: String, storages: List<StorageConfigDto> = 
     else -> type
 }
 
-/** 整理选项和刮削策略共用加载、重试与固定操作栏，账号切换时销毁草稿。 */
+/** 按媒体类型分组编辑刮削策略，账号切换时销毁草稿。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun <T : Any> DirectorySettingsSheet(
-    title: String, owner: Any, close: () -> Unit,
-    load: suspend () -> Result<T>, save: suspend (T, Map<String, String>) -> Result<T>,
-    initial: (T) -> Map<String, String>, visible: (String) -> Boolean,
-    form: @Composable (T, Map<String, String>, Boolean, (String, String) -> Unit) -> Unit,
-) {
+private fun ScrapingPolicySheet(repository: MoviePilotRepository, owner: Any, music: Boolean, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     val colors = LocalMoviePilotColors.current
-    var baseline by remember(owner) { mutableStateOf<T?>(null) }
+    val fields = ScrapingForm.fields.filter { it.visible(music) }
+    var baseline by remember(owner) { mutableStateOf<ScrapingPolicy?>(null) }
     var draft by remember(owner) { mutableStateOf<Map<String, String>>(emptyMap()) }
     var notice by remember(owner) { mutableStateOf("") }
     var saving by remember(owner) { mutableStateOf(false) }
     var attempt by remember(owner) { mutableStateOf(0) }
     LaunchedEffect(owner, attempt) {
         notice = ""
-        load().fold(
-            onSuccess = { baseline = it; draft = initial(it) },
-            onFailure = { notice = "读取${title}失败" },
+        repository.readScrapingPolicy(owner).fold(
+            onSuccess = { baseline = it; draft = it.initial },
+            onFailure = { notice = "读取刮削策略失败" },
         )
     }
     val policy = baseline
-    val changed = policy != null && draft.any { (key, value) -> visible(key) && value != initial(policy)[key] }
+    val changed = policy != null && fields.any { draft[it.key] != policy.initial[it.key] }
     NativeGlassSheet(onDismissRequest = { if (!saving) close() }) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = close, enabled = !saving) { Text("关闭") }
                 Spacer(Modifier.weight(1f))
-                Text(title, color = colors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                Text("刮削策略", color = colors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                 Spacer(Modifier.weight(1f))
                 TextButton(enabled = changed && !saving, onClick = {
                     if (policy != null && !saving) {
@@ -1821,8 +1937,8 @@ private fun <T : Any> DirectorySettingsSheet(
                         notice = ""
                         scope.launch {
                             try {
-                                save(policy, draft).fold(
-                                    onSuccess = { baseline = it; draft = initial(it); notice = "${title}已保存" },
+                                repository.saveScrapingPolicy(policy, draft).fold(
+                                    onSuccess = { baseline = it; draft = it.initial; notice = "刮削策略已保存" },
                                     onFailure = { notice = "保存失败，请核对服务端变化后重试" },
                                 )
                             } finally { saving = false }
@@ -1837,56 +1953,17 @@ private fun <T : Any> DirectorySettingsSheet(
             } else {
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    form(policy, draft, !saving) { key, value ->
-                        draft = draft + (key to value)
-                        notice = ""
+                    fields.groupBy { it.group }.forEach { (group, items) ->
+                        NativeFormSection(title = group) {
+                            items.forEachIndexed { index, field ->
+                                if (index > 0) NativeFormDivider()
+                                SubscriptionChoice(field.title, draft[field.key], field.options, !saving) { value ->
+                                    draft = draft + (field.key to value)
+                                    notice = ""
+                                }
+                            }
+                        }
                     }
-                }
-            }
-        }
-    }
-}
-
-/** 按媒体类型分组展示刮削动作，只有歌词支持质量升级。 */
-@Composable
-private fun ScrapingPolicySheet(repository: MoviePilotRepository, owner: Any, music: Boolean, close: () -> Unit) {
-    val fields = ScrapingForm.fields.filter { it.visible(music) }
-    DirectorySettingsSheet("刮削策略", owner, close, { repository.readScrapingPolicy(owner) },
-        repository::saveScrapingPolicy, { it.initial }, { key -> fields.any { it.key == key } },
-    ) { _, draft, enabled, edit ->
-        fields.groupBy { it.group }.forEach { (group, items) ->
-            NativeFormSection(title = group) {
-                items.forEachIndexed { index, field ->
-                    if (index > 0) NativeFormDivider()
-                    SubscriptionChoice(field.title, draft[field.key], field.options, enabled) { edit(field.key, it) }
-                }
-            }
-        }
-    }
-}
-
-/** 目录页只管理整理选项，保留未编辑模板和后端已下线的旧来源。 */
-@Composable
-private fun DirectoryOptionsSheet(repository: MoviePilotRepository, owner: Any, music: Boolean, close: () -> Unit) {
-    DirectorySettingsSheet("整理选项", owner, close, { repository.readDirectoryPolicy(owner) },
-        repository::saveDirectoryPolicy, { it.initial }, { music || it != DirectoryPolicy.MUSIC },
-    ) { policy, draft, enabled, edit ->
-        NativeFormSection(title = "整理与刮削") {
-            if (DirectoryPolicy.SOURCE in draft) {
-                val sources = policy.sources.filterKeys { repository.allowsMediaSource(it) }
-                SubscriptionChoice("刮削来源", draft[DirectoryPolicy.SOURCE], sources, enabled && sources.isNotEmpty()) {
-                    edit(DirectoryPolicy.SOURCE, it)
-                }
-                NativeFormDivider()
-            }
-            NativeFormToggleRow("清理挂载盘空目录", draft[DirectoryPolicy.CLEANUP] == "true",
-                { edit(DirectoryPolicy.CLEANUP, it.toString()) }, enabled = enabled)
-        }
-        DirectoryPolicy.templates.forEach { (key, name) ->
-            if (key in draft && (music || key != DirectoryPolicy.MUSIC)) {
-                NativeFormSection(title = name) {
-                    NativeFormMultilineRow("重命名格式", draft.getValue(key), { edit(key, it) },
-                        placeholder = "保存后使用服务端默认模板", enabled = enabled, monospace = true, minLines = 4, maxLines = 10)
                 }
             }
         }
@@ -1904,16 +1981,6 @@ fun DirectoriesStorageSettingsScreen(
 ) {
     val musicFeatureEnabled by repository.musicEnabled.collectAsState()
     val owner by repository.globalSearchSession.collectAsState()
-    var editingOptions by remember(owner) { mutableStateOf(false) }
-    if (editingOptions) {
-        DirectoryOptionsSheet(repository, owner, musicFeatureEnabled) { editingOptions = false }
-    }
-    var editingClassification by remember(owner) { mutableStateOf(false) }
-    if (editingClassification) {
-        key(owner) {
-            ClassificationSheet(repository, owner, musicFeatureEnabled) { editingClassification = false }
-        }
-    }
     var editingScraping by remember(owner) { mutableStateOf(false) }
     if (editingScraping) {
         ScrapingPolicySheet(repository, owner, musicFeatureEnabled) { editingScraping = false }
@@ -2059,13 +2126,7 @@ fun DirectoriesStorageSettingsScreen(
         ) {
             item(key = "scraping_policy") {
                 CinematicPanel(padding = 0.dp, showsShadow = false) {
-                    Column {
-                        SimpleSettingRow("整理选项", "来源、空目录与重命名") { editingOptions = true }
-                        NativeFormDivider()
-                        SimpleSettingRow("刮削策略", if (musicFeatureEnabled) "元数据、图片和歌词" else "元数据与图片") { editingScraping = true }
-                        NativeFormDivider()
-                        SimpleSettingRow("分类策略", "分类、规则与预览") { editingClassification = true }
-                    }
+                    SimpleSettingRow("刮削策略", if (musicFeatureEnabled) "元数据、图片和歌词" else "元数据与图片") { editingScraping = true }
                 }
             }
             item(key = "dirs_section") {
@@ -2810,7 +2871,7 @@ fun PlaybackPreferencesScreen(
 
     ExpressiveTintedScaffold(
         title = "播放偏好",
-        subtitle = store.summaryText,
+        subtitle = store.summaryText(rememberMoviePilotStrings()),
         onBack = onBack,
     ) {
         LazyColumn(

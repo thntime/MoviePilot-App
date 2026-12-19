@@ -2,25 +2,28 @@ import { promptAction } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
 import { HarmonySubscribeEditorSheet } from './HarmonySubscribeEditorSheet';
+import { HarmonySubscribeCalendar } from './HarmonySubscribeCalendar';
 import { SubscribeAirTimeLine } from './SubscribeAirTimeLine';
 import { SubscribeCardBackdropSpec, SubscribePosterTone } from './SubscribePosterTone';
 import {
   RustCoreBridge,
   MoviePilotRepository,
   MpMediaItem,
+  MpPopularSubscription,
+  MpPopularSubscriptionFilters,
   MpSubscribeItem,
   MpSubscribeShareItem,
   MpSubscribeDownloadFile,
   MpSubscribeLibraryFile,
   MpSubscribeEpisodeFiles,
   MpSubscribeFilesInfo,
-  MpCalendarEpisodeItem,
   MpStorageConfig,
   findStorage,
   MpRemoteImage
 } from '@moviepilot/core_rust_bridge';
 import {
   CinematicPanel,
+  PetCardEdge,
   NativeAdaptiveBadge,
   NativeAdaptivePill,
   NativeBackHeader,
@@ -29,6 +32,7 @@ import {
   HarmonySegmentedSwitch,
   HarmonySheetHeader,
   HarmonyEntityLogo,
+  HarmonyFormSearchBar,
   HarmonyThemeColors,
   HarmonyAppearanceStore,
   HarmonyAdaptiveLayout,
@@ -37,6 +41,7 @@ import {
   HarmonyPosterGridSkeleton,
   HarmonyPosterRowCardGridSkeleton,
   HarmonySubscribeFilesSheetSkeleton,
+  harmonyText,
   mpPrimaryText,
   mpSecondaryText,
   mpMutedText
@@ -53,21 +58,64 @@ function inferPathResolutionTag(rawText: string): string {
   return '';
 }
 
+/** 热门榜单原生菜单使用后端筛选值与可读标题。 */
+interface PopularSubscriptionOption {
+  value: string;
+  label: string;
+}
+
+const POPULAR_SORTS: PopularSubscriptionOption[] = [
+  { value: 'count', label: '热度' }, { value: 'time', label: '最新' }, { value: 'rating', label: '评分' }
+];
+
+const POPULAR_MOVIE_GENRES: PopularSubscriptionOption[] = [
+  { value: '0', label: '全部类型' }, { value: '28', label: '动作' }, { value: '12', label: '冒险' },
+  { value: '16', label: '动画' }, { value: '35', label: '喜剧' }, { value: '80', label: '犯罪' },
+  { value: '99', label: '纪录' }, { value: '18', label: '剧情' }, { value: '10751', label: '家庭' },
+  { value: '14', label: '奇幻' }, { value: '36', label: '历史' }, { value: '27', label: '恐怖' },
+  { value: '10402', label: '音乐' }, { value: '9648', label: '悬疑' }, { value: '10749', label: '爱情' },
+  { value: '878', label: '科幻' }, { value: '10770', label: '电视电影' }, { value: '53', label: '惊悚' },
+  { value: '10752', label: '战争' }, { value: '37', label: '西部' }
+];
+
+const POPULAR_TV_GENRES: PopularSubscriptionOption[] = [
+  { value: '0', label: '全部类型' }, { value: '10759', label: '动作冒险' }, { value: '16', label: '动画' },
+  { value: '35', label: '喜剧' }, { value: '80', label: '犯罪' }, { value: '99', label: '纪录' },
+  { value: '18', label: '剧情' }, { value: '10751', label: '家庭' }, { value: '10762', label: '儿童' },
+  { value: '9648', label: '悬疑' }, { value: '10763', label: '新闻' }, { value: '10764', label: '真人秀' },
+  { value: '10765', label: '科幻奇幻' }, { value: '10766', label: '肥皂剧' }, { value: '10767', label: '脱口秀' },
+  { value: '10768', label: '战争政治' }, { value: '37', label: '西部' }
+];
+
+const POPULAR_RATINGS: PopularSubscriptionOption[] = [
+  { value: '0', label: '不限评分' }, { value: '1', label: '评分 ≥ 1' }, { value: '2', label: '评分 ≥ 2' },
+  { value: '3', label: '评分 ≥ 3' }, { value: '4', label: '评分 ≥ 4' }, { value: '5', label: '评分 ≥ 5' },
+  { value: '6', label: '评分 ≥ 6' }, { value: '7', label: '评分 ≥ 7' }, { value: '8', label: '评分 ≥ 8' },
+  { value: '9', label: '评分 ≥ 9' }, { value: '10', label: '评分 ≥ 10' }
+];
+
+/** 电影和剧集的首个热门榜单都按热度排序并允许全部类型及评分。 */
+function defaultPopularFilters(): MpPopularSubscriptionFilters {
+  return { sort: 'count', genreId: 0, minRating: 0 };
+}
+
 /**
  * 鸿蒙「订阅」中心：
  * - 一级页采用统一大胶囊切换「我的订阅 / 订阅广场 / 追剧日历」，支持二级独立模式直达「追剧日历」或「订阅广场」；
- * - 追剧日历真实消费 `GET /api/v1/subscribe/calendar` 展示剧集排期并支持直达详情；
+ * - 追剧日历按可见周读取排期，可选择日期并直达媒体详情；
  * - 订阅广场支持点击热门海报或分享卡片查看详情，以及「复用订阅」（`POST /api/v1/subscribe/fork`）；
  * - 订阅编辑器全量搭载品牌图标（下载器与真实站点图标）并无损提交。
  */
 @Component
 export struct HarmonySubscriptionsPage {
+  @StorageLink(HarmonyAppearanceStore.KEY_LOCALE) locale: string = 'zh-CN';
   @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_HEIGHT_VP) windowHeightVp: number = 892;
   @StorageProp('mp_subscriptions_refresh_rev') @Watch('onSubscriptionsRefreshRevChanged') subscriptionsRefreshRev: number = 0;
+  @StorageProp(MoviePilotRepository.KEY_DASHBOARD_SESSION) @Watch('onPopularSessionChanged') popularSession: number = -1;
   @StorageProp(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE) resourceSearchEnable: boolean = true;
   @Prop @Watch('onRulePermissionChanged') canAdmin: boolean = false;
   @Prop showBack: boolean = false;
@@ -78,12 +126,33 @@ export struct HarmonySubscriptionsPage {
   @State private squareModeIndex: number = 0; // 0: 热门电影, 1: 热门剧集, 2: 社区分享
   @State private filter: string = '全部';
   @State private loading: boolean = true;
-  @State private loadingSquare: boolean = false;
-  @State private loadingCalendar: boolean = false;
+  @State private popularItems: MpPopularSubscription[] = [];
+  @State private popularMovieFilters: MpPopularSubscriptionFilters = defaultPopularFilters();
+  @State private popularTvFilters: MpPopularSubscriptionFilters = defaultPopularFilters();
+  @State private loadingPopular: boolean = false;
+  @State private loadingMorePopular: boolean = false;
+  @State private refreshingPopular: boolean = false;
+  @State private popularHasMore: boolean = false;
+  @State private failedPopularPage: number = 0;
+  @State private nextPopularPage: number = 2;
+  private repeatedPopularPages: Set<string> = new Set<string>();
+  private popularGeneration: number = 0;
+  private popularGridScroller: Scroller = new Scroller();
+  @State private loadingShares: boolean = false;
+  @State private loadingMoreShares: boolean = false;
+  @State private sharesHaveMore: boolean = false;
+  @State private failedSharePage: number = 0;
+  @State private shareDraft: string = '';
+  private shareLookup: string = '';
+  @State private nextSharePage: number = 2;
+  private repeatedSharePages: Set<string> = new Set<string>();
+  private shareGridScroller: Scroller = new Scroller();
+  private shareGeneration: number = 0;
+  private shareAuth: number = -1;
+  private sharesReady: boolean = false;
+  private static readonly SHARE_PAGE_SIZE: number = 30;
+  @State private calendarRefreshRevision: number = 0;
   @State private items: MpSubscribeItem[] = [];
-  @State private calendarItems: MpCalendarEpisodeItem[] = [];
-  @State private popularMovies: MpMediaItem[] = [];
-  @State private popularTvs: MpMediaItem[] = [];
   @State private shares: MpSubscribeShareItem[] = [];
   @State private forkingShareId: number = -1;
   @State private feedbackMsg: string = '';
@@ -137,10 +206,14 @@ export struct HarmonySubscriptionsPage {
   onPlayServerItem: (itemId: string, server: string, title: string) => void = () => {};
   onPlayStorageFile: (storage: string, filePath: string, title: string) => void = () => {};
 
-  /** 页面销毁后拒绝迟到的规则详情和文件转场。 */
+  /** 页面销毁后拒绝迟到的规则、文件转场与推荐结果。 */
   aboutToDisappear(): void {
     this.editorRequest += 1;
     this.pendingFiles = null;
+    this.invalidatePopularPage();
+    this.shareGeneration += 1;
+    this.loadingShares = false;
+    this.loadingMoreShares = false;
   }
 
   /** 按路由初始化列表或独立的订阅子页面。 */
@@ -151,8 +224,6 @@ export struct HarmonySubscriptionsPage {
       return;
     }
     if (this.initialMode === 'calendar') {
-      this.loadCalendar();
-      this.loadSubscriptions();
       return;
     }
     if (this.initialMode === 'history') {
@@ -180,8 +251,11 @@ export struct HarmonySubscriptionsPage {
     }
   }
 
+  /** 订阅发生变更时刷新当前订阅列表或日历周。 */
   private onSubscriptionsRefreshRevChanged(): void {
-    if (this.initialMode === 'mine') {
+    if (this.initialMode === 'calendar' || this.mainTabIndex === 2) {
+      this.calendarRefreshRevision += 1;
+    } else if (this.initialMode === 'mine') {
       this.loadSubscriptions();
     }
   }
@@ -303,34 +377,193 @@ export struct HarmonySubscriptionsPage {
     try { await this.loadSubscriptions(); } finally { this.refreshing = false; }
   }
 
-  private async loadCalendar(): Promise<void> {
-    this.loadingCalendar = true;
-    try {
-      this.calendarItems = await MoviePilotRepository.shared().fetchSubscribeCalendar();
-    } catch (error) {
-      this.feedbackMsg = (error as Error).message || '加载日历失败，请重试';
+  /** 进入推荐分区后从第一页读取，分享目录保留自己的搜索条件和缓存。 */
+  private loadSquareIfNeeded(): void {
+    const repo = MoviePilotRepository.shared();
+    if (this.squareModeIndex === 2) {
+      this.invalidatePopularPage();
+      if (!this.sharesReady || this.shareAuth !== repo.authLifecycleGeneration()) {
+        this.loadSharePage(true);
+      }
+      return;
     }
-    this.loadingCalendar = false;
+    this.loadPopularPage(true, true);
   }
 
-  private async loadSquareIfNeeded(): Promise<void> {
-    if (this.squareModeIndex === 0 && this.popularMovies.length > 0) { return; }
-    if (this.squareModeIndex === 1 && this.popularTvs.length > 0) { return; }
-    if (this.squareModeIndex === 2 && this.shares.length > 0) { return; }
-    this.loadingSquare = true;
-    const repo = MoviePilotRepository.shared();
-    try {
-      if (this.squareModeIndex === 0) {
-        this.popularMovies = await repo.fetchSubscribePopular('电影');
-      } else if (this.squareModeIndex === 1) {
-        this.popularTvs = await repo.fetchSubscribePopular('电视剧');
-      } else {
-        this.shares = await repo.fetchSubscribeShares();
-      }
-    } catch {
-      // keep existing state
+  /** 登录身份切换时丢弃原列表和筛选条件，迟到的结果由请求代次拦截。 */
+  private onPopularSessionChanged(): void {
+    this.invalidatePopularPage();
+    this.shareGeneration += 1;
+    this.loadingShares = false;
+    this.loadingMoreShares = false;
+    this.shares = [];
+    this.sharesReady = false;
+    this.sharesHaveMore = false;
+    this.failedSharePage = 0;
+    this.popularMovieFilters = defaultPopularFilters();
+    this.popularTvFilters = defaultPopularFilters();
+    if (this.mainTabIndex === 1 && MoviePilotRepository.shared().token.length > 0) {
+      this.loadSquareIfNeeded();
     }
-    this.loadingSquare = false;
+  }
+
+  /** 离开榜单或切换会话时清除上一查询的内容和在途代次。 */
+  private invalidatePopularPage(): void {
+    this.popularGeneration += 1;
+    this.popularItems = [];
+    this.popularHasMore = false;
+    this.failedPopularPage = 0;
+    this.loadingPopular = false;
+    this.loadingMorePopular = false;
+    this.refreshingPopular = false;
+  }
+
+  /** 电影、剧集分区分别保持最近使用的筛选。 */
+  private currentPopularFilters(): MpPopularSubscriptionFilters {
+    return this.squareModeIndex === 0 ? this.popularMovieFilters : this.popularTvFilters;
+  }
+
+  /** 应用所选条件后清空旧内容，从匹配的新榜单第一页读取。 */
+  private changePopularFilter(kind: string, value: string): void {
+    const previous = this.currentPopularFilters();
+    const next: MpPopularSubscriptionFilters = {
+      sort: kind === 'sort' ? value : previous.sort,
+      genreId: kind === 'genre' ? Number(value) : previous.genreId,
+      minRating: kind === 'rating' ? Number(value) : previous.minRating
+    };
+    if (next.sort === previous.sort && next.genreId === previous.genreId && next.minRating === previous.minRating) {
+      return;
+    }
+    if (this.squareModeIndex === 0) {
+      this.popularMovieFilters = next;
+    } else {
+      this.popularTvFilters = next;
+    }
+    this.loadPopularPage(true, true);
+  }
+
+  /** 支持短页与重叠页，失败时保留当前内容并允许重试同一页。 */
+  private async loadPopularPage(first: boolean, reset: boolean = false, retry: boolean = false): Promise<void> {
+    const repo = MoviePilotRepository.shared();
+    const owner = repo.settingsSessionGeneration();
+    const page = first ? 1 : this.nextPopularPage;
+    if (first) {
+      if (reset) { this.invalidatePopularPage(); }
+      this.popularGeneration += 1;
+      this.loadingPopular = true;
+      this.loadingMorePopular = false;
+      this.repeatedPopularPages.clear();
+    } else {
+      if (this.mainTabIndex !== 1 || this.squareModeIndex === 2 || this.loadingPopular || this.loadingMorePopular ||
+        !this.popularHasMore || this.failedPopularPage === 1 || (this.failedPopularPage > 0 && !retry)) {
+        return;
+      }
+      this.loadingMorePopular = true;
+    }
+    const generation = this.popularGeneration;
+    const filters = this.currentPopularFilters();
+    const type = this.squareModeIndex === 0 ? '电影' : '电视剧';
+    this.failedPopularPage = 0;
+    try {
+      const batch = await repo.fetchSubscribePopular(type, page, filters);
+      if (generation !== this.popularGeneration || owner !== repo.settingsSessionGeneration()) { return; }
+      const shown: MpPopularSubscription[] = first ? [] : this.popularItems.slice();
+      const previousCount = shown.length;
+      const known = new Set<string>(shown.map((item: MpPopularSubscription): string => item.key));
+      for (const item of batch.items) {
+        if (!known.has(item.key)) {
+          shown.push(item);
+          known.add(item.key);
+        }
+      }
+      if (first && this.popularItems.length > 0) { this.popularGridScroller.scrollToIndex(0, false); }
+      this.popularItems = shown;
+      this.nextPopularPage = page + 1;
+      this.popularHasMore = batch.hasMore && this.hasNewCommunityPage(
+        this.repeatedPopularPages, batch.items.map((item: MpPopularSubscription): string => item.key),
+        shown.length > previousCount);
+    } catch {
+      if (generation === this.popularGeneration && owner === repo.settingsSessionGeneration()) {
+        this.failedPopularPage = page;
+      }
+    } finally {
+      if (generation === this.popularGeneration && owner === repo.settingsSessionGeneration()) {
+        this.loadingPopular = false;
+        this.loadingMorePopular = false;
+        this.refreshingPopular = false;
+      }
+    }
+  }
+
+  /** 新关键词从第一页读取，续页采用最后一次提交给后端的关键词。 */
+  private async loadSharePage(first: boolean, retry: boolean = false): Promise<void> {
+    const repo = MoviePilotRepository.shared();
+    const owner = repo.authLifecycleGeneration();
+    const page = first ? 1 : this.nextSharePage;
+    if (first) {
+      this.shareGeneration += 1;
+      this.loadingShares = true;
+      this.loadingMoreShares = false;
+      this.repeatedSharePages.clear();
+      if (this.shareAuth >= 0 && owner !== this.shareAuth) { this.shareDraft = ''; }
+      const name = this.shareDraft.trim();
+      if (name !== this.shareLookup || owner !== this.shareAuth) {
+        this.shareLookup = name;
+        this.shareAuth = owner;
+        this.sharesReady = false;
+        this.shares = [];
+        this.sharesHaveMore = false;
+      }
+    } else {
+      if (this.mainTabIndex !== 1 || this.squareModeIndex !== 2 || owner !== this.shareAuth || this.loadingShares ||
+        this.loadingMoreShares || !this.sharesHaveMore || this.failedSharePage === 1 || (this.failedSharePage > 0 && !retry)) {
+        return;
+      }
+      this.loadingMoreShares = true;
+    }
+    const generation = this.shareGeneration;
+    this.failedSharePage = 0;
+    try {
+      const batch = await repo.fetchSubscribeShares(page, HarmonySubscriptionsPage.SHARE_PAGE_SIZE, this.shareLookup);
+      if (generation !== this.shareGeneration || owner !== repo.authLifecycleGeneration()) { return; }
+      const shown: MpSubscribeShareItem[] = first ? [] : this.shares.slice();
+      const previousCount = shown.length;
+      const known = new Set<number>(shown.map((item: MpSubscribeShareItem): number => item.id));
+      for (const item of batch) {
+        if (!known.has(item.id)) {
+          shown.push(item);
+          known.add(item.id);
+        }
+      }
+      if (first && this.shares.length > 0) { this.shareGridScroller.scrollToIndex(0, false); }
+      this.shares = shown;
+      this.sharesReady = true;
+      this.nextSharePage = page + 1;
+      this.sharesHaveMore = batch.length >= HarmonySubscriptionsPage.SHARE_PAGE_SIZE && this.hasNewCommunityPage(
+        this.repeatedSharePages, batch.map((item: MpSubscribeShareItem): string => String(item.id)),
+        shown.length > previousCount);
+    } catch {
+      if (generation === this.shareGeneration && owner === repo.authLifecycleGeneration()) {
+        this.failedSharePage = page;
+      }
+    } finally {
+      if (generation === this.shareGeneration && owner === repo.authLifecycleGeneration()) {
+        this.loadingShares = false;
+        this.loadingMoreShares = false;
+      }
+    }
+  }
+
+  /** 单个重叠页仍可续读，同一批无新增内容再次出现时结束自动请求。 */
+  private hasNewCommunityPage(seen: Set<string>, ids: string[], appended: boolean): boolean {
+    if (appended) {
+      seen.clear();
+      return true;
+    }
+    const signature = JSON.stringify(Array.from(new Set<string>(ids)).sort());
+    if (seen.has(signature)) { return false; }
+    seen.add(signature);
+    return true;
   }
 
   private openSubMediaDetail(sub: MpSubscribeItem): void {
@@ -574,37 +807,6 @@ export struct HarmonySubscriptionsPage {
     }, 120);
   }
 
-  /** 优先复用订阅的完整来源身份，避免把豆瓣或 Bangumi 订阅误认为 TMDB。 */
-  private openCalendarMediaDetail(ep: MpCalendarEpisodeItem): void {
-    const subscription = this.items.find((item: MpSubscribeItem) => item.id === ep.subscribeId);
-    if (subscription) {
-      this.openSubMediaDetail(subscription);
-      return;
-    }
-    const item: MpMediaItem = {
-      id: ep.tmdbId || ep.id,
-      mediaId: ep.tmdbId ? `tmdb:${ep.tmdbId}` : '',
-      tmdbId: ep.tmdbId,
-      doubanId: '',
-      title: ep.title,
-      enTitle: '',
-      year: ep.airDate.length >= 4 ? ep.airDate.substring(0, 4) : '',
-      type: '电视剧',
-      overview: ep.overview,
-      vote: 0,
-      posterUrl: ep.posterUrl,
-      backdropUrl: '',
-      logoUrl: '',
-      source: 'themoviedb',
-      inLibrary: false,
-      subtitle: '',
-      percent: 0,
-      serverName: '',
-      playUrl: ''
-    };
-    this.onOpenMedia(item);
-  }
-
   private openShareMediaDetail(sh: MpSubscribeShareItem): void {
     const tmdb = sh.tmdbId ?? '';
     const douban = sh.doubanId ?? '';
@@ -638,12 +840,18 @@ export struct HarmonySubscriptionsPage {
     this.forkingShareId = sh.id;
     const ok = await MoviePilotRepository.shared().forkSubscribeShare(sh);
     this.forkingShareId = -1;
-    this.feedbackMsg = ok ? `已复用订阅「${sh.shareTitle || sh.name}」` : '复用订阅失败，请稍后重试';
+    this.feedbackMsg = ok
+      ? harmonyText(this.locale, this.getUIContext(), '已复用订阅「%@」', sh.shareTitle || sh.name)
+      : harmonyText(this.locale, this.getUIContext(), '复用订阅失败，请稍后重试');
     if (ok) {
       const nextRev = (AppStorage.get<number>('mp_subscriptions_refresh_rev') ?? 0) + 1;
       AppStorage.setOrCreate('mp_subscriptions_refresh_rev', nextRev);
       await this.loadSubscriptions();
-      this.shares = await MoviePilotRepository.shared().fetchSubscribeShares();
+      if (this.mainTabIndex === 1 && this.squareModeIndex === 2) {
+        await this.loadSharePage(true);
+      } else {
+        this.sharesReady = false;
+      }
     }
   }
 
@@ -718,23 +926,10 @@ export struct HarmonySubscriptionsPage {
     return this.items.filter((i: MpSubscribeItem) => i.type === t).length;
   }
 
-  private calendarFallbackTvItems(): MpSubscribeItem[] {
-    return this.items.filter((i: MpSubscribeItem) => i.type === '电视剧');
-  }
-
+  /** 根据当前媒体筛选与音乐可用状态展示订阅列表。 */
   private filteredItems(): MpSubscribeItem[] {
-    if (this.initialMode === 'calendar') {
-      return this.calendarFallbackTvItems();
-    }
     if (this.filter === '全部') { return this.items.filter((item: MpSubscribeItem) => MoviePilotRepository.allowsMediaType(item.type)); }
     return this.items.filter((i: MpSubscribeItem) => i.type === this.filter);
-  }
-
-  /** 显式为零的季号表示特别篇，不能映射到第一季。 */
-  private episodeTag(ep: MpCalendarEpisodeItem): string {
-    const s = ep.seasonNumber >= 0 ? `S${String(ep.seasonNumber).padStart(2, '0')}` : 'S01';
-    const e = ep.episodeNumber > 0 ? `E${String(ep.episodeNumber).padStart(2, '0')}` : '';
-    return `${s}${e}`;
   }
 
   private posterColumnsTemplate(): string {
@@ -1393,22 +1588,22 @@ export struct HarmonySubscriptionsPage {
   forkConfirmSheetBuilder() {
     Scroll() {
       Column({ space: 16 }) {
-        Text('复用订阅')
+        Text(harmonyText(this.locale, this.getUIContext(), '复用订阅'))
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
           .fontColor(mpPrimaryText(this.isDark))
           .width('100%')
-        Text(`将「${this.pendingForkShare ? (this.pendingForkShare.shareTitle || this.pendingForkShare.name) : ''}」的过滤规则添加到我的订阅列表吗？`)
+        Text(harmonyText(this.locale, this.getUIContext(), '将「%@」的过滤规则添加到我的订阅列表吗？', this.pendingForkShare ? (this.pendingForkShare.shareTitle || this.pendingForkShare.name) : ''))
           .fontSize(14)
           .fontColor(mpSecondaryText(this.isDark))
           .width('100%')
         Row({ space: 12 }) {
-          Button('取消')
+          Button(harmonyText(this.locale, this.getUIContext(), '取消'))
             .layoutWeight(1).height(46).borderRadius(23)
             .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
             .fontColor(mpPrimaryText(this.isDark))
             .onClick(() => { this.showForkConfirm = false; })
-          Button('确认复用')
+          Button(harmonyText(this.locale, this.getUIContext(), '确认复用'))
             .layoutWeight(1).height(46).borderRadius(23)
             .backgroundColor(this.accentHex)
             .fontColor(Color.White)
@@ -1430,16 +1625,148 @@ export struct HarmonySubscriptionsPage {
     .width('100%')
   }
 
+  /** 在既有订阅页面胶囊样式中展示当前排序、类型与评分。 */
   @Builder
-  popularGrid(list: MpMediaItem[]) {
-    Grid() {
-      ForEach(list, (it: MpMediaItem) => {
+  popularFiltersBar() {
+    Scroll() {
+      Row({ space: 8 }) {
+        this.popularFilterPill('sort')
+        this.popularFilterPill('genre')
+        this.popularFilterPill('rating')
+      }
+      .padding({ left: 16, right: 16 })
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .align(Alignment.Start)
+    .width('100%')
+    .height(38)
+  }
+
+  /** 从当前分区的响应式筛选值绘制胶囊，点击后使用原生菜单。 */
+  @Builder
+  popularFilterPill(kind: string) {
+    Row({ space: 5 }) {
+      Text(this.popularFilterTitle(kind, this.squareModeIndex === 1,
+        this.squareModeIndex === 0 ? this.popularMovieFilters : this.popularTvFilters, this.locale))
+        .fontSize(13).fontWeight(FontWeight.Medium).fontColor(mpPrimaryText(this.isDark))
+        .maxLines(1)
+      SymbolGlyph($r('sys.symbol.chevron_down')).fontSize(12).fontColor([mpSecondaryText(this.isDark)])
+    }
+    .padding({ left: 12, right: 10 })
+    .height(34)
+    .borderRadius(17)
+    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+    .bindMenu(this.popularFilterMenu(kind))
+  }
+
+  /** 按筛选字段选择排序、媒体类型或评分菜单。 */
+  private popularFilterOptions(kind: string, television: boolean): PopularSubscriptionOption[] {
+    if (kind === 'sort') { return POPULAR_SORTS; }
+    if (kind === 'genre') { return television ? POPULAR_TV_GENRES : POPULAR_MOVIE_GENRES; }
+    return POPULAR_RATINGS;
+  }
+
+  /** 每个筛选值使用与菜单一致的字符串标识。 */
+  private popularFilterValue(kind: string, filters: MpPopularSubscriptionFilters): string {
+    if (kind === 'sort') { return filters.sort; }
+    return String(kind === 'genre' ? filters.genreId : filters.minRating);
+  }
+
+  /** 根据当前分区和筛选取出与菜单一致的可读标题。 */
+  private popularFilterTitle(kind: string, television: boolean, filters: MpPopularSubscriptionFilters,
+    locale: string): string {
+    const selection = this.popularFilterValue(kind, filters);
+    const option = this.popularFilterOptions(kind, television)
+      .find((candidate: PopularSubscriptionOption): boolean => candidate.value === selection);
+    return option ? this.popularOptionTitle(kind, option, locale) : '';
+  }
+
+  /** 评分按数字格式化，其余选项保持协议值与固定文案分离。 */
+  private popularOptionTitle(kind: string, option: PopularSubscriptionOption, locale: string): string {
+    if (kind === 'rating' && option.value !== '0') {
+      return harmonyText(locale, this.getUIContext(), '评分 ≥ %d', Number(option.value));
+    }
+    return harmonyText(locale, this.getUIContext(), option.label);
+  }
+
+  /** 原生系统菜单标记已选项目，选择后重新读取榜单。 */
+  @Builder
+  popularFilterMenu(kind: string) {
+    Menu() {
+      ForEach(this.popularFilterOptions(kind, this.squareModeIndex === 1), (option: PopularSubscriptionOption) => {
+        MenuItem({
+          content: option.value === this.popularFilterValue(kind,
+            this.squareModeIndex === 0 ? this.popularMovieFilters : this.popularTvFilters)
+            ? '✓ ' + this.popularOptionTitle(kind, option, this.locale) : this.popularOptionTitle(kind, option, this.locale)
+        })
+          .onClick(() => { this.changePopularFilter(kind, option.value); })
+      }, (option: PopularSubscriptionOption): string => option.value)
+    }
+  }
+
+  /** 显示海报、加载状态与原页重试，并让下拉刷新重新从第一页读取。 */
+  @Builder
+  popularRecommendations() {
+    this.popularFiltersBar()
+    if (this.loadingPopular && this.popularItems.length === 0) {
+      HarmonyPosterGridSkeleton({ fillViewport: true, bottomPadding: this.showBack ? 40 : 128 })
+    } else {
+      if (this.popularItems.length > 0 || this.popularHasMore) {
+        Refresh({ refreshing: $$this.refreshingPopular }) {
+          this.popularGrid()
+        }
+        .onRefreshing(() => { this.loadPopularPage(true); })
+        .layoutWeight(1)
+      } else {
+        Column({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.flame')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
+          Text(harmonyText(this.locale, this.getUIContext(), this.failedPopularPage === 1 ? '暂时无法载入热门推荐' : '暂无热门推荐'))
+            .fontSize(14).fontColor(mpSecondaryText(this.isDark))
+          if (this.failedPopularPage === 1) {
+            NativeAdaptivePill({ title: harmonyText(this.locale, this.getUIContext(), '重试'),
+              onTap: () => { this.loadPopularPage(true); } })
+          }
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      }
+    }
+  }
+
+  /** 末尾只显示读取状态或失败后的手动重试。 */
+  @Builder
+  private communityPageFooter(popular: boolean) {
+    Row() {
+      if (popular ? this.loadingMorePopular : this.loadingMoreShares) {
+        LoadingProgress().width(24).height(24).color(this.accentHex)
+      } else if ((popular ? this.failedPopularPage : this.failedSharePage) > 0) {
+        NativeAdaptivePill({
+          title: harmonyText(this.locale, this.getUIContext(),
+            (popular ? this.failedPopularPage : this.failedSharePage) === 1 ? '重试' : '读取失败，重试'),
+          onTap: () => {
+            if (popular) { this.loadPopularPage(this.failedPopularPage === 1, false, true); }
+            else { this.loadSharePage(this.failedSharePage === 1, true); }
+          }
+        })
+      } else {
+        Blank().height(1)
+      }
+    }.width('100%').justifyContent(FlexAlign.Center)
+  }
+
+  /** 沿用热门海报网格和媒体详情跳转，使用后端热度与媒体季标识。 */
+  @Builder
+  popularGrid() {
+    Grid(this.popularGridScroller) {
+      ForEach(this.popularItems, (item: MpPopularSubscription) => {
         GridItem() {
           Column({ space: 6 }) {
             Stack({ alignContent: Alignment.TopEnd }) {
-              if (it.posterUrl.length > 0) {
+              if (item.media.posterUrl.length > 0) {
                 MpRemoteImage({
-                  src: it.posterUrl,
+                  src: item.media.posterUrl,
                   imgWidth: '100%',
                   imgAspectRatio: 0.67,
                   imgRadius: 12,
@@ -1452,8 +1779,8 @@ export struct HarmonySubscriptionsPage {
                   .borderRadius(12)
                   .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
               }
-              if (it.vote > 0) {
-                Text(it.vote.toFixed(1))
+              if (item.media.vote > 0) {
+                Text(item.media.vote.toFixed(1))
                   .fontSize(10.5)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(Color.White)
@@ -1463,175 +1790,56 @@ export struct HarmonySubscriptionsPage {
                   .margin(5)
               }
             }
-            Text(it.title)
+            Text(item.media.title)
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor(mpPrimaryText(this.isDark))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .width('100%')
-            if (it.year.length > 0) {
-              Text(it.year).fontSize(11).fontColor(mpSecondaryText(this.isDark)).width('100%')
+            if (item.media.year.length > 0 || item.popularity > 0) {
+              Row({ space: 4 }) {
+                Text(item.media.year).fontSize(11).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
+                if (item.popularity > 0) {
+                  SymbolGlyph($r('sys.symbol.flame')).fontSize(12).fontColor(['#F29B38'])
+                  Text(String(item.popularity)).fontSize(11).fontColor('#F29B38').maxLines(1)
+                }
+              }
+              .width('100%')
             }
           }
           .alignItems(HorizontalAlign.Start)
-          .onClick(() => this.onOpenMedia(it))
+          .onClick(() => this.onOpenMedia(item.media))
         }
-      }, (it: MpMediaItem) => it.id)
+      }, (item: MpPopularSubscription): string => item.key)
+      if (!this.loadingPopular && (this.popularHasMore || this.failedPopularPage > 0)) {
+        ForEach([this.nextPopularPage], (page: number) => {
+          GridItem() { this.communityPageFooter(true) }
+            .columnStart(0).columnEnd(HarmonyAdaptiveLayout.posterGridColumns(this.windowWidthVp) - 1)
+            .onVisibleAreaChange([0.5], (visible: boolean) => {
+              if (visible && page === this.nextPopularPage) { this.loadPopularPage(false); }
+            })
+        }, (page: number): string => `popular-page-${page}`)
+      }
     }
     .columnsTemplate(this.posterColumnsTemplate())
     .columnsGap(10)
     .rowsGap(14)
     .padding({ left: 16, right: 16, top: 6, bottom: this.showBack ? 40 : 128 })
-    .layoutWeight(1)
+    .scrollBar(BarState.Off)
+    .height('100%')
+    .onReachEnd(() => { this.loadPopularPage(false); })
   }
 
+  /** 订阅入口与深链共享可翻周的日历，并沿用同一个媒体详情跳转。 */
   @Builder
   calendarListBuilder() {
-    if (this.loadingCalendar || (this.loading && this.calendarItems.length === 0 && this.items.length === 0)) {
-      HarmonyPosterRowCardGridSkeleton({
-        variant: 'calendar',
-        fillViewport: true,
-        bottomPadding: this.showBack ? 44 : 128
-      })
-    } else if (this.calendarItems.length > 0) {
-      Grid() {
-        ForEach(this.calendarItems, (ep: MpCalendarEpisodeItem) => {
-          GridItem() {
-            Column() {
-              CinematicPanel({ panelPadding: 13, cornerRadius: 18, interactive: true }) {
-                Row({ space: 12 }) {
-                  if (ep.posterUrl.length > 0) {
-                    MpRemoteImage({
-                      src: ep.posterUrl,
-                      imgWidth: 64,
-                      imgHeight: 94,
-                      imgRadius: 10,
-                      placeholderColor: HarmonyThemeColors.chipFill(this.isDark)
-                    })
-                  } else {
-                    Column()
-                      .width(64)
-                      .height(94)
-                      .borderRadius(10)
-                      .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-                  }
-
-                  Column({ space: 6 }) {
-                    Row({ space: 8 }) {
-                      NativeAdaptiveBadge({
-                        text: ep.airDate.length > 0 ? ep.airDate : '近期播出',
-                        tintHex: this.accentHex,
-                        filled: true
-                      })
-                      NativeAdaptiveBadge({
-                        text: this.episodeTag(ep),
-                        tintHex: '#34C759'
-                      })
-                    }.width('100%')
-
-                    Text(ep.title)
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(mpPrimaryText(this.isDark))
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .width('100%')
-
-                    if (ep.episodeTitle.length > 0) {
-                      Text(ep.episodeTitle)
-                        .fontSize(12.5)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(mpPrimaryText(this.isDark))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .width('100%')
-                    }
-
-                    if (ep.overview.length > 0) {
-                      Text(ep.overview)
-                        .fontSize(11.5)
-                        .fontColor(mpSecondaryText(this.isDark))
-                        .maxLines(2)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .width('100%')
-                    }
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-                }
-                .width('100%')
-              }
-            }
-            .width('100%')
-            .onClick(() => this.openCalendarMediaDetail(ep))
-          }
-        }, (ep: MpCalendarEpisodeItem) => ep.id)
-      }
-      .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(this.windowWidthVp))
-      .columnsGap(12)
-      .rowsGap(12)
-      .padding({ left: 16, right: 16, top: 4, bottom: this.showBack ? 44 : 128 })
-      .scrollBar(BarState.Off)
-      .layoutWeight(1)
-    } else if (this.calendarFallbackTvItems().length > 0) {
-      // 若服务端暂未生成剧集排期，回退展示在追剧集进度列表
-      Scroll() {
-        Column({ space: 12 }) {
-          Text('暂无未来单集排期，以下为当前订阅剧集：')
-            .fontSize(12)
-            .fontColor(mpSecondaryText(this.isDark))
-            .width('100%')
-          Grid() {
-            ForEach(this.calendarFallbackTvItems(), (sub: MpSubscribeItem) => {
-              GridItem() {
-                Column() {
-                  CinematicPanel({ panelPadding: 13, cornerRadius: 18, interactive: true }) {
-                    Row({ space: 12 }) {
-                      if (sub.posterUrl.length > 0) {
-                        MpRemoteImage({
-                          src: sub.posterUrl,
-                          imgWidth: 58,
-                          imgHeight: 86,
-                          imgRadius: 10,
-                          placeholderColor: HarmonyThemeColors.chipFill(this.isDark)
-                        })
-                      }
-                      Column({ space: 5 }) {
-                        Text(`${sub.name}${sub.type === '电视剧' && sub.hasSeason !== false && sub.season >= 0 ? ' S' + String(sub.season).padStart(2, '0') : ''}`)
-                          .fontSize(14.5).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).maxLines(1).width('100%')
-                        if (sub.totalEpisode > 0) {
-                          Text(`已更新 ${RustCoreBridge.computeSubscribeProgress(sub.totalEpisode, sub.lackEpisode).label}`)
-                            .fontSize(12).fontColor(mpSecondaryText(this.isDark)).width('100%')
-                        }
-                      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                    }.width('100%')
-                  }
-                }
-                .width('100%')
-                .onClick(() => this.openSubMediaDetail(sub))
-              }
-            }, (sub: MpSubscribeItem) => `cal_fallback_${sub.id}`)
-          }
-          .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(this.windowWidthVp))
-          .columnsGap(12)
-          .rowsGap(12)
-          .width('100%')
-        }
-        .padding({ left: 16, right: 16, top: 4, bottom: this.showBack ? 44 : 128 })
-      }
-      .align(Alignment.Top)
-      .scrollBar(BarState.Off)
-      .layoutWeight(1)
-    } else {
-      Column({ space: 8 }) {
-        SymbolGlyph($r('sys.symbol.calendar')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
-        Text('暂无近期追剧日历排期').fontSize(14).fontColor(mpSecondaryText(this.isDark))
-      }
-      .width('100%')
-      .layoutWeight(1)
-      .justifyContent(FlexAlign.Center)
-    }
+    HarmonySubscribeCalendar({
+      refreshRevision: this.calendarRefreshRevision,
+      bottomPadding: this.showBack ? 44 : 128,
+      onOpenSubscription: (subscription: MpSubscribeItem) => this.openSubMediaDetail(subscription)
+    })
+    .layoutWeight(1)
   }
 
   @Builder
@@ -1861,14 +2069,13 @@ export struct HarmonySubscriptionsPage {
     .width('100%')
   }
 
+  /** 按入口组装订阅页面，并在广场分区间切换原生内容。 */
   build() {
     Column({ space: 10 }) {
       if (this.showBack) {
         NativeBackHeader({
           title: this.initialMode === 'calendar'
-            ? ((this.loadingCalendar || (this.loading && this.calendarItems.length === 0))
-              ? '追剧日历'
-              : `追剧日历 (${this.calendarItems.length > 0 ? this.calendarItems.length : this.calendarFallbackTvItems().length})`)
+            ? '追剧日历'
             : (this.initialMode === 'square'
               ? '订阅广场'
               : (this.initialMode === 'history'
@@ -1881,7 +2088,7 @@ export struct HarmonySubscriptionsPage {
           onBack: () => this.onBack(),
           onTrailingClick: () => {
             if (this.initialMode === 'calendar') {
-              this.loadCalendar();
+              this.calendarRefreshRevision += 1;
             } else if (this.initialMode === 'history') {
               this.reloadHistoryFirstPage();
             }
@@ -1889,7 +2096,7 @@ export struct HarmonySubscriptionsPage {
         })
       } else {
         HarmonyPageHeader({
-          title: '订阅',
+          title: harmonyText(this.locale, this.getUIContext(), '订阅'),
           centerTitle: true,
           leadingPrimarySymbol: 'sys.symbol.calendar',
           leadingPrimaryAccessibility: '追剧日历',
@@ -1987,43 +2194,63 @@ export struct HarmonySubscriptionsPage {
         } else if (this.mainTabIndex === 1) {
           Column() {
             HarmonySegmentedSwitch({
-              options: ['热门电影', '热门剧集', '社区分享'],
+              options: [
+                harmonyText(this.locale, this.getUIContext(), '热门电影'),
+                harmonyText(this.locale, this.getUIContext(), '热门剧集'),
+                harmonyText(this.locale, this.getUIContext(), '社区分享')
+              ],
               selectedIndex: this.squareModeIndex,
               onSelect: (idx: number) => {
-                this.squareModeIndex = idx;
-                this.loadSquareIfNeeded();
+                if (idx !== this.squareModeIndex) {
+                  this.squareModeIndex = idx;
+                  this.loadSquareIfNeeded();
+                }
               }
             })
           }
           .padding({ left: 16, right: 16, top: 2 })
 
-          if (this.loadingSquare) {
-            if (this.squareModeIndex === 2) {
-              HarmonyPosterRowCardGridSkeleton({
-                variant: 'share',
-                fillViewport: true,
-                bottomPadding: this.showBack ? 40 : 128
+          if (this.squareModeIndex === 2) {
+            Row({ space: 8 }) {
+              HarmonyFormSearchBar({
+                value: this.shareDraft,
+                placeholder: harmonyText(this.locale, this.getUIContext(), '搜索社区分享'),
+                onChange: (value: string) => {
+                  this.shareDraft = value;
+                  if (value.length === 0 && this.shareLookup.length > 0) { this.loadSharePage(true); }
+                },
+                onSubmit: () => { this.loadSharePage(true); }
+              }).layoutWeight(1)
+              NativeAdaptivePill({
+                title: harmonyText(this.locale, this.getUIContext(), this.shareDraft.trim().length > 0 ? '搜索' : '刷新'),
+                onTap: () => { this.loadSharePage(true); }
               })
-            } else {
-              HarmonyPosterGridSkeleton({
-                fillViewport: true,
-                bottomPadding: this.showBack ? 40 : 128
-              })
-            }
-          } else if (this.squareModeIndex === 0) {
-            this.popularGrid(this.popularMovies)
-          } else if (this.squareModeIndex === 1) {
-            this.popularGrid(this.popularTvs)
+            }.padding({ left: 16, right: 16, top: 6 }).width('100%')
+          }
+
+          if (this.squareModeIndex !== 2) {
+            this.popularRecommendations()
+          } else if (this.loadingShares && this.shares.length === 0) {
+            HarmonyPosterRowCardGridSkeleton({
+              variant: 'share',
+              fillViewport: true,
+              bottomPadding: this.showBack ? 40 : 128
+            })
           } else if (this.shares.length === 0) {
             Column({ space: 8 }) {
               SymbolGlyph($r('sys.symbol.flame')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
-              Text('暂无社区分享订阅').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+              Text(harmonyText(this.locale, this.getUIContext(),
+                this.failedSharePage === 1 ? '暂时无法载入订阅分享' : '暂无匹配的订阅分享'))
+                .fontSize(14).fontColor(mpSecondaryText(this.isDark))
+              if (this.failedSharePage === 1) {
+                NativeAdaptivePill({ title: harmonyText(this.locale, this.getUIContext(), '重试'), onTap: () => { this.loadSharePage(true); } })
+              }
             }
             .width('100%')
             .layoutWeight(1)
             .justifyContent(FlexAlign.Center)
           } else {
-            Grid() {
+            Grid(this.shareGridScroller) {
               ForEach(this.shares, (sh: MpSubscribeShareItem) => {
                 GridItem() {
                   Column() {
@@ -2069,7 +2296,7 @@ export struct HarmonySubscriptionsPage {
                               .padding({ left: 7, right: 7, top: 3, bottom: 3 })
                               .borderRadius(10)
                               .backgroundColor(HarmonyAppearanceStore.withAlpha('#F29B38', this.isDark ? '26' : '16'))
-                              .accessibilityText(`复用 ${sh.count} 次`)
+                              .accessibilityText(harmonyText(this.locale, this.getUIContext(), '复用 %@ 次', String(sh.count)))
                             }
                           }.width('100%')
 
@@ -2082,7 +2309,8 @@ export struct HarmonySubscriptionsPage {
                           }
 
                           Row({ space: 8 }) {
-                            Text(`分享者：${sh.shareUser} · ${sh.type}${sh.year ? ' · ' + sh.year : ''}`)
+                            Text(harmonyText(this.locale, this.getUIContext(), '分享者：%@', sh.shareUser) +
+                              ' · ' + harmonyText(this.locale, this.getUIContext(), sh.type) + (sh.year ? ' · ' + sh.year : ''))
                               .fontSize(11)
                               .fontColor(mpSecondaryText(this.isDark))
                               .maxLines(1)
@@ -2093,7 +2321,7 @@ export struct HarmonySubscriptionsPage {
                               SymbolGlyph($r('sys.symbol.plus'))
                                 .fontSize(12)
                                 .fontColor([Color.White])
-                              Text(this.forkingShareId === sh.id ? '复用中…' : '复用订阅')
+                              Text(harmonyText(this.locale, this.getUIContext(), this.forkingShareId === sh.id ? '复用中…' : '复用订阅'))
                                 .fontSize(12)
                                 .fontWeight(FontWeight.Bold)
                                 .fontColor(Color.White)
@@ -2124,7 +2352,16 @@ export struct HarmonySubscriptionsPage {
                     }
                   })
                 }
-              }, (sh: MpSubscribeShareItem) => `${sh.id}_${sh.count}`)
+              }, (sh: MpSubscribeShareItem) => String(sh.id))
+              if (!this.loadingShares && (this.sharesHaveMore || this.failedSharePage > 0)) {
+                ForEach([this.nextSharePage], (page: number) => {
+                  GridItem() { this.communityPageFooter(false) }
+                    .columnStart(0).columnEnd(HarmonyAdaptiveLayout.cardGridColumns(this.windowWidthVp) - 1)
+                    .onVisibleAreaChange([0.5], (visible: boolean) => {
+                      if (visible && page === this.nextSharePage) { this.loadSharePage(false); }
+                    })
+                }, (page: number): string => `share-page-${page}`)
+              }
             }
             .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(this.windowWidthVp))
             .columnsGap(12)
@@ -2132,6 +2369,7 @@ export struct HarmonySubscriptionsPage {
             .padding({ left: 16, right: 16, top: 6, bottom: this.showBack ? 40 : 128 })
             .scrollBar(BarState.Off)
             .layoutWeight(1)
+            .onReachEnd(() => { this.loadSharePage(false); })
           }
         } else {
           this.calendarListBuilder()
@@ -2271,6 +2509,7 @@ class HarmonySubscribePosterToneCache {
  */
 @Component
 struct HarmonySubscribeRowCard {
+  private petEdge: PetCardEdge = new PetCardEdge();
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @Prop @Watch('onSubUpdated') sub: MpSubscribeItem = {
@@ -2562,6 +2801,7 @@ struct HarmonySubscribeRowCard {
       .padding(13)
       .alignItems(VerticalAlign.Center)
       .onAreaChange((_oldArea: Area, newArea: Area) => {
+        this.petEdge.measure(newArea);
         const measured = Number(newArea.height);
         if (measured > 0 && Math.abs(measured - this.cardHeightVp) > 0.5) {
           this.cardHeightVp = measured;
@@ -2569,6 +2809,8 @@ struct HarmonySubscribeRowCard {
       })
     }
     .width('100%')
+    .onVisibleAreaChange([0], (visible: boolean) => { this.petEdge.setVisible(visible); })
+    .onDisAppear(() => { this.petEdge.setVisible(false); })
     .borderRadius(18)
     .clip(true)
     .border({

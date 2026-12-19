@@ -126,6 +126,7 @@ import com.moviepilot.designsystem.ExpressiveTintedScaffold
 import com.moviepilot.designsystem.LocalBottomOverlayInset
 import com.moviepilot.designsystem.LocalMoviePilotColors
 import com.moviepilot.designsystem.LocalSnackbarHostState
+import com.moviepilot.designsystem.MoviePilotStrings
 import com.moviepilot.designsystem.NativeAdaptiveBadge
 import com.moviepilot.designsystem.NativeAdaptivePill
 import com.moviepilot.designsystem.NativeCardListSkeleton
@@ -137,14 +138,20 @@ import com.moviepilot.designsystem.PlaybackPreferencesStore
 import com.moviepilot.designsystem.SkeletonCardStyle
 import com.moviepilot.designsystem.SkeletonSurfaceRole
 import com.moviepilot.designsystem.contrastingForeground
+import com.moviepilot.designsystem.moviePilotText
+import com.moviepilot.designsystem.rememberMoviePilotStrings
 import com.moviepilot.media.LocalMediaMetadataExtractor
 import com.moviepilot.media.MediaPlaybackRequest
 import com.moviepilot.media.SubtitleTrackItem
-import com.moviepilot.media.bluray.BlurayMenuScreen
-import com.moviepilot.media.bluray.BlurayPlaylistParser
+import com.moviepilot.media.bluray.BlurayMainPlayback
 import com.moviepilot.media.bluray.BlurayVfs
+import com.moviepilot.media.bluray.hasBdjFiles
+import com.moviepilot.media.bluray.BlurayMenuScreen
+import com.moviepilot.media.bluray.BlurayNative
+import com.moviepilot.media.bluray.BlurayPlaylistParser
 import com.moviepilot.media.bluray.IsoBlurayVfs
 import com.moviepilot.media.bluray.StorageHttpVfs
+import com.moviepilot.media.bluray.UdfNative
 import com.moviepilot.rustbridge.DirectoryConfigDto
 import com.moviepilot.rustbridge.ManualTransferPreviewItemDto
 import com.moviepilot.rustbridge.MediaCardItem
@@ -161,6 +168,7 @@ import com.moviepilot.rustbridge.TransferHistoryDto
 import com.moviepilot.rustbridge.TransferQueueItemDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -254,6 +262,7 @@ private fun mergeLocalSmbStorages(
     return serverStorages + localEntries
 }
 
+/** 将后端文件类型归类为文件管理支持的操作类型。 */
 private fun StorageFileDto.storageItemCategory(): StorageItemCategory {
     if (type == "dir") return StorageItemCategory.DIR
     val ext = (extension?.takeIf { it.isNotBlank() } ?: name.substringAfterLast('.', "")).lowercase()
@@ -267,6 +276,11 @@ private fun StorageFileDto.storageItemCategory(): StorageItemCategory {
     }
 }
 
+/** 识别 ISO 文件，并兼容旧存储只返回文件名的目录清单。 */
+internal fun StorageFileDto.isBlurayIso(): Boolean =
+    type != "dir" && (extension?.takeIf { it.isNotBlank() } ?: name.substringAfterLast('.', ""))
+        .equals("iso", ignoreCase = true)
+
 /** 批量操作前过滤不支持的项目，并返回被忽略的数量供调用方提示。 */
 private fun splitSupportedStorageTargets(
     targets: List<StorageFileDto>,
@@ -275,6 +289,10 @@ private fun splitSupportedStorageTargets(
     val supported = targets.filter { it.storageItemCategory() in allowed }
     return supported to (targets.size - supported.size)
 }
+
+/** 保留服务端返回的错误详情，分隔符沿用当前实例语言。 */
+private fun withFileDetail(strings: MoviePilotStrings, summary: String, detail: String?): String =
+    detail?.takeIf { it.isNotBlank() }?.let { strings.text("%@：%@", summary, it) } ?: summary
 
 /** 识别弹窗只服务于单文件；文件夹不再提供识别入口。 */
 private sealed interface StorageRecognizeState {
@@ -301,6 +319,7 @@ fun FileManagerScreen(
     onPlayMedia: (MediaPlaybackRequest) -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val context = LocalContext.current
@@ -337,9 +356,6 @@ fun FileManagerScreen(
     var blurayBusyFolder by remember { mutableStateOf<String?>(null) }
     var blurayDialogFolder by remember { mutableStateOf<StorageFileDto?>(null) }
     var blurayMenuTarget by remember { mutableStateOf<StorageFileDto?>(null) }
-    // 蓝光弹窗打开时检测 BD-J：这类盘只能直接播正片，不提供蓝光导航入口。
-    var blurayDialogBdj by remember { mutableStateOf(false) }
-    var blurayDialogBdjChecking by remember { mutableStateOf(false) }
     var localRenameTarget by remember { mutableStateOf<StorageFileDto?>(null) }
     var showSmbManager by remember { mutableStateOf(false) }
     var showSmbEditor by remember { mutableStateOf(false) }
@@ -383,11 +399,13 @@ fun FileManagerScreen(
 
     val allDisplayedSelected = files.isNotEmpty() && files.all { it.selectionKey() in selectedKeys }
 
+    /** 清除当前列表的批量选择。 */
     fun exitSelectionMode() {
         selectMode = false
         selectedKeys = emptySet()
     }
 
+    /** 切换存储时回到其根目录，放弃上一目录的操作目标。 */
     fun switchStorage(reference: String) {
         if (browseSession.invalidateForNavigation(activeStorage, currentPath, reference, "/")) {
             rawFiles = emptyList()
@@ -397,12 +415,14 @@ fun FileManagerScreen(
         }
     }
 
+    /** 反馈当前动作无法处理的文件数。 */
     fun reportIgnoredTargets(count: Int) {
         if (count > 0) {
-            Toast.makeText(context, "已忽略 $count 个不支持的项目", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, strings.text("已忽略 %d 个不支持的项目。", count), Toast.LENGTH_SHORT).show()
         }
     }
 
+    /** 为单个文件打开识别窗口，并接收本次识别结果。 */
     fun beginRecognize(file: StorageFileDto) {
         if (file.type == "dir") return
         recognizeState = StorageRecognizeState.Loading(file)
@@ -411,7 +431,7 @@ fun FileManagerScreen(
             recognizeState = if (result != null) {
                 StorageRecognizeState.Success(file, result)
             } else {
-                StorageRecognizeState.Failure(file, "未识别到媒体信息，请检查文件命名或稍后重试")
+                StorageRecognizeState.Failure(file, strings.text("未识别到媒体信息，请检查文件命名或稍后重试"))
             }
         }
     }
@@ -434,7 +454,7 @@ fun FileManagerScreen(
             submitNotice = if (failed == 0) {
                 "已提交服务器"
             } else {
-                "已提交 ${supported.size - failed} 项，失败 $failed 项${firstError?.let { "：$it" } ?: ""}"
+                withFileDetail(strings, strings.text("已提交 %d 项，失败 %d 项", supported.size - failed, failed), firstError)
             }
             exitSelectionMode()
         }
@@ -485,7 +505,7 @@ fun FileManagerScreen(
                 if (request != null) {
                     onPlayMedia(request)
                 } else {
-                    snackbar?.showSnackbar("无法读取所选媒体文件，请检查文件权限或格式")
+                    snackbar?.showSnackbar(strings.text("无法读取所选媒体文件，请检查文件权限或格式"))
                 }
             }
         }
@@ -503,8 +523,8 @@ fun FileManagerScreen(
                 if (fetched.isEmpty()) {
                     isLoading = false
                     isRefreshing = false
-                    loadError = "无法加载存储选项"
-                    snackbar?.showSnackbar("无法加载存储选项，请下拉刷新重试")
+                    loadError = strings.text("无法加载存储选项")
+                    snackbar?.showSnackbar(strings.text("无法加载存储选项，请下拉刷新重试"))
                     return
                 }
                 storages = mergeLocalSmbStorages(fetched, localSmbSources)
@@ -517,7 +537,7 @@ fun FileManagerScreen(
             }
             if (isLocalSmbReference(request.storage)) {
                 val source = LocalSmbRuntime.sourceByReference(request.storage)
-                    ?: throw LocalSmbException("NAS 配置已删除")
+                    ?: throw LocalSmbException(strings.text("NAS 配置已删除"))
                 val result = LocalSmbRuntime.list(source, request.path)
                 currentCoroutineContext().ensureActive()
                 if (!browseSession.accepts(request, activeStorage, currentPath)) return
@@ -534,7 +554,7 @@ fun FileManagerScreen(
         } catch (error: Throwable) {
             if (!browseSession.accepts(request, activeStorage, currentPath)) return
             rawFiles = emptyList()
-            val message = error.localizedMessage ?: "无法打开该目录"
+            val message = error.localizedMessage ?: strings.text("无法打开该目录")
             loadError = message
             if (isLocalSmbReference(request.storage)) {
                 smbOnlineStates[request.storage] = false
@@ -565,7 +585,7 @@ fun FileManagerScreen(
         if (isLocalSmbReference(requestStorage)) {
             val source = LocalSmbRuntime.sourceByReference(requestStorage)
             if (source == null) {
-                scope.launch { snackbar?.showSnackbar("NAS 配置已删除，请重新添加") }
+                scope.launch { snackbar?.showSnackbar(strings.text("NAS 配置已删除，请重新添加")) }
                 return
             }
             fun playNow(
@@ -654,12 +674,12 @@ fun FileManagerScreen(
                         ),
                     )
                 } else {
-                    snackbar?.showSnackbar("当前存储或后端版本不支持在线流式播放「${file.name}」，请升级后端或检查存储配置")
+                    snackbar?.showSnackbar(strings.text("当前存储或后端版本不支持在线流式播放「%@」，请升级后端或检查存储配置", file.name))
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
-                snackbar?.showSnackbar("播放失败：${err.localizedMessage ?: file.name}")
+                snackbar?.showSnackbar(strings.text("播放失败：%@", err.localizedMessage ?: file.name))
             } finally {
                 downloadingFileName = null
             }
@@ -708,7 +728,7 @@ fun FileManagerScreen(
                 }.getOrNull() ?: continue
                 results[sub.path] = SubtitleTrackItem(
                     id = "server:${sub.path}",
-                    title = sub.name.substringBeforeLast('.').ifBlank { "外挂字幕" },
+                    title = sub.name.substringBeforeLast('.').ifBlank { strings.text("外挂字幕") },
                     language = guessSubtitleLanguageByName(sub.name),
                     url = downloaded.absolutePath,
                 )
@@ -743,109 +763,101 @@ fun FileManagerScreen(
         }
     }
 
-    /** ISO 镜像：直接解析 UDF 找到主正片并播放，不经过目录式蓝光流程。 */
-    fun beginIsoMainFeature(file: StorageFileDto) {
-        if (blurayBusyFolder != null) return
-        val storageRef = StorageIdentity.resolve(storages, activeStorage)
+    /** 从本机 NAS 或后端 Range 打开 ISO，返回值由调用方关闭。 */
+    fun openBlurayIso(file: StorageFileDto, storageRef: String): IsoBlurayVfs? {
+        if (!UdfNative.available) return null
+        val reader = if (isLocalSmbReference(storageRef)) {
+            val localSource = LocalSmbRuntime.sourceByReference(storageRef) ?: return null
+            SmbIsoReader(localSource, file.path)
+        } else {
+            val parent = file.path.trimEnd('/').substringBeforeLast('/')
+            StorageHttpVfs(repository, storageRef, parent).asIsoImageReader(file.path.substringAfterLast('/'))
+        }
+        return reader?.let { IsoBlurayVfs.open(it) }
+    }
+
+    /** 用同一个盘内 VFS 找正片及按列表顺序读取所有片段。 */
+    fun openNativeBluRayVfs(file: StorageFileDto, storageRef: String): BlurayVfs? {
+        if (file.isBlurayIso()) return openBlurayIso(file, storageRef)
+        val source = LocalSmbRuntime.sourceByReference(storageRef)
+        if (source != null) return LocalSmbRuntime.createBlurayVfs(source, file.path)
+        if (isLocalSmbReference(storageRef)) return null
+        return StorageHttpVfs(repository, storageRef, file.path)
+    }
+
+    /** 适用的存储整盘起播，沿用原有的外挂字幕查找并把流所有权交给播放器。 */
+    fun beginNativeBluRayMainFeature(file: StorageFileDto, storageRef: String) {
+        val isIso = file.isBlurayIso()
+        val isLocalSmb = isLocalSmbReference(storageRef)
+        val owner = repository.session.value
         val localSource = LocalSmbRuntime.sourceByReference(storageRef)
         scope.launch {
             blurayBusyFolder = file.name
-            snackbar?.showSnackbar("正在读取蓝光 ISO…")
-            val isoVfs = withContext(Dispatchers.IO) {
-                if (localSource != null) {
-                    IsoBlurayVfs(SmbIsoReader(localSource, file.path))
-                } else {
-                    val parent = file.path.trimEnd('/').substringBeforeLast('/')
-                    StorageHttpVfs(repository, storageRef, parent)
-                        .asIsoImageReader(file.path.substringAfterLast('/'))
-                        ?.let { IsoBlurayVfs(it) }
-                }
-            }
+            var playback: BlurayMainPlayback? = null
+            var adopted = false
             try {
-                val opened = isoVfs
-                if (opened == null || !opened.isOpen) {
-                    snackbar?.showSnackbar("无法读取蓝光 ISO 镜像")
+                val externalSubtitles = when {
+                    isIso -> resolveIsoSubtitles(storageRef, file.path, file.name)
+                    localSource != null -> LocalSmbRuntime.findSubtitles(localSource, file.path, file.path).map { sub ->
+                        SubtitleTrackItem(id = "smb:${sub.path}", title = sub.title, language = sub.language, url = sub.url)
+                    }
+                    else -> resolveServerBluraySubtitles(storageRef, file.path)
+                }
+                if (!isLocalSmb && repository.session.value !== owner) return@launch
+                withContext(Dispatchers.IO) {
+                    playback = openNativeBluRayVfs(file, storageRef)?.let { BlurayMainPlayback.open(it) }
+                }
+                val disc = playback
+                if (disc == null) {
+                    snackbar?.showSnackbar(strings.text("无法读取蓝光光盘，请检查文件或文件夹。"))
                     return@launch
                 }
-                val clip = withContext(Dispatchers.IO) {
-                    val playlists = opened.playlists()
-                    BlurayPlaylistParser.pickMainPlaylist(playlists, opened.clipSizes())
-                        ?.longestPlayitem
-                }
-                if (clip == null) {
-                    snackbar?.showSnackbar("无法在 ISO 中找到正片")
-                    return@launch
-                }
-                val extent = withContext(Dispatchers.IO) {
-                    opened.fileExtent("BDMV/STREAM/${clip.clipName}.m2ts")
-                }
-                if (extent == null) {
-                    snackbar?.showSnackbar("无法读取 ISO 内正片片段")
-                    return@launch
-                }
-                val url = if (localSource != null) {
-                    LocalSmbHttpServer.isoUrlFor(
-                        localSource,
-                        file.path,
-                        extent.first,
-                        extent.second,
-                        "${clip.clipName}.m2ts",
-                    )
-                } else {
-                    LocalStorageHttpServer.urlFor(
-                        repository,
-                        storageRef,
-                        file.path,
-                        extent.first,
-                        extent.second,
-                        "${clip.clipName}.m2ts",
-                    )
-                }
-                if (url == null) {
-                    snackbar?.showSnackbar("无法生成 ISO 播放地址")
-                    return@launch
-                }
-                // ISO 镜像内字幕不可见，但镜像同目录的外挂字幕可以扫描并挂载。
-                val externalSubtitles = resolveIsoSubtitles(storageRef, file.path, file.name)
-                val chineseSubtitle = externalSubtitles.firstOrNull { it.language == "zh" }
+                if (!isLocalSmb && repository.session.value !== owner) return@launch
                 onPlayMedia(
                     MediaPlaybackRequest(
-                        url = url,
-                        title = file.name.removeSuffix(".iso"),
-                        subtitle = "蓝光 ISO",
-                        audioTrackLabels = clip.audioTracks.map { it.displayLabel },
-                        subtitleTrackLabels = clip.subtitleTracks.map { it.displayLabel },
+                        url = disc.url,
+                        title = if (isIso) file.name.substringBeforeLast('.') else file.name,
+                        subtitle = strings.text("蓝光原盘"),
+                        chapters = disc.chapters,
                         subtitles = externalSubtitles,
-                        preferredSubtitleId = chineseSubtitle?.id,
+                        preferredSubtitleId = externalSubtitles.firstOrNull { it.language == "zh" }?.id,
                         preferredSubtitleLang = "zh",
-                        blurayMainFeature = true,
-                        preferDiscSubtitle = true,
-                        isSessionBound = false,
                         isBlurayDisc = true,
+                        blurayMainFeature = true,
+                        blurayMainPlayback = disc,
+                        preferDiscSubtitle = true,
+                        isSessionBound = !isLocalSmb,
+                        itemId = "file:$storageRef:${file.path}",
                     ),
                 )
+                adopted = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                snackbar?.showSnackbar(strings.text("无法读取蓝光光盘，请检查文件或文件夹。"))
             } finally {
+                if (!adopted) playback?.close()
                 blurayBusyFolder = null
-                runCatching { isoVfs?.close() }
             }
         }
     }
 
-    /**
-     * 文件夹菜单：识别 BDMV 结构，解析 PLAYLIST 里时长最长的播放列表，
-     * 再通过现有 stream-ticket 直接播放正片对应的 m2ts。
-     */
+    /** 有原盘内核与 Range 存储时按完整列表播放，其它目录沿用现有的播放入口。 */
     fun beginBlurayMainFeature(folder: StorageFileDto) {
         if (blurayBusyFolder != null) return
-        if (folder.type != "dir") {
-            beginIsoMainFeature(folder)
+        val storageRef = StorageIdentity.resolve(storages, folder.storage)
+        val isIso = folder.isBlurayIso()
+        val isLocalStorage = storageRef == "local" || StorageIdentity.find(storages, storageRef)?.type == "local"
+        if (BlurayNative.available && (isLocalStorage || isLocalSmbReference(storageRef)) &&
+            (!isIso || UdfNative.available)
+        ) {
+            beginNativeBluRayMainFeature(folder, storageRef)
             return
         }
-        val storageAtClick = activeStorage
-        val storageRef = StorageIdentity.resolve(storages, storageAtClick)
+        if (isIso) return
         scope.launch {
             blurayBusyFolder = folder.name
-            scope.launch { snackbar?.showSnackbar("正在查找蓝光主文件…") }
+            scope.launch { snackbar?.showSnackbar(strings.text("正在查找蓝光主文件…")) }
             try {
                 // 本机 NAS 直接用 SMB 读取播放列表，不依赖服务端存储配置。
                 val localSource = LocalSmbRuntime.sourceByReference(storageRef)
@@ -890,7 +902,7 @@ fun FileManagerScreen(
                     it.type == "dir" && it.name.equals("BDMV", ignoreCase = true)
                 }
                 if (bdmv == null) {
-                    snackbar?.showSnackbar("「${folder.name}」不是蓝光原盘")
+                    snackbar?.showSnackbar(strings.text("「%@」不是蓝光原盘", folder.name))
                     return@launch
                 }
                 val bdmvChildren = repository.fetchFiles(
@@ -905,7 +917,7 @@ fun FileManagerScreen(
                     it.type == "dir" && it.name.equals("STREAM", ignoreCase = true)
                 }
                 if (playlistDir == null || streamDir == null) {
-                    snackbar?.showSnackbar("蓝光结构不完整：缺少 PLAYLIST 或 STREAM")
+                    snackbar?.showSnackbar(strings.text("蓝光结构不完整：缺少 PLAYLIST 或 STREAM"))
                     return@launch
                 }
                 val playlistFiles = repository.fetchFiles(
@@ -916,7 +928,7 @@ fun FileManagerScreen(
                     it.type != "dir" && it.name.endsWith(".mpls", ignoreCase = true)
                 }
                 if (playlistFiles.isEmpty()) {
-                    snackbar?.showSnackbar("蓝光播放列表为空")
+                    snackbar?.showSnackbar(strings.text("蓝光播放列表为空"))
                     return@launch
                 }
                 val cacheDir = File(context.cacheDir, "mp_bluray_mpls").apply { mkdirs() }
@@ -953,12 +965,12 @@ fun FileManagerScreen(
                     .associate { file -> file.name.substringBeforeLast('.').lowercase() to file.size }
                 val main = BlurayPlaylistParser.pickMainPlaylist(playlists, clipSizes)
                 if (main == null) {
-                    snackbar?.showSnackbar("无法解析蓝光播放列表")
+                    snackbar?.showSnackbar(strings.text("无法解析蓝光播放列表"))
                     return@launch
                 }
                 val clip = main.longestPlayitem
                 if (clip == null) {
-                    snackbar?.showSnackbar("蓝光播放列表里没有可播放片段")
+                    snackbar?.showSnackbar(strings.text("蓝光播放列表里没有可播放片段"))
                     return@launch
                 }
                 android.util.Log.i(
@@ -977,7 +989,7 @@ fun FileManagerScreen(
                         file.name.substringBeforeLast('.').equals(clip.clipName, ignoreCase = true)
                 }
                 if (target == null) {
-                    snackbar?.showSnackbar("找不到蓝光正片片段 ${clip.clipName}.m2ts")
+                    snackbar?.showSnackbar(strings.text("找不到蓝光正片片段 %@.m2ts", clip.clipName))
                     return@launch
                 }
                 val externalSubtitles = resolveServerBluraySubtitles(storageRef, folder.path)
@@ -995,7 +1007,7 @@ fun FileManagerScreen(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (error: Throwable) {
-                snackbar?.showSnackbar("播放蓝光正片失败：${error.localizedMessage ?: "未知错误"}")
+                snackbar?.showSnackbar(strings.text("播放蓝光正片失败：%@", error.localizedMessage ?: strings.text("未知错误")))
             } finally {
                 blurayBusyFolder = null
             }
@@ -1042,8 +1054,11 @@ fun FileManagerScreen(
         loadFiles()
     }
 
-    val activeStorageLabel = StorageIdentity.find(storages, activeStorage)?.name
-        ?: storageLabel(activeStorage)
+    val activeStorageLabel = if (activeStorage == "local" && !storageOptionsReady) {
+        strings.text("本地存储")
+    } else {
+        StorageIdentity.find(storages, activeStorage)?.name ?: storageLabel(activeStorage)
+    }
     val currentDirectoryItem = browseSession.directory(activeStorage, currentPath)
         ?: StorageFileDto(
             storage = activeStorage,
@@ -1056,48 +1071,25 @@ fun FileManagerScreen(
     blurayMenuTarget?.let { folder ->
         val storageRef = StorageIdentity.resolve(storages, folder.storage)
         val localSource = LocalSmbRuntime.sourceByReference(storageRef)
-        val isServerLocal = storageRef == "local"
-        if (localSource != null || isServerLocal) {
-            val isIsoFile = folder.type != "dir" &&
-                folder.extension?.equals("iso", ignoreCase = true) == true
+        val isIsoFile = folder.isBlurayIso()
+        if (isLocalSmbReference(storageRef) || storageRef == "local") {
             val isoParent = folder.path.trimEnd('/').substringBeforeLast('/')
             val root = if (isIsoFile) isoParent else folder.path.trimEnd('/')
-            val folderVfs = remember(storageRef, folder.path, isIsoFile) {
-                if (isIsoFile) {
-                    null
-                } else if (localSource != null) {
-                    LocalSmbRuntime.createBlurayVfs(localSource, folder.path)
-                } else {
-                    StorageHttpVfs(repository, storageRef, folder.path)
-                }
-            }
-            // ISO 的打开涉及网络/SMB 读取，必须在后台线程完成，否则会 NetworkOnMainThread。
-            val isoVfsState = remember(storageRef, folder.path) { mutableStateOf<IsoBlurayVfs?>(null) }
-            LaunchedEffect(storageRef, folder.path, isIsoFile) {
-                if (!isIsoFile) return@LaunchedEffect
-                isoVfsState.value = withContext(Dispatchers.IO) {
-                    runCatching {
-                        if (localSource != null) {
-                            IsoBlurayVfs(SmbIsoReader(localSource, folder.path))
-                        } else {
-                            StorageHttpVfs(repository, storageRef, isoParent)
-                                .asIsoImageReader(folder.path.substringAfterLast('/'))
-                                ?.let { IsoBlurayVfs(it) }
-                        }
-                    }.getOrNull()
-                }
-            }
-            val blurayVfs: BlurayVfs? = if (isIsoFile) isoVfsState.value else folderVfs
-            if (blurayVfs == null) {
-                // ISO 解析中保持空白等待；非 ISO 失败才退回上一页。
-                if (!isIsoFile) LaunchedEffect(folder.path) { blurayMenuTarget = null }
-            } else
+            BackHandler { blurayMenuTarget = null }
             BlurayMenuScreen(
-                vfs = blurayVfs,
+                sourceKey = folder,
+                openVfs = {
+                    when {
+                        isLocalSmbReference(storageRef) && localSource == null -> null
+                        isIsoFile -> openBlurayIso(folder, storageRef)
+                        localSource != null -> LocalSmbRuntime.createBlurayVfs(localSource, folder.path)
+                        else -> StorageHttpVfs(repository, storageRef, folder.path)
+                    }
+                },
                 title = if (isIsoFile) folder.name.removeSuffix(".iso") else folder.name,
                 artworkUrl = null,
                 onBack = { blurayMenuTarget = null },
-                resolveMainFeatureClip = {
+                resolveMainFeatureClip = { blurayVfs ->
                     if (isIsoFile) {
                         val iso = blurayVfs as? IsoBlurayVfs ?: return@BlurayMenuScreen null
                         withContext(Dispatchers.IO) {
@@ -1118,7 +1110,7 @@ fun FileManagerScreen(
                         }
                     }
                 },
-                buildMovieRequest = { clipName, isMenuClip ->
+                buildMovieRequest = { blurayVfs, clipName, isMenuClip ->
                     if (isIsoFile) {
                         val iso = blurayVfs as? IsoBlurayVfs ?: return@BlurayMenuScreen null
                         val extent = withContext(Dispatchers.IO) {
@@ -1170,7 +1162,7 @@ fun FileManagerScreen(
                         return@BlurayMenuScreen MediaPlaybackRequest(
                             url = url,
                             title = folder.name.removeSuffix(".iso"),
-                            subtitle = "蓝光 ISO",
+                            subtitle = strings.text("蓝光 ISO"),
                             subtitles = externalSubtitles,
                             preferredSubtitleId = chineseSubtitle?.id,
                             preferredSubtitleLang = "zh",
@@ -1230,7 +1222,7 @@ fun FileManagerScreen(
                         MediaPlaybackRequest(
                             url = LocalSmbHttpServer.urlFor(localSource, clipPath, "$clipName.m2ts"),
                             title = folder.name,
-                            subtitle = "${localSource.name.ifBlank { localSource.displayHost }} · 蓝光原盘",
+                            subtitle = strings.text("%@ · 蓝光原盘", localSource.name.ifBlank { localSource.displayHost }),
                             subtitles = if (mainFeature) externalSubs else emptyList(),
                             audioTrackLabels = labels.audio,
                             subtitleTrackLabels = labels.subtitle,
@@ -1251,7 +1243,7 @@ fun FileManagerScreen(
                         MediaPlaybackRequest(
                             url = resolved.url,
                             title = folder.name,
-                            subtitle = "${storageLabel(storageRef, storages)} · 蓝光原盘",
+                            subtitle = strings.text("%@ · 蓝光原盘", storageLabel(storageRef, storages)),
                             headers = resolved.headers,
                             sameOriginHeaders = resolved.sameOriginHeaders,
                             streamHeaders = resolved.streamHeaders,
@@ -1287,8 +1279,8 @@ fun FileManagerScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         ExpressiveTintedScaffold(
-            title = if (selectMode) "已选 ${selectedItems.size} 项" else "文件管理",
-            subtitle = if (selectMode) "点击项目或长按可切换选中" else activeStorageLabel,
+            title = if (selectMode) strings.text("已选 %d 项", selectedItems.size) else strings.text("文件管理"),
+            subtitle = if (selectMode) strings.text("点击项目或长按可切换选中") else activeStorageLabel,
             onBack = { if (selectMode) exitSelectionMode() else onBack() },
             actions = {
                 if (selectMode) {
@@ -1303,14 +1295,14 @@ fun FileManagerScreen(
                         colors = ButtonDefaults.textButtonColors(contentColor = colors.accent),
                     ) {
                         Text(
-                            text = if (allDisplayedSelected) "取消全选" else "全选",
+                            text = if (allDisplayedSelected) strings.text("取消全选") else strings.text("全选"),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                     ExpressiveHeaderActionButton(
                         icon = Icons.Rounded.Close,
-                        contentDescription = "退出多选",
+                        contentDescription = strings.text("退出多选"),
                         onClick = { exitSelectionMode() },
                         containerColor = colors.accent,
                         contentColor = colors.accent.contrastingForeground(),
@@ -1318,12 +1310,12 @@ fun FileManagerScreen(
                 } else if (canManage && !isLocalSmbStorage) {
                     ExpressiveHeaderActionButton(
                         icon = Icons.Rounded.CreateNewFolder,
-                        contentDescription = "添加文件夹",
+                        contentDescription = strings.text("添加文件夹"),
                         onClick = { showNewFolderDialog = true },
                     )
                     ExpressiveHeaderActionButton(
                         icon = Icons.Rounded.Checklist,
-                        contentDescription = "多选",
+                        contentDescription = strings.text("多选"),
                         onClick = { selectMode = true },
                     )
                 }
@@ -1366,6 +1358,7 @@ fun FileManagerScreen(
                                         if (localStorage != null) {
                                             StorageDropdownOption(
                                                 storage = localStorage,
+                                                displayName = if (storageOptionsReady) localStorage.name else strings.text("本地存储"),
                                                 selected = activeStorage == localStorage.reference,
                                                 onClick = {
                                                     if (browseSession.invalidateForNavigation(activeStorage, currentPath, localStorage.reference, "/")) {
@@ -1391,7 +1384,7 @@ fun FileManagerScreen(
                                                     modifier = Modifier.size(20.dp),
                                                 )
                                             },
-                                            text = { Text("本机媒体") },
+                                            text = { Text(strings.text("本机媒体")) },
                                             onClick = {
                                                 showStorageMenu = false
                                                 openLocalMediaLauncher.launch(arrayOf("video/*", "audio/*"))
@@ -1408,7 +1401,7 @@ fun FileManagerScreen(
                                                     if (offline) {
                                                         val source = LocalSmbRuntime.sourceByReference(st.reference)
                                                         if (source == null) {
-                                                            scope.launch { snackbar?.showSnackbar("NAS 配置已删除，请重新添加") }
+                                                            scope.launch { snackbar?.showSnackbar(strings.text("NAS 配置已删除，请重新添加")) }
                                                         } else {
                                                             offlineRetryTarget = source
                                                         }
@@ -1432,7 +1425,7 @@ fun FileManagerScreen(
                                                     modifier = Modifier.size(20.dp),
                                                 )
                                             },
-                                            text = { Text("管理 SMB") },
+                                            text = { Text(strings.text("管理 SMB")) },
                                             onClick = {
                                                 showStorageMenu = false
                                                 showSmbManager = true
@@ -1447,7 +1440,7 @@ fun FileManagerScreen(
                                                     modifier = Modifier.size(20.dp),
                                                 )
                                             },
-                                            text = { Text("添加 SMB") },
+                                            text = { Text(strings.text("添加 SMB")) },
                                             onClick = {
                                                 showStorageMenu = false
                                                 smbEditTarget = null
@@ -1497,7 +1490,7 @@ fun FileManagerScreen(
                                         .padding(horizontal = 10.dp, vertical = 6.dp),
                                 ) {
                                     Text(
-                                        text = if (currentPath == "/") "根目录" else currentPath.trimEnd('/').substringAfterLast('/'),
+                                        text = if (currentPath == "/") strings.text("根目录") else currentPath.trimEnd('/').substringAfterLast('/'),
                                         color = colors.textPrimary,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Medium,
@@ -1513,10 +1506,11 @@ fun FileManagerScreen(
                             ) {
                                 Box {
                                     val pillActive = sortMode != FileSortMode.NAME_ASC || filterMode != FileFilterMode.ALL
+                                    val sortLabel = strings.text(sortMode.shortLabel)
                                     val pillText = if (filterMode == FileFilterMode.ALL) {
-                                        sortMode.shortLabel
+                                        sortLabel
                                     } else {
-                                        "${sortMode.shortLabel} · ${filterMode.label}"
+                                        "$sortLabel · ${strings.text(filterMode.label)}"
                                     }
                                     Row(
                                         modifier = Modifier
@@ -1541,7 +1535,7 @@ fun FileManagerScreen(
                                         )
                                         Icon(
                                             Icons.Rounded.UnfoldMore,
-                                            contentDescription = "选择排序方式",
+                                            contentDescription = strings.text("选择排序方式"),
                                             tint = if (pillActive) colors.accent else colors.textMuted,
                                             modifier = Modifier.size(14.dp),
                                         )
@@ -1569,7 +1563,7 @@ fun FileManagerScreen(
                                         modifier = Modifier.size(width = 36.dp, height = 13.dp),
                                     )
                                 } else {
-                                    Text("${files.size} 项", color = colors.textMuted, fontSize = 12.sp, maxLines = 1)
+                                    Text(strings.text("%d 项", files.size), color = colors.textMuted, fontSize = 12.sp, maxLines = 1)
                                 }
                             }
                         }
@@ -1578,13 +1572,13 @@ fun FileManagerScreen(
                     NativeFormSearchBar(
                         value = fileQuery,
                         onValueChange = { fileQuery = it },
-                        placeholder = "筛选当前目录（支持 * ?）",
+                        placeholder = strings.text("筛选当前目录（支持 * ?）"),
                         modifier = Modifier.padding(horizontal = margin, vertical = 6.dp),
                     )
 
                     if (blurayDiscPresent && !isLoading) {
                         BlurayDiscBanner(
-                            folderName = currentDirectoryItem.name.ifBlank { "蓝光原盘" },
+                            folderName = currentDirectoryItem.name.ifBlank { strings.text("蓝光原盘") },
                             busy = blurayBusyFolder != null,
                             onClick = {
                                 if (blurayBusyFolder == null) blurayDialogFolder = currentDirectoryItem
@@ -1600,7 +1594,7 @@ fun FileManagerScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                            Text("正在缓冲存储文件：$name …", color = colors.accent, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(strings.text("正在缓冲存储文件：%@…", name), color = colors.accent, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
 
@@ -1645,9 +1639,9 @@ fun FileManagerScreen(
                                                 )
                                                 Text(
                                                     text = when {
-                                                        error != null -> "连接失败"
-                                                        rawFiles.isEmpty() -> "当前目录为空"
-                                                        else -> "无符合筛选条件的项目"
+                                                        error != null -> strings.text("连接失败")
+                                                        rawFiles.isEmpty() -> strings.text("当前目录为空")
+                                                        else -> strings.text("无符合筛选条件的项目")
                                                     },
                                                     color = colors.textPrimary,
                                                     fontSize = 15.sp,
@@ -1655,11 +1649,11 @@ fun FileManagerScreen(
                                                 )
                                                 Text(
                                                     text = error ?: if (rawFiles.isEmpty()) {
-                                                        "可下拉刷新或切换其他存储目录浏览。"
+                                                        strings.text("可下拉刷新或切换其他存储目录浏览。")
                                                     } else if (fileQuery.isNotEmpty()) {
-                                                        "可修改或清空搜索内容。"
+                                                        strings.text("可修改或清空搜索内容。")
                                                     } else {
-                                                        "可点击路径栏右侧的排序下拉切换筛选条件。"
+                                                        strings.text("可点击路径栏右侧的排序下拉切换筛选条件。")
                                                     },
                                                     color = colors.textSecondary,
                                                     fontSize = 12.5.sp,
@@ -1672,7 +1666,7 @@ fun FileManagerScreen(
                                                             loadError = null
                                                             scope.launch { loadFiles() }
                                                         },
-                                                    ) { Text("重试") }
+                                                    ) { Text(strings.text("重试")) }
                                                 }
                                             }
                                         }
@@ -1683,8 +1677,9 @@ fun FileManagerScreen(
                                         if (file.type == "dir") null
                                         else RustCoreBridge.detectMediaKind(file.extension ?: file.name, false)
                                     }
-                                    val subtitleText = remember(file.type, file.extension, file.name, file.size, file.modifyTime) {
-                                        formatStorageItemMeta(file)
+                                    val folderLabel = strings.text("文件夹")
+                                    val subtitleText = remember(file.type, file.extension, file.name, file.size, file.modifyTime, folderLabel) {
+                                        formatStorageItemMeta(file, folderLabel)
                                     }
                                     var rowMenuExpanded by remember { mutableStateOf(false) }
                                     val rowSelected = file.selectionKey() in selectedKeys
@@ -1701,7 +1696,7 @@ fun FileManagerScreen(
                                                 } else if (file.type == "dir") {
                                                     browseSession.remember(activeStorage, file)
                                                     currentPath = file.path
-                                                } else if (blurayEnabled && file.extension?.equals("iso", ignoreCase = true) == true) {
+                                                } else if (blurayEnabled && file.isBlurayIso()) {
                                                     blurayDialogFolder = file
                                                 } else if (playableKind != null) {
                                                     playStorageFile(file, playableKind)
@@ -1723,7 +1718,7 @@ fun FileManagerScreen(
                                             if (selectMode) {
                                                 Icon(
                                                     imageVector = if (rowSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                                                    contentDescription = if (rowSelected) "已选中" else "未选中",
+                                                    contentDescription = if (rowSelected) strings.text("已选中") else strings.text("未选中"),
                                                     tint = if (rowSelected) colors.accent else colors.textMuted,
                                                     modifier = Modifier.size(24.dp),
                                                 )
@@ -1751,7 +1746,10 @@ fun FileManagerScreen(
                                                 )
                                             }
                                             if (playableKind != null && !selectMode) {
-                                                NativeAdaptiveBadge(if (playableKind == "audio") "音频" else "播放", tint = colors.success)
+                                                NativeAdaptiveBadge(
+                                                    strings.text(if (playableKind == "audio") "音频" else "播放文件"),
+                                                    tint = colors.success,
+                                                )
                                             }
                                             Box {
                                                 // 行被选中或菜单展开时，三点按钮同步高亮，给出明确反馈。
@@ -1774,7 +1772,7 @@ fun FileManagerScreen(
                                                 ) {
                                                     Icon(
                                                         Icons.Rounded.MoreVert,
-                                                        contentDescription = "更多操作",
+                                                        contentDescription = strings.text("更多操作"),
                                                         tint = if (menuHighlighted) colors.accent else colors.textMuted,
                                                         modifier = Modifier.size(18.dp),
                                                     )
@@ -1789,7 +1787,7 @@ fun FileManagerScreen(
                                                         val targetIsLocalSmb = isLocalSmbReference(target.storage)
                                                         if (!targetIsLocalSmb && targetCategory in STORAGE_RECOGNIZE_CATEGORIES) {
                                                             DropdownMenuItem(
-                                                                text = { Text("识别") },
+                                                                text = { Text(strings.text("识别")) },
                                                                 leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
                                                                 onClick = {
                                                                     rowMenuExpanded = false
@@ -1799,7 +1797,7 @@ fun FileManagerScreen(
                                                         }
                                                         if (canManage && !targetIsLocalSmb && targetCategory in STORAGE_SCRAPE_CATEGORIES) {
                                                             DropdownMenuItem(
-                                                                text = { Text("刮削") },
+                                                                text = { Text(strings.text("刮削")) },
                                                                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                                                                 onClick = {
                                                                     rowMenuExpanded = false
@@ -1809,7 +1807,7 @@ fun FileManagerScreen(
                                                         }
                                                         if (canManage || targetIsLocalSmb) {
                                                             DropdownMenuItem(
-                                                                text = { Text("重命名") },
+                                                                text = { Text(strings.text("重命名")) },
                                                                 leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                                                                 onClick = {
                                                                     rowMenuExpanded = false
@@ -1823,7 +1821,7 @@ fun FileManagerScreen(
                                                         }
                                                         if (!targetIsLocalSmb && targetCategory in STORAGE_TRANSFER_CATEGORIES) {
                                                             DropdownMenuItem(
-                                                                text = { Text("整理") },
+                                                                text = { Text(strings.text("整理")) },
                                                                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null) },
                                                                 onClick = {
                                                                     rowMenuExpanded = false
@@ -1837,7 +1835,7 @@ fun FileManagerScreen(
                                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
                                                             )
                                                             DropdownMenuItem(
-                                                                text = { Text("删除", color = Color(0xFFE84855)) },
+                                                                text = { Text(strings.text("删除"), color = Color(0xFFE84855)) },
                                                                 leadingIcon = {
                                                                     Icon(Icons.Rounded.Delete, contentDescription = null, tint = Color(0xFFE84855))
                                                                 },
@@ -1851,14 +1849,14 @@ fun FileManagerScreen(
                                                         val batchHasLocalSmb = selectionTargets.any { isLocalSmbReference(it.storage) }
                                                         if (selectionTargets.all { isLocalSmbReference(it.storage) }) {
                                                             DropdownMenuItem(
-                                                                text = { Text("NAS 为只读来源") },
+                                                                text = { Text(strings.text("NAS 为只读来源")) },
                                                                 enabled = false,
                                                                 onClick = {},
                                                             )
                                                         }
                                                         if (canManage && !batchHasLocalSmb) {
                                                             DropdownMenuItem(
-                                                                text = { Text("刮削 (${selectionTargets.size})") },
+                                                                text = { Text(strings.text("刮削 (%d)", selectionTargets.size)) },
                                                                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                                                                 onClick = {
                                                                     rowMenuExpanded = false
@@ -1868,7 +1866,7 @@ fun FileManagerScreen(
                                                         }
                                                         if (!batchHasLocalSmb) {
                                                             DropdownMenuItem(
-                                                                text = { Text("整理 (${selectionTargets.size})") },
+                                                                text = { Text(strings.text("整理 (%d)", selectionTargets.size)) },
                                                                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null) },
                                                                 onClick = {
                                                                     rowMenuExpanded = false
@@ -1883,7 +1881,7 @@ fun FileManagerScreen(
                                                             selectionTargets.all { it.storageItemCategory() in STORAGE_RECOGNIZE_CATEGORIES }
                                                         ) {
                                                             DropdownMenuItem(
-                                                                text = { Text("智能重命名 (${selectionTargets.size})") },
+                                                                text = { Text(strings.text("智能重命名 (%d)", selectionTargets.size)) },
                                                                 leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
                                                                 onClick = {
                                                                     rowMenuExpanded = false
@@ -1897,7 +1895,7 @@ fun FileManagerScreen(
                                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
                                                             )
                                                             DropdownMenuItem(
-                                                                text = { Text("删除 (${selectionTargets.size})", color = Color(0xFFE84855)) },
+                                                                text = { Text(strings.text("删除 (%d)", selectionTargets.size), color = Color(0xFFE84855)) },
                                                                 leadingIcon = {
                                                                     Icon(Icons.Rounded.Delete, contentDescription = null, tint = Color(0xFFE84855))
                                                                 },
@@ -1985,8 +1983,8 @@ fun FileManagerScreen(
     deleteTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
-            title = { Text(if (target.type == "dir") "删除文件夹" else "删除文件") },
-            text = { Text("确认删除「${target.name}」吗？此操作无法撤销。") },
+            title = { Text(if (target.type == "dir") strings.text("删除文件夹") else strings.text("删除文件")) },
+            text = { Text(strings.text("确认删除「%@」吗？此操作无法撤销。", target.name)) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -1995,7 +1993,7 @@ fun FileManagerScreen(
                             if (isLocalSmbReference(target.storage)) {
                                 val source = LocalSmbRuntime.sourceByReference(target.storage)
                                 if (source == null) {
-                                    snackbar?.showSnackbar("NAS 配置已删除")
+                                    snackbar?.showSnackbar(strings.text("NAS 配置已删除"))
                                     return@launch
                                 }
                                 runCatching {
@@ -2004,9 +2002,9 @@ fun FileManagerScreen(
                                     onSuccess = {
                                         exitSelectionMode()
                                         loadFiles()
-                                        snackbar?.showSnackbar("已删除「${target.name}」")
+                                        snackbar?.showSnackbar(strings.text("已删除「%@」。", target.name))
                                     },
-                                    onFailure = { snackbar?.showSnackbar(it.localizedMessage ?: "删除失败") },
+                                    onFailure = { snackbar?.showSnackbar(it.localizedMessage ?: strings.text("删除失败")) },
                                 )
                                 return@launch
                             }
@@ -2015,15 +2013,15 @@ fun FileManagerScreen(
                                 exitSelectionMode()
                                 loadFiles()
                             }
-                            snackbar?.showSnackbar(message)
+                            snackbar?.showSnackbar(if (ok) strings.text("已删除「%@」。", target.name) else message)
                         }
                     },
                 ) {
-                    Text("删除", color = Color(0xFFE84855))
+                    Text(strings.text("删除"), color = Color(0xFFE84855))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+                TextButton(onClick = { deleteTarget = null }) { Text(strings.text("取消")) }
             },
         )
     }
@@ -2035,8 +2033,8 @@ fun FileManagerScreen(
             fileItems = targets,
             historyLogId = null,
             sourceStorageHint = targets.firstOrNull()?.storage?.ifBlank { activeStorage } ?: activeStorage,
-            sourceTitleHint = "已选 ${targets.size} 项",
-            sourcePathHint = "批量手动整理（${targets.size} 项）",
+            sourceTitleHint = strings.text("已选 %d 项", targets.size),
+            sourcePathHint = strings.text("批量手动整理（%d 项）", targets.size),
             initialStorages = storages.filterNot { it.type == LOCAL_SMB_STORAGE_TYPE },
             onDismiss = { batchTransferTargets = null },
             onCompleted = { msg ->
@@ -2052,8 +2050,8 @@ fun FileManagerScreen(
     batchDeleteTargets?.let { targets ->
         AlertDialog(
             onDismissRequest = { batchDeleteTargets = null },
-            title = { Text("删除选中项目") },
-            text = { Text("确认删除选中的 ${targets.size} 个项目吗？此操作无法撤销。") },
+            title = { Text(strings.text("删除选中项目")) },
+            text = { Text(strings.text("确认删除选中的 %d 个项目吗？此操作无法撤销。", targets.size)) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -2072,19 +2070,19 @@ fun FileManagerScreen(
                             }
                             loadFiles()
                             val summary = if (failed == 0) {
-                                "已删除 ${targets.size} 项"
+                                strings.text("已删除 %d 项。", targets.size)
                             } else {
-                                "已删除 ${targets.size - failed} 项，失败 $failed 项${firstError?.let { "：$it" } ?: ""}"
+                                withFileDetail(strings, strings.text("已删除 %d 项，失败 %d 项", targets.size - failed, failed), firstError)
                             }
                             snackbar?.showSnackbar(summary)
                         }
                     },
                 ) {
-                    Text("删除", color = Color(0xFFE84855))
+                    Text(strings.text("删除"), color = Color(0xFFE84855))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { batchDeleteTargets = null }) { Text("取消") }
+                TextButton(onClick = { batchDeleteTargets = null }) { Text(strings.text("取消")) }
             },
         )
     }
@@ -2092,9 +2090,9 @@ fun FileManagerScreen(
     offlineRetryTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { offlineRetryTarget = null },
-            title = { Text("NAS 离线") },
+            title = { Text(strings.text("NAS 离线")) },
             text = {
-                Text("无法连接「${target.name.ifBlank { target.displayHost }}」，请检查 NAS 电源、局域网和账号密码后重试。")
+                Text(strings.text("无法连接「%@」，请检查 NAS 电源、局域网和账号密码后重试。", target.name.ifBlank { target.displayHost }))
             },
             confirmButton = {
                 TextButton(
@@ -2106,14 +2104,14 @@ fun FileManagerScreen(
                             if (online) {
                                 switchStorage(target.reference)
                             } else {
-                                snackbar?.showSnackbar("仍无法连接 NAS，请检查网络后重试")
+                                snackbar?.showSnackbar(strings.text("仍无法连接 NAS，请检查网络后重试"))
                             }
                         }
                     },
-                ) { Text("重试") }
+                ) { Text(strings.text("重试")) }
             },
             dismissButton = {
-                TextButton(onClick = { offlineRetryTarget = null }) { Text("取消") }
+                TextButton(onClick = { offlineRetryTarget = null }) { Text(strings.text("取消")) }
             },
         )
     }
@@ -2128,20 +2126,21 @@ fun FileManagerScreen(
     }
 
     submitNotice?.let { message ->
+        val submitted = message == "已提交服务器"
         AlertDialog(
             onDismissRequest = { submitNotice = null },
-            title = { Text(if (message == "已提交服务器") "已提交服务器" else "提交结果") },
+            title = { Text(strings.text(if (submitted) "已提交服务器" else "提交结果")) },
             text = {
                 Text(
-                    if (message == "已提交服务器") {
-                        "任务已提交到服务器，完成后由 MoviePilot 通知。"
+                    if (submitted) {
+                        strings.text("任务已提交到服务器，完成后由 MoviePilot 通知。")
                     } else {
                         message
                     },
                 )
             },
             confirmButton = {
-                TextButton(onClick = { submitNotice = null }) { Text("知道了") }
+                TextButton(onClick = { submitNotice = null }) { Text(strings.text("知道了")) }
             },
         )
     }
@@ -2158,7 +2157,7 @@ fun FileManagerScreen(
                 storageOptionsReady = true
                 switchStorage(saved.reference)
                 scope.launch {
-                    snackbar?.showSnackbar("已添加 NAS「${saved.name.ifBlank { saved.displayHost }}」")
+                    snackbar?.showSnackbar(strings.text("已添加 NAS「%@」", saved.name.ifBlank { saved.displayHost }))
                 }
             },
         )
@@ -2186,13 +2185,13 @@ fun FileManagerScreen(
             onForgetPassword = { source ->
                 LocalSmbRuntime.forgetPassword(source.id)
                 scope.launch {
-                    snackbar?.showSnackbar("已清除「${source.name.ifBlank { source.displayHost }}」的保存密码")
+                    snackbar?.showSnackbar(strings.text("已清除「%@」的保存密码", source.name.ifBlank { source.displayHost }))
                 }
             },
             onDisconnect = { source ->
                 LocalSmbRuntime.disconnect(source.id)
                 scope.launch {
-                    snackbar?.showSnackbar("已断开「${source.name.ifBlank { source.displayHost }}」")
+                    snackbar?.showSnackbar(strings.text("已断开「%@」", source.name.ifBlank { source.displayHost }))
                 }
             },
             onDelete = { source ->
@@ -2200,7 +2199,7 @@ fun FileManagerScreen(
                 LocalSmbRuntime.removeSource(source.id)
                 if (wasActive) switchStorage(StorageIdentity.resolve(storages, "local"))
                 scope.launch {
-                    snackbar?.showSnackbar("已删除 NAS「${source.name.ifBlank { source.displayHost }}」")
+                    snackbar?.showSnackbar(strings.text("已删除 NAS「%@」", source.name.ifBlank { source.displayHost }))
                 }
             },
         )
@@ -2208,55 +2207,38 @@ fun FileManagerScreen(
 
     if (blurayEnabled) blurayDialogFolder?.let { folder ->
         val dialogStorageRef = StorageIdentity.resolve(storages, folder.storage)
-        val dialogIsIso = folder.type != "dir" && folder.extension?.equals("iso", ignoreCase = true) == true
-        LaunchedEffect(folder.path, dialogStorageRef, dialogIsIso) {
-            blurayDialogBdjChecking = true
-            blurayDialogBdj = false
-            val localSource = LocalSmbRuntime.sourceByReference(dialogStorageRef)
-            // 弹窗只保留「直接播放正片」，但仍检测盘类型：BD-J 盘没有可导航菜单，需要如实告知。
+        val dialogIsIso = folder.isBlurayIso()
+        val supportsRange = isLocalSmbReference(dialogStorageRef) || dialogStorageRef == "local" ||
+            StorageIdentity.find(storages, dialogStorageRef)?.type == "local"
+        val canUseNativeMenu = BlurayNative.supportsMenu(dialogIsIso)
+        val canReadMainFeature = !dialogIsIso || (canUseNativeMenu && supportsRange)
+        val canOpenMenu = canUseNativeMenu && supportsRange
+        var blurayDialogBdj by remember(folder, dialogStorageRef) { mutableStateOf<Boolean?>(null) }
+        LaunchedEffect(folder, dialogStorageRef, canOpenMenu) {
+            if (!canOpenMenu) return@LaunchedEffect
             blurayDialogBdj = withContext(Dispatchers.IO) {
                 runCatching {
-                    when {
-                        dialogIsIso -> {
-                            val isoVfs = if (localSource != null) {
-                                IsoBlurayVfs(SmbIsoReader(localSource, folder.path))
-                            } else {
-                                val isoParent = folder.path.trimEnd('/').substringBeforeLast('/')
-                                StorageHttpVfs(repository, dialogStorageRef, isoParent)
-                                    .asIsoImageReader(folder.path.substringAfterLast('/'))
-                                    ?.let { IsoBlurayVfs(it) }
-                            }
-                            try {
-                                isoVfs?.listDir("BDMV")?.any {
-                                    it.equals("BDJO", ignoreCase = true) ||
-                                        it.equals("JAR", ignoreCase = true)
-                                } == true
-                            } finally {
-                                isoVfs?.close()
-                            }
-                        }
-                        localSource != null -> LocalSmbRuntime.isBdjDisc(localSource, folder.path)
-                        else -> repository.fetchFiles(
-                            dialogStorageRef,
-                            folder.path.trimEnd('/') + "/BDMV",
-                        ).any { entry ->
-                            entry.type == "dir" && (
-                                entry.name.equals("BDJO", ignoreCase = true) ||
-                                    entry.name.equals("JAR", ignoreCase = true)
-                                )
-                        }
+                    val vfs = openNativeBluRayVfs(folder, dialogStorageRef) ?: return@runCatching false
+                    try {
+                        hasBdjFiles(vfs)
+                    } finally {
+                        vfs.close()
                     }
-                }.getOrDefault(false)
+                }.getOrElse { error ->
+                    if (error is CancellationException) throw error
+                    false
+                }
             }
-            blurayDialogBdjChecking = false
         }
         BlurayDiscDialog(
             repository = repository,
             folder = folder,
-            isLocalSmb = isLocalSmbReference(folder.storage) ||
-                StorageIdentity.resolve(storages, folder.storage) == "local",
-            bdjDetected = blurayDialogBdj,
-            bdjChecking = blurayDialogBdjChecking,
+            canOpenMenu = canOpenMenu,
+            canReadMainFeature = canReadMainFeature,
+            supportsRange = supportsRange,
+            canUseNativeMenu = canUseNativeMenu,
+            bdjDetected = blurayDialogBdj == true,
+            bdjChecking = canOpenMenu && blurayDialogBdj == null,
             onDismiss = { blurayDialogFolder = null },
             onPlayMainFeature = {
                 blurayDialogFolder = null
@@ -2284,9 +2266,9 @@ fun FileManagerScreen(
                             onSuccess = {
                                 localRenameTarget = null
                                 loadFiles()
-                                snackbar?.showSnackbar("已重命名为「$newName」")
+                                snackbar?.showSnackbar(strings.text("已重命名为「%@」。", newName))
                             },
-                            onFailure = { snackbar?.showSnackbar(it.localizedMessage ?: "重命名失败") },
+                            onFailure = { snackbar?.showSnackbar(it.localizedMessage ?: strings.text("重命名失败")) },
                         )
                     }
                 },
@@ -2303,6 +2285,7 @@ private fun BlurayDiscBanner(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     CinematicPanel(
         padding = 12.dp,
         cornerRadius = 20.dp,
@@ -2333,13 +2316,13 @@ private fun BlurayDiscBanner(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = if (busy) "正在查找蓝光主文件…" else "检测到蓝光",
+                    text = strings.text(if (busy) "正在查找蓝光主文件…" else "检测到蓝光"),
                     color = if (busy) colors.accent else colors.textMuted,
                     fontSize = 12.sp,
                 )
             }
             Text(
-                text = if (busy) "请稍候" else "播放蓝光",
+                text = strings.text(if (busy) "请稍候" else "播放蓝光"),
                 color = colors.accent,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -2353,13 +2336,18 @@ private fun BlurayDiscBanner(
 private fun BlurayDiscDialog(
     repository: MoviePilotRepository,
     folder: StorageFileDto,
-    isLocalSmb: Boolean,
+    canOpenMenu: Boolean,
+    canReadMainFeature: Boolean,
+    supportsRange: Boolean,
+    canUseNativeMenu: Boolean,
     bdjDetected: Boolean,
     bdjChecking: Boolean,
     onDismiss: () -> Unit,
     onPlayMainFeature: () -> Unit,
     onOpenMenu: () -> Unit,
-) {    val colors = LocalMoviePilotColors.current
+) {
+    val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     var recognition by remember(folder.path) { mutableStateOf<RecognizeResultDto?>(null) }
     var recognizing by remember(folder.path) { mutableStateOf(true) }
 
@@ -2382,13 +2370,17 @@ private fun BlurayDiscDialog(
         ?: folder.name
     val meta = listOfNotNull(
         recognition?.year?.takeIf { it.isNotBlank() },
-        recognition?.type?.takeIf { it.isNotBlank() },
-        recognition?.voteAverage?.takeIf { it > 0.0 }?.let { "%.1f 分".format(it) },
+        recognition?.type?.takeIf { it.isNotBlank() }?.let { type ->
+            storageMediaTypeKey(type)?.let { strings.text(it) } ?: type
+        },
+        recognition?.voteAverage?.takeIf { it > 0.0 }?.let {
+            strings.text("%@ 分", "%.1f".format(Locale.ROOT, it))
+        },
     ).joinToString(" · ")
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("蓝光原盘") },
+        title = { Text(strings.text("蓝光原盘")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -2432,18 +2424,23 @@ private fun BlurayDiscDialog(
                             Text(meta, color = colors.textMuted, fontSize = 12.sp)
                         }
                         Text(
-                            text = if (folder.type != "dir") {
-                                "蓝光 ISO · 检测到 UDF 镜像"
-                            } else {
-                                "蓝光原盘 · 检测到 BDMV"
-                            },
+                            text = strings.text(
+                                if (folder.type != "dir") "蓝光 ISO 镜像" else "蓝光原盘 · 检测到 BDMV",
+                            ),
                             color = colors.accent,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
                         )
-                        if (bdjDetected) {
+                        val playbackHint = when {
+                            !canReadMainFeature && !supportsRange -> strings.text("当前存储不支持 ISO 随机读取")
+                            !canReadMainFeature -> strings.text("当前设备架构无法读取 ISO 镜像")
+                            !canUseNativeMenu -> strings.text("当前设备架构不支持蓝光菜单，可直接播放正片")
+                            bdjDetected -> strings.text("BD-J 交互式光盘 · 请直接播放正片")
+                            else -> null
+                        }
+                        if (playbackHint != null) {
                             Text(
-                                text = "BD-J 交互式光盘 · 暂不支持蓝光导航，请直接播放正片",
+                                text = playbackHint,
                                 color = colors.textMuted,
                                 fontSize = 11.sp,
                             )
@@ -2453,12 +2450,12 @@ private fun BlurayDiscDialog(
                 if (recognizing) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
-                        Text("正在识别影片信息…", color = colors.textMuted, fontSize = 12.sp)
+                        Text(strings.text("正在识别影片信息…"), color = colors.textMuted, fontSize = 12.sp)
                     }
                 } else {
                     val overview = recognition?.overview.orEmpty()
                     Text(
-                        text = overview.ifBlank { "未识别到简介，仍可直接播放正片。" },
+                        text = overview.ifBlank { strings.text("未识别到简介。") },
                         color = colors.textSecondary,
                         fontSize = 13.sp,
                         maxLines = 5,
@@ -2478,7 +2475,7 @@ private fun BlurayDiscDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (isLocalSmb && !bdjDetected) {
+                    if (canOpenMenu && !bdjDetected) {
                         OutlinedButton(
                             onClick = onOpenMenu,
                             enabled = !bdjChecking,
@@ -2492,11 +2489,11 @@ private fun BlurayDiscDialog(
                                     modifier = Modifier.size(14.dp),
                                 )
                             } else {
-                                Text("进入蓝光菜单", fontSize = 12.sp, maxLines = 1)
+                                Text(strings.text("进入蓝光菜单"), fontSize = 12.sp, maxLines = 1)
                             }
                         }
                     }
-                    Button(
+                    if (canReadMainFeature) Button(
                         onClick = onPlayMainFeature,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.accent,
@@ -2506,7 +2503,7 @@ private fun BlurayDiscDialog(
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(
-                            "直接播放正片",
+                            strings.text("直接播放正片"),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
@@ -2515,7 +2512,7 @@ private fun BlurayDiscDialog(
                     }
                 }
                 TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
-                    Text("取消")
+                    Text(strings.text("取消"))
                 }
             }
         },
@@ -2531,18 +2528,19 @@ private fun LocalSmbRenameDialog(
     onRename: (String) -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     var name by remember(target.path) { mutableStateOf(target.name) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (target.type == "dir") "重命名文件夹" else "重命名文件") },
+        title = { Text(if (target.type == "dir") strings.text("重命名文件夹") else strings.text("重命名文件")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("$sourceName · ${target.path}", color = colors.textMuted, fontSize = 12.sp)
                 NativeFormInputRow(
-                    label = "新名称",
+                    label = strings.text("新名称"),
                     value = name,
                     onValueChange = { name = it },
-                    placeholder = "输入新名称",
+                    placeholder = strings.text("输入新名称"),
                 )
             }
         },
@@ -2550,10 +2548,10 @@ private fun LocalSmbRenameDialog(
             TextButton(
                 enabled = name.trim().isNotEmpty() && name.trim() != target.name,
                 onClick = { onRename(name.trim()) },
-            ) { Text("重命名") }
+            ) { Text(strings.text("重命名")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(strings.text("取消")) }
         },
     )
 }
@@ -2567,11 +2565,12 @@ private fun StorageRecognizeDialog(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     val busy = state is StorageRecognizeState.Loading
     var overviewExpanded by remember(state) { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("识别媒体信息") },
+        title = { Text(strings.text("识别媒体信息")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (state) {
@@ -2581,7 +2580,7 @@ private fun StorageRecognizeDialog(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                            Text("正在识别「${state.file.name}」…", fontSize = 13.sp)
+                            Text(strings.text("正在识别「%@」…", state.file.name), fontSize = 13.sp)
                         }
                     }
 
@@ -2592,8 +2591,11 @@ private fun StorageRecognizeDialog(
 
                     is StorageRecognizeState.Success -> {
                         val result = state.result
-                        val typeLabel = storageMediaTypeLabel(result.type.ifBlank { result.category })
-                        val categoryLabel = result.category.takeIf { it.isNotBlank() } ?: typeLabel
+                        val rawType = result.type.ifBlank { result.category }
+                        val typeLabel = storageMediaTypeKey(rawType)?.let { strings.text(it) } ?: rawType.trim()
+                        val categoryLabel = result.category.takeIf { it.isNotBlank() }?.let { category ->
+                            storageMediaTypeKey(category)?.let { strings.text(it) } ?: category
+                        } ?: typeLabel
                         Text(
                             text = state.file.name,
                             color = colors.textMuted,
@@ -2613,7 +2615,7 @@ private fun StorageRecognizeDialog(
                             if (posterUrl != null) {
                                 AsyncImage(
                                     model = posterUrl,
-                                    contentDescription = "海报",
+                                    contentDescription = strings.text("海报"),
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .size(width = 74.dp, height = 106.dp)
@@ -2683,14 +2685,14 @@ private fun StorageRecognizeDialog(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("简介", color = colors.textMuted, fontSize = 12.sp)
+                                Text(strings.text("简介"), color = colors.textMuted, fontSize = 12.sp)
                                 TextButton(
                                     onClick = { overviewExpanded = !overviewExpanded },
                                     contentPadding = PaddingValues(horizontal = 4.dp),
                                     modifier = Modifier.height(26.dp),
                                 ) {
                                     Text(
-                                        text = if (overviewExpanded) "收起" else "展开",
+                                        text = if (overviewExpanded) strings.text("收起") else strings.text("展开"),
                                         color = colors.accent,
                                         fontSize = 11.sp,
                                     )
@@ -2727,26 +2729,28 @@ private fun StorageRecognizeDialog(
         },
         confirmButton = {
             if (state is StorageRecognizeState.Failure) {
-                TextButton(onClick = onRetry) { Text("重试") }
+                TextButton(onClick = onRetry) { Text(strings.text("重试")) }
             } else if (!busy) {
-                TextButton(onClick = onDismiss) { Text("关闭") }
+                TextButton(onClick = onDismiss) { Text(strings.text("关闭")) }
             }
         },
         dismissButton = if (state is StorageRecognizeState.Failure) {
-            { TextButton(onClick = onDismiss) { Text("关闭") } }
+            { TextButton(onClick = onDismiss) { Text(strings.text("关闭")) } }
         } else null,
     )
 }
 
+/** 显示固定字段标签与服务端识别到的原始值。 */
 @Composable
 private fun StorageRecognizeInfoRow(label: String, value: String) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(label, color = colors.textMuted, fontSize = 12.sp, modifier = Modifier.width(58.dp))
+        Text(strings.text(label), color = colors.textMuted, fontSize = 12.sp, modifier = Modifier.width(58.dp))
         Text(value, color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
     }
 }
@@ -2768,10 +2772,9 @@ private fun StorageRecognizeChip(text: String, highlight: Boolean = false) {
     )
 }
 
-/** 把服务端返回的媒体类型归一成中文标签，兼容 movie / tv 等英文枚举。 */
-private fun storageMediaTypeLabel(raw: String): String {
+/** 将服务端中英文媒体类型归一为可查找译文的稳定键。 */
+private fun storageMediaTypeKey(raw: String): String? {
     val value = raw.trim()
-    if (value.isEmpty()) return ""
     return when (value.lowercase()) {
         "movie", "film", "电影" -> "电影"
         "tv", "series", "电视剧", "剧集" -> "电视剧"
@@ -2779,7 +2782,7 @@ private fun storageMediaTypeLabel(raw: String): String {
         "music", "音乐" -> "音乐"
         "variety", "综艺" -> "综艺"
         "documentary", "纪录片" -> "纪录片"
-        else -> value
+        else -> null
     }
 }
 
@@ -2793,6 +2796,7 @@ private fun NewFolderDialog(
     onCompleted: (String) -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -2810,18 +2814,18 @@ private fun NewFolderDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("新建文件夹", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                TextButton(enabled = !busy, onClick = onDismiss) { Text("取消", color = colors.textSecondary) }
+                Text(strings.text("新建文件夹"), color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                TextButton(enabled = !busy, onClick = onDismiss) { Text(strings.text("取消"), color = colors.textSecondary) }
             }
             NativeFormSection {
                 NativeFormInputRow(
-                    label = "文件夹名称",
+                    label = strings.text("文件夹名称"),
                     value = name,
                     onValueChange = {
                         name = it
                         error = null
                     },
-                    placeholder = "输入目录名",
+                    placeholder = strings.text("输入目录名"),
                     errorText = error,
                     enabled = !busy,
                 )
@@ -2834,13 +2838,17 @@ private fun NewFolderDialog(
                         busy = true
                         val (ok, message) = repository.createStorageFolder(directory, clean)
                         busy = false
-                        if (ok) onCompleted(message) else error = message
+                        if (ok) {
+                            onCompleted(strings.text("已创建文件夹「%@」。", clean))
+                        } else {
+                            error = message.ifBlank { strings.text("创建文件夹失败，请检查权限或路径。") }
+                        }
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.primaryButtonFg),
                 modifier = Modifier.fillMaxWidth().height(46.dp),
             ) {
-                Text(if (busy) "创建中…" else "创建", fontWeight = FontWeight.SemiBold)
+                Text(if (busy) strings.text("创建中…") else strings.text("创建"), fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -2856,6 +2864,7 @@ private fun FileRenameSheet(
     onCompleted: (String) -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var name by remember(target) { mutableStateOf(target.name) }
@@ -2886,8 +2895,8 @@ private fun FileRenameSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("重命名", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                TextButton(enabled = !busy, onClick = onDismiss) { Text("关闭") }
+                Text(strings.text("重命名"), color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                TextButton(enabled = !busy, onClick = onDismiss) { Text(strings.text("关闭")) }
             }
 
             Text(
@@ -2900,14 +2909,14 @@ private fun FileRenameSheet(
 
             NativeFormSection {
                 NativeFormInputRow(
-                    label = if (isDirectory) "新目录名称" else "新文件名",
+                    label = if (isDirectory) strings.text("新目录名称") else strings.text("新文件名"),
                     value = name,
                     onValueChange = {
                         name = it
                         error = null
                         statusMessage = null
                     },
-                    placeholder = "输入新名称",
+                    placeholder = strings.text("输入新名称"),
                     enabled = !busy,
                 )
             }
@@ -2919,9 +2928,9 @@ private fun FileRenameSheet(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("递归智能重命名目录内媒体", color = colors.textPrimary, fontSize = 14.sp)
+                        Text(strings.text("递归智能重命名目录内媒体"), color = colors.textPrimary, fontSize = 14.sp)
                         Text(
-                            "按当前命名规则同步识别并重命名目录内音视频与字幕文件",
+                            strings.text("按当前命名规则同步识别并重命名目录内音视频与字幕文件"),
                             color = colors.textMuted,
                             fontSize = 11.5.sp,
                         )
@@ -2947,7 +2956,7 @@ private fun FileRenameSheet(
                             val resultMessage = if (recommended != null) {
                                 name = recommended
                                 statusIsError = false
-                                "已填充推荐名称：$recommended"
+                                strings.text("已填充推荐名称：%@", recommended)
                             } else {
                                 statusIsError = true
                                 message
@@ -2956,7 +2965,7 @@ private fun FileRenameSheet(
                             Toast.makeText(context, resultMessage, Toast.LENGTH_LONG).show()
                         } catch (t: Throwable) {
                             statusIsError = true
-                            val failure = "智能识别失败：${t.localizedMessage ?: "未知错误"}"
+                            val failure = strings.text("智能识别失败：%@", t.localizedMessage ?: strings.text("未知错误"))
                             statusMessage = failure
                             Toast.makeText(context, failure, Toast.LENGTH_LONG).show()
                         } finally {
@@ -2972,7 +2981,7 @@ private fun FileRenameSheet(
                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(if (recommending) "正在智能识别命名…" else "智能识别推荐名称")
+                Text(if (recommending) strings.text("正在智能识别命名…") else strings.text("智能识别推荐名称"))
             }
 
             if (busy && recursive && isDirectory) {
@@ -2983,7 +2992,7 @@ private fun FileRenameSheet(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Text(
-                        text = renameProgressText ?: "正在准备批量重命名…",
+                        text = renameProgressText ?: strings.text("正在准备批量重命名…"),
                         color = colors.textSecondary,
                         fontSize = 12.sp,
                         maxLines = 2,
@@ -3012,18 +3021,18 @@ private fun FileRenameSheet(
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("取消")
+                    Text(strings.text("取消"))
                 }
                 Button(
                     enabled = !busy && name.trim().isNotEmpty(),
                     onClick = {
                         val clean = name.trim()
                         if (clean.isEmpty()) {
-                            error = "新名称不能为空"
+                            error = strings.text("新名称不能为空")
                             return@Button
                         }
                         if (clean.contains('/') || clean.contains('\\')) {
-                            error = "名称不能包含路径分隔符"
+                            error = strings.text("名称不能包含路径分隔符")
                             return@Button
                         }
                         scope.launch {
@@ -3033,7 +3042,7 @@ private fun FileRenameSheet(
                             renameProgressText = null
                             var progressJob: Job? = null
                             if (recursive && isDirectory) {
-                                renameProgressText = "正在准备批量重命名…"
+                                renameProgressText = strings.text("正在准备批量重命名…")
                                 repository.streamSystemProgress("batchrename")?.let { flow ->
                                     progressJob = launch {
                                         try {
@@ -3059,7 +3068,11 @@ private fun FileRenameSheet(
                             busy = false
                             renameProgressPercent = null
                             renameProgressText = null
-                            if (ok) onCompleted(message) else error = message
+                            if (ok) {
+                                onCompleted(strings.text("已重命名为「%@」。", clean))
+                            } else {
+                                error = message.ifBlank { strings.text("重命名失败。") }
+                            }
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent),
@@ -3069,7 +3082,7 @@ private fun FileRenameSheet(
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(if (busy) "提交中…" else "确认")
+                    Text(if (busy) strings.text("提交中…") else strings.text("确认"))
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -3099,6 +3112,7 @@ private fun BatchRenameSheet(
     onCompleted: (String) -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     val scope = rememberCoroutineScope()
     var rows by remember(targets) {
         mutableStateOf(
@@ -3166,10 +3180,10 @@ private fun BatchRenameSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("批量智能重命名", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                TextButton(enabled = !busy, onClick = onDismiss) { Text("关闭") }
+                Text(strings.text("批量智能重命名"), color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                TextButton(enabled = !busy, onClick = onDismiss) { Text(strings.text("关闭")) }
             }
-            Text("已选 ${targets.size} 个文件", color = colors.textMuted, fontSize = 12.sp)
+            Text(strings.text("已选 %d 个文件", targets.size), color = colors.textMuted, fontSize = 12.sp)
 
             rows.forEachIndexed { index, row ->
                 Row(
@@ -3186,7 +3200,7 @@ private fun BatchRenameSheet(
                             )
                             BatchRenameItemState.SUCCESS -> Icon(
                                 Icons.Rounded.CheckCircle,
-                                contentDescription = "识别成功",
+                                contentDescription = strings.text("识别成功"),
                                 tint = colors.success,
                                 modifier = Modifier.size(24.dp),
                             )
@@ -3197,7 +3211,7 @@ private fun BatchRenameSheet(
                             ) {
                                 Icon(
                                     Icons.Rounded.Cancel,
-                                    contentDescription = "重新识别",
+                                    contentDescription = strings.text("重新识别"),
                                     tint = colors.danger,
                                     modifier = Modifier.size(24.dp),
                                 )
@@ -3220,19 +3234,19 @@ private fun BatchRenameSheet(
                         )
                         NativeFormSection {
                             NativeFormInputRow(
-                                label = "新文件名",
+                                label = strings.text("新文件名"),
                                 value = row.newName,
                                 onValueChange = { value ->
                                     updateRow(index) { it.copy(newName = value) }
                                     error = null
                                 },
-                                placeholder = "输入新名称",
+                                placeholder = strings.text("输入新名称"),
                                 enabled = !busy && row.state != BatchRenameItemState.RECOGNIZING,
                             )
                         }
                         if (row.state == BatchRenameItemState.FAILURE) {
                             Text(
-                                text = "未识别到媒体信息 · 点击左侧叉重新识别",
+                                text = strings.text("未识别到媒体信息 · 点击左侧叉重新识别"),
                                 color = colors.danger,
                                 fontSize = 11.sp,
                             )
@@ -3260,14 +3274,14 @@ private fun BatchRenameSheet(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     when {
-                        busy -> "正在智能识别…"
-                        failedIndices.isNotEmpty() -> "重新智能识别（仅失败 ${failedIndices.size} 项）"
-                        else -> "智能识别推荐命名"
+                        busy -> strings.text("正在智能识别…")
+                        failedIndices.isNotEmpty() -> strings.text("重新智能识别（仅失败 %d 项）", failedIndices.size)
+                        else -> strings.text("智能识别推荐命名")
                     },
                 )
             }
             Text(
-                text = "成功项不会重复识别；失败项可单独点左侧叉重试。",
+                text = strings.text("成功项不会重复识别；失败项可单独点左侧叉重试。"),
                 color = colors.textMuted,
                 fontSize = 11.sp,
             )
@@ -3288,7 +3302,7 @@ private fun BatchRenameSheet(
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("取消")
+                    Text(strings.text("取消"))
                 }
                 Button(
                     enabled = !busy && submittable.isNotEmpty(),
@@ -3314,13 +3328,13 @@ private fun BatchRenameSheet(
                             val success = pending.size - failed
                             if (success > 0) {
                                 val summary = if (failed == 0) {
-                                    "已重命名 $success 项"
+                                    strings.text("已重命名 %d 项。", success)
                                 } else {
-                                    "已重命名 $success 项，失败 $failed 项${firstError?.let { "：$it" } ?: ""}"
+                                    withFileDetail(strings, strings.text("已重命名 %d 项，失败 %d 项", success, failed), firstError)
                                 }
                                 onCompleted(summary)
                             } else {
-                                error = firstError ?: "重命名失败"
+                                error = firstError ?: strings.text("重命名失败")
                             }
                         }
                     },
@@ -3331,7 +3345,7 @@ private fun BatchRenameSheet(
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(if (busy) "提交中…" else "确认重命名 (${submittable.size})")
+                    Text(if (busy) strings.text("提交中…") else strings.text("确认重命名 (%d)", submittable.size))
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -3346,8 +3360,10 @@ private fun StorageDropdownOption(
     selected: Boolean,
     onClick: () -> Unit,
     offline: Boolean = false,
+    displayName: String = storage.name.ifBlank { storage.type },
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     DropdownMenuItem(
         leadingIcon = {
             NativeEntityLogo(
@@ -3359,7 +3375,7 @@ private fun StorageDropdownOption(
         },
         text = {
             Text(
-                text = if (offline) "${storage.name.ifBlank { storage.type }} · 离线" else storage.name.ifBlank { storage.type },
+                text = if (offline) strings.text("%@ · 离线", displayName) else displayName,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                 color = when {
                     offline -> colors.textMuted
@@ -3373,7 +3389,7 @@ private fun StorageDropdownOption(
                 {
                     Icon(
                         Icons.Rounded.Check,
-                        contentDescription = "当前存储",
+                        contentDescription = strings.text("当前存储"),
                         tint = colors.accent,
                         modifier = Modifier.size(18.dp),
                     )
@@ -3383,7 +3399,7 @@ private fun StorageDropdownOption(
                 {
                     Icon(
                         Icons.Rounded.Refresh,
-                        contentDescription = "离线，点击重试",
+                        contentDescription = strings.text("离线，点击重试"),
                         tint = colors.textMuted,
                         modifier = Modifier.size(16.dp),
                     )
@@ -3405,9 +3421,10 @@ private fun FileSortFilterDropdownMenu(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         Text(
-            text = "排列顺序",
+            text = strings.text("排列顺序"),
             color = colors.textMuted,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
@@ -3418,7 +3435,7 @@ private fun FileSortFilterDropdownMenu(
             DropdownMenuItem(
                 text = {
                     Text(
-                        text = mode.label,
+                        text = strings.text(mode.label),
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (selected) colors.accent else colors.textPrimary,
                     )
@@ -3433,7 +3450,7 @@ private fun FileSortFilterDropdownMenu(
         }
         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
         Text(
-            text = "项目筛选",
+            text = strings.text("项目筛选"),
             color = colors.textMuted,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
@@ -3444,7 +3461,7 @@ private fun FileSortFilterDropdownMenu(
             DropdownMenuItem(
                 text = {
                     Text(
-                        text = filter.label,
+                        text = strings.text(filter.label),
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (selected) colors.accent else colors.textPrimary,
                     )
@@ -3486,10 +3503,11 @@ private fun formatFileModifyTime(raw: String): String? {
     return if (trimmed.isNotEmpty()) trimmed.take(16) else null
 }
 
-private fun formatStorageItemMeta(file: StorageFileDto): String {
+/** 拼接当前语言的目录标签以及文件系统返回的元信息。 */
+private fun formatStorageItemMeta(file: StorageFileDto, folderLabel: String): String {
     val modified = formatFileModifyTime(file.modifyTime)
     if (file.type == "dir") {
-        return listOfNotNull("文件夹", modified).joinToString(" · ")
+        return listOfNotNull(folderLabel, modified).joinToString(" · ")
     }
     val ext = normalizedFileExtension(file).uppercase().takeIf { it.isNotEmpty() }
     return listOfNotNull(ext, formatFileSize(file.size), modified).joinToString(" · ")
@@ -3637,6 +3655,7 @@ fun ManualTransferSheet(
     onCompleted: (String) -> Unit,
 ) {
     val musicFeatureEnabled by repository.musicEnabled.collectAsState()
+    val strings = rememberMoviePilotStrings()
     val colors = LocalMoviePilotColors.current
     val scope = rememberCoroutineScope()
 
@@ -3658,7 +3677,6 @@ fun ManualTransferSheet(
     var reorganize by remember { mutableStateOf(false) }
 
     var transferType by remember { mutableStateOf("") }
-    var overwriteMode by remember { mutableStateOf("never") }
     var mediaType by remember { mutableStateOf("") }
     var mediaSource by remember { mutableStateOf("") }
     var mediaId by remember { mutableStateOf("") }
@@ -3713,7 +3731,6 @@ fun ManualTransferSheet(
         if (transferType.isNotBlank() && (transferType !in setOf("link", "softlink", "reflink") || StorageIdentity.allowsLinks(storages, sourceStorage, targetStorage))) {
             map["transfer_type"] = JsonPrimitive(transferType)
         }
-        if (overwriteMode.isNotBlank()) map["overwrite_mode"] = JsonPrimitive(overwriteMode)
         if (episodeFormat.trim().isNotBlank()) map["episode_format"] = JsonPrimitive(episodeFormat.trim())
         if (episodeDetail.trim().isNotBlank()) map["episode_detail"] = JsonPrimitive(episodeDetail.trim())
         if (episodePart.trim().isNotBlank()) map["episode_part"] = JsonPrimitive(episodePart.trim())
@@ -3735,7 +3752,7 @@ fun ManualTransferSheet(
         currentCoroutineContext().ensureActive()
         if (storages.isEmpty()) {
             feedbackIsError = true
-            feedbackText = "无法加载存储选项，请关闭后重试"
+            feedbackText = strings.text("存储选项加载失败，请关闭后重试。")
             return@LaunchedEffect
         }
         sourceStorage = StorageIdentity.resolve(storages, sourceStorage.ifBlank { "local" })
@@ -3756,7 +3773,6 @@ fun ManualTransferSheet(
                 }
                 if (hint.transferType.isNotBlank() && transferType == requestedMode && transferType.isBlank()
                     && (hint.transferType !in setOf("link", "softlink", "reflink") || StorageIdentity.allowsLinks(storages, sourceStorage, targetStorage))) transferType = hint.transferType
-                if (hint.overwriteMode.isNotBlank()) overwriteMode = hint.overwriteMode
             }
         }
         currentCoroutineContext().ensureActive()
@@ -3782,6 +3798,10 @@ fun ManualTransferSheet(
         if (transferType in setOf("link", "softlink", "reflink") && !StorageIdentity.allowsLinks(storages, sourceStorage, targetStorage)) transferType = ""
     }
 
+    /** 显示实例名称，只翻译内置存储的回退名称。 */
+    fun localizedStorageLabel(raw: String): String =
+        StorageIdentity.find(storages, raw)?.name ?: storageFallbackKey(raw)?.let { strings.text(it) } ?: raw
+
     val storageNames = remember(storages, targetStorage) { (storages.map { it.reference } + targetStorage).distinct() }
 
     NativeGlassSheet(onDismissRequest = onDismiss) {
@@ -3792,26 +3812,26 @@ fun ManualTransferSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("手动识别整理", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text(strings.text(if (historyLogId != null) "重新整理" else "手动整理"), color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             CinematicPanel(padding = 12.dp, showsShadow = false) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(sourceTitleHint, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         NativeEntityLogo("storage", StorageIdentity.find(storages, sourceStorage)?.type ?: sourceStorage, size = 16.dp, cornerRadius = 4.dp)
-                        Text("${storageLabel(sourceStorage, storages)} · $sourcePathHint", color = colors.textMuted, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("${localizedStorageLabel(sourceStorage)} · $sourcePathHint", color = colors.textMuted, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     if (matchedHistoryCount > 0) {
-                        NativeAdaptiveBadge("已匹配历史整理 $matchedHistoryCount 条", tint = colors.warning)
+                        NativeAdaptiveBadge(strings.text("检测到 %d 条已成功的整理历史", matchedHistoryCount), tint = colors.warning)
                     }
                 }
             }
 
             // 1. 目标存储与路径（带 SMB / 115 / 阿里云盘 / Rclone / 本地 品牌图标）
-            Text("目标存储", color = colors.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            Text(strings.text("目标存储"), color = colors.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 storageNames.forEach { st ->
                     NativeAdaptivePill(
-                        title = storageLabel(st, storages),
+                        title = localizedStorageLabel(st),
                         leadingContent = {
                             NativeEntityLogo("storage", StorageIdentity.find(storages, st)?.type ?: st, size = 16.dp, cornerRadius = 4.dp)
                         },
@@ -3824,7 +3844,7 @@ fun ManualTransferSheet(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     libraryDirs.filter { repository.allowsDirectory(it) && it.libraryPath.isNotBlank() && StorageIdentity.resolve(storages, it.libraryStorage) == targetStorage }.take(6).forEach { dir ->
                         NativeAdaptivePill(
-                            title = "${dir.name} · ${storageLabel(dir.libraryStorage, storages)}",
+                            title = "${dir.name} · ${localizedStorageLabel(dir.libraryStorage)}",
                             leadingContent = {
                                 NativeEntityLogo("storage", StorageIdentity.find(storages, dir.libraryStorage)?.type ?: dir.libraryStorage, size = 15.dp, cornerRadius = 4.dp)
                             },
@@ -3838,19 +3858,19 @@ fun ManualTransferSheet(
                 }
             }
             NativeFormSection(
-                footer = matchedTargetHint?.let { "自动匹配目标：$it（留空即使用此目录）" },
+                footer = matchedTargetHint?.let { strings.text("已自动匹配目录：%@", it) },
             ) {
                 NativeFormInputRow(
-                    label = "目标路径",
+                    label = strings.text("目标路径"),
                     value = targetPath,
                     onValueChange = { targetPath = it },
-                    placeholder = "留空按目录规则自动匹配",
+                    placeholder = strings.text("留空按目录规则自动匹配"),
                     monospace = true,
                 )
             }
 
-            // 2. 整理方式 & 覆盖模式
-            Text("整理方式", color = colors.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            // 2. 整理方式
+            Text(strings.text("整理方式"), color = colors.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
                     "" to "自动",
@@ -3861,27 +3881,16 @@ fun ManualTransferSheet(
                     "rclone_copy" to "Rclone 复制",
                     "rclone_move" to "Rclone 移动",
                 ).filter { (mode, _) -> mode !in setOf("link", "softlink", "reflink") || StorageIdentity.allowsLinks(storages, sourceStorage, targetStorage) }.forEach { (k, lbl) ->
-                    NativeAdaptivePill(lbl, selected = transferType == k, onClick = { transferType = k })
-                }
-            }
-            Text("覆盖模式", color = colors.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    "never" to "从不覆盖",
-                    "size" to "按大小覆盖",
-                    "always" to "总是覆盖",
-                    "latest" to "仅保留最新",
-                ).forEach { (k, lbl) ->
-                    NativeAdaptivePill(lbl, selected = overwriteMode == k, onClick = { overwriteMode = k })
+                    NativeAdaptivePill(strings.text(lbl), selected = transferType == k, onClick = { transferType = k })
                 }
             }
 
             // 3. 媒体识别与指定
             HorizontalDivider(color = colors.divider)
-            Text("媒体识别", color = colors.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            Text(strings.text("媒体识别"), color = colors.textSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("" to "自动识别", "电影" to "电影", "电视剧" to "电视剧", "音乐" to "音乐").filter { repository.allowsMediaType(it.first) }.forEach { (k, lbl) ->
-                    NativeAdaptivePill(lbl, selected = mediaType == k, onClick = { mediaType = k })
+                    NativeAdaptivePill(strings.text(lbl), selected = mediaType == k, onClick = { mediaType = k })
                 }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3893,7 +3902,7 @@ fun ManualTransferSheet(
                     "musicbrainz" to "MusicBrainz",
                 ).filter { repository.allowsMediaSource(it.first) }.forEach { (k, lbl) ->
                     NativeAdaptivePill(
-                        title = lbl,
+                        title = strings.text(lbl),
                         leadingContent = if (k.isNotBlank()) {
                             {
                                 NativeEntityLogo("datasource", k, size = 16.dp, cornerRadius = 4.dp)
@@ -3905,17 +3914,17 @@ fun ManualTransferSheet(
                 }
             }
             NativeFormSection(
-                footer = selectedMediaTitle?.let { "已指定媒体：$it" },
+                footer = selectedMediaTitle?.let { strings.text("已指定媒体：%@", it) },
             ) {
                 NativeFormInputRow(
-                    label = "指定媒体 ID",
+                    label = strings.text("指定媒体 ID"),
                     value = mediaId,
                     onValueChange = { mediaId = it },
-                    placeholder = "TMDB / 豆瓣 / Bangumi（可选）",
+                    placeholder = strings.text("TMDB / 豆瓣 / Bangumi / MusicBrainz ID"),
                     monospace = true,
                     trailing = {
                         NativeAdaptivePill(
-                            title = "搜片",
+                            title = strings.text("搜片"),
                             selected = showMediaSearch,
                             icon = Icons.Rounded.Search,
                             onClick = { showMediaSearch = !showMediaSearch },
@@ -3930,7 +3939,7 @@ fun ManualTransferSheet(
                             NativeFormSearchBar(
                                 value = mediaSearchQuery,
                                 onValueChange = { mediaSearchQuery = it },
-                                placeholder = "搜索片名匹配 ID",
+                                placeholder = strings.text("搜索片名匹配 ID"),
                                 modifier = Modifier.weight(1f),
                             )
                             Button(
@@ -3943,7 +3952,7 @@ fun ManualTransferSheet(
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.primaryButtonFg),
                                 shape = CircleShape,
-                            ) { Text("搜索", fontWeight = FontWeight.Bold) }
+                            ) { Text(strings.text("搜索"), fontWeight = FontWeight.Bold) }
                         }
                         if (isSearchingMedia) {
                             NativeCardListSkeleton(
@@ -3971,7 +3980,10 @@ fun ManualTransferSheet(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text("${m.title} (${m.year})", color = colors.textPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    NativeAdaptiveBadge(m.type.ifBlank { m.source }, tint = colors.accent)
+                                    NativeAdaptiveBadge(
+                                        storageMediaTypeKey(m.type)?.let { strings.text(it) } ?: m.type.ifBlank { m.source },
+                                        tint = colors.accent,
+                                    )
                                 }
                             }
                         }
@@ -3981,33 +3993,37 @@ fun ManualTransferSheet(
 
             // 电视剧专属参数
             if (mediaType == "电视剧" || mediaType.isBlank()) {
-                NativeFormSection(title = "剧集识别参数（可选）") {
-                    NativeFormInputRow(label = "指定季号", value = seasonText, onValueChange = { seasonText = it.filter(Char::isDigit) }, placeholder = "如 1", monospace = true)
+                NativeFormSection(title = strings.text("剧集识别参数（可选）")) {
+                    NativeFormInputRow(label = strings.text("指定季号"), value = seasonText, onValueChange = { seasonText = it.filter(Char::isDigit) }, placeholder = strings.text("如 1"), monospace = true)
                     NativeFormDivider()
-                    NativeFormInputRow(label = "指定集数", value = episodeDetail, onValueChange = { episodeDetail = it }, placeholder = "如 1-12", monospace = true)
+                    NativeFormInputRow(label = strings.text("指定集数"), value = episodeDetail, onValueChange = { episodeDetail = it }, placeholder = strings.text("如 1-12"), monospace = true)
                     NativeFormDivider()
-                    NativeFormInputRow(label = "集数偏移", value = episodeOffset, onValueChange = { episodeOffset = it }, placeholder = "如 EP-12", monospace = true)
+                    NativeFormInputRow(label = strings.text("集数偏移"), value = episodeOffset, onValueChange = { episodeOffset = it }, placeholder = strings.text("如 EP-12"), monospace = true)
                     NativeFormDivider()
-                    NativeFormInputRow(label = "Part 分段", value = episodePart, onValueChange = { episodePart = it }, placeholder = "如 part1", monospace = true)
+                    NativeFormInputRow(label = strings.text("Part 分段"), value = episodePart, onValueChange = { episodePart = it }, placeholder = strings.text("如 part1"), monospace = true)
                     NativeFormDivider()
-                    NativeFormInputRow(label = "自定义集数格式", value = episodeFormat, onValueChange = { episodeFormat = it }, placeholder = "可选正则或模板", monospace = true)
+                    NativeFormInputRow(label = strings.text("自定义集数格式"), value = episodeFormat, onValueChange = { episodeFormat = it }, placeholder = strings.text("可选正则或模板"), monospace = true)
                     NativeFormDivider()
-                    NativeFormInputRow(label = "剧集组 ID", value = episodeGroup, onValueChange = { episodeGroup = it }, placeholder = "TMDB 剧集组 ID", monospace = true)
+                    NativeFormInputRow(label = strings.text("剧集组 ID"), value = episodeGroup, onValueChange = { episodeGroup = it }, placeholder = strings.text("TMDB 剧集组 ID"), monospace = true)
                 }
             }
 
             // 音乐专属参数
             if (musicFeatureEnabled && mediaType == "音乐") {
-                Text("音乐整理模式", color = colors.textSecondary, fontSize = 12.5.sp)
+                Text(strings.text("音乐整理模式"), color = colors.textSecondary, fontSize = 12.5.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("" to "自动", "album" to "按专辑", "track" to "按单曲").forEach { (k, lbl) ->
-                        NativeAdaptivePill(lbl, selected = musicType == k, onClick = { musicType = k })
+                    listOf("" to "自动", "album" to "专辑", "recording" to "单曲").forEach { (k, lbl) ->
+                        NativeAdaptivePill(strings.text(lbl), selected = musicType == k, onClick = { musicType = k })
                     }
                 }
                 if (musicType == "album") {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("strict" to "严格音轨匹配", "loose" to "宽松音轨匹配").forEach { (k, lbl) ->
-                            NativeAdaptivePill(lbl, selected = musicTrackMatch == k, onClick = { musicTrackMatch = k })
+                        listOf(
+                            "strict" to "严格校验",
+                            "ignore_duration" to "忽略时长",
+                            "sequential" to "按路径顺序",
+                        ).forEach { (k, lbl) ->
+                            NativeAdaptivePill(strings.text(lbl), selected = musicTrackMatch == k, onClick = { musicTrackMatch = k })
                         }
                     }
                 }
@@ -4024,31 +4040,39 @@ fun ManualTransferSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("更多高级参数（刮削 / 分类子目录 / 历史策略）", color = colors.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(strings.text("更多高级参数（刮削 / 分类子目录 / 历史策略）"), color = colors.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                 Icon(if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null, tint = colors.textSecondary)
             }
             if (showAdvanced) {
                 CinematicPanel(padding = 14.dp, showsShadow = false) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TriStateRow("刮削元数据", scrapeChoice) { scrapeChoice = it }
-                        TriStateRow("按类型分类子目录", typeFolderChoice) { typeFolderChoice = it }
-                        TriStateRow("按二级分类子目录", categoryFolderChoice) { categoryFolderChoice = it }
+                        TriStateRow(strings.text("刮削元数据"), scrapeChoice) { scrapeChoice = it }
+                        TriStateRow(strings.text("按类型分类子目录"), typeFolderChoice) { typeFolderChoice = it }
+                        TriStateRow(strings.text("按二级分类子目录"), categoryFolderChoice) { categoryFolderChoice = it }
                         NativeFormDivider(startIndent = 0.dp, endIndent = 0.dp)
                         NativeFormInputRow(
-                            label = "最小文件大小 (MB)",
+                            label = strings.text("最低文件大小阈值 (MiB)"),
                             value = minFilesizeText,
                             onValueChange = { minFilesizeText = it.filter(Char::isDigit) },
-                            placeholder = "0 不限制",
+                            placeholder = strings.text("0 不限制"),
                             monospace = true,
                         )
                         NativeFormDivider(startIndent = 0.dp, endIndent = 0.dp)
-                        NativeFormToggleRow(label = "跳过已成功整理文件", checked = skipSuccess, onCheckedChange = { skipSuccess = it })
+                        NativeFormToggleRow(label = strings.text("跳过已成功整理文件"), checked = skipSuccess, onCheckedChange = { skipSuccess = it })
                         if (!skipSuccess) {
                             NativeFormDivider(startIndent = 0.dp, endIndent = 0.dp)
-                            NativeFormToggleRow(label = "覆盖历史记录重新整理", checked = reorganize, onCheckedChange = { reorganize = it })
+                            NativeFormToggleRow(label = strings.text("覆盖历史记录重新整理"), checked = reorganize, onCheckedChange = { reorganize = it })
                         }
                         NativeFormDivider(startIndent = 0.dp, endIndent = 0.dp)
-                        NativeFormToggleRow(label = "提交至后台异步执行", checked = runInBackground, onCheckedChange = { runInBackground = it })
+                        NativeFormToggleRow(label = strings.text("提交至后台异步执行"), checked = runInBackground, onCheckedChange = { runInBackground = it })
+                        if (historyLogId != null) {
+                            NativeFormDivider(startIndent = 0.dp, endIndent = 0.dp)
+                            NativeFormToggleRow(
+                                label = strings.text("复用历史识别信息"),
+                                checked = fromHistory,
+                                onCheckedChange = { fromHistory = it },
+                            )
+                        }
                     }
                 }
             }
@@ -4057,14 +4081,16 @@ fun ManualTransferSheet(
             if (previewItems.isNotEmpty()) {
                 CinematicPanel(padding = 12.dp, showsShadow = false) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("整理预览（共 ${previewItems.size} 项）", color = colors.accent, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                        Text(strings.text("整理预览（%d 项）", previewItems.size), color = colors.accent, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
                         previewItems.take(8).forEach { pv ->
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(pv.title.ifBlank { pv.src.substringAfterLast('/') }, color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(pv.title.ifBlank { pv.src.substringAfterLast('/').ifBlank { strings.text("媒体项") } }, color = colors.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (pv.dest.isNotBlank()) {
                                     Text("→ ${pv.dest}", color = colors.success, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                } else if (pv.message.isNotBlank()) {
-                                    Text(pv.message, color = colors.warning, fontSize = 11.5.sp)
+                                }
+                                if (pv.success == false || pv.status in setOf("failed", "error") || pv.dest.isBlank()) {
+                                    val details = pv.message.ifBlank { strings.text("预览失败") }
+                                    Text(details, color = colors.warning, fontSize = 11.5.sp)
                                 }
                             }
                         }
@@ -4088,7 +4114,9 @@ fun ManualTransferSheet(
                             previewItems = items
                             if (!ok || items.isEmpty()) {
                                 feedbackIsError = !ok
-                                feedbackText = msg
+                                feedbackText = msg.ifBlank {
+                                    strings.text(if (ok) "未生成可预览的整理项。" else "预览失败")
+                                }
                             }
                             isPreviewing = false
                         }
@@ -4098,7 +4126,7 @@ fun ManualTransferSheet(
                 ) {
                     Icon(Icons.Rounded.Preview, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (isPreviewing) "预览中..." else "预览整理", fontWeight = FontWeight.SemiBold)
+                    Text(strings.text(if (isPreviewing) "预览中…" else "预览整理"), fontWeight = FontWeight.SemiBold)
                 }
                 Button(
                     enabled = storageOptionsReady && !isSubmitting && !isPreviewing,
@@ -4109,10 +4137,10 @@ fun ManualTransferSheet(
                             val (ok, msg, _) = repository.executeManualTransfer(buildPayloadJson(preview = false), preview = false, background = runInBackground)
                             isSubmitting = false
                             if (ok) {
-                                onCompleted(if (runInBackground) "已提交服务器" else msg.ifBlank { "整理完成" })
+                                onCompleted(msg.ifBlank { strings.text("已提交服务器") })
                             } else {
                                 feedbackIsError = true
-                                feedbackText = msg
+                                feedbackText = msg.ifBlank { strings.text("整理请求失败，请重试") }
                             }
                         }
                     },
@@ -4122,7 +4150,8 @@ fun ManualTransferSheet(
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (isSubmitting) "提交中..." else "添加到整理队列", fontWeight = FontWeight.Bold)
+                    val action = if (runInBackground) "添加到整理队列" else "开始整理"
+                    Text(strings.text(if (isSubmitting) "提交中…" else action), fontWeight = FontWeight.Bold)
                 }
             }
             Spacer(Modifier.height(18.dp))
@@ -4130,8 +4159,10 @@ fun ManualTransferSheet(
     }
 }
 
+/** 在左侧显示参数名，右侧提供继承和两种显式状态。 */
 @Composable
 private fun TriStateRow(label: String, value: Boolean?, onChange: (Boolean?) -> Unit) {
+    val strings = rememberMoviePilotStrings()
     val colors = LocalMoviePilotColors.current
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -4140,9 +4171,9 @@ private fun TriStateRow(label: String, value: Boolean?, onChange: (Boolean?) -> 
     ) {
         Text(label, color = colors.textPrimary, fontSize = 13.5.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            NativeAdaptivePill("自动", selected = value == null, onClick = { onChange(null) })
-            NativeAdaptivePill("开启", selected = value == true, onClick = { onChange(true) })
-            NativeAdaptivePill("关闭", selected = value == false, onClick = { onChange(false) })
+            NativeAdaptivePill(strings.text("自动"), selected = value == null, onClick = { onChange(null) })
+            NativeAdaptivePill(strings.text("开启"), selected = value == true, onClick = { onChange(true) })
+            NativeAdaptivePill(strings.text("关闭"), selected = value == false, onClick = { onChange(false) })
         }
     }
 }
@@ -4177,6 +4208,7 @@ fun TransferHistoryScreen(
     onPlayMedia: ((MediaPlaybackRequest) -> Unit)? = null,
 ) {
     val colors = LocalMoviePilotColors.current
+    val strings = rememberMoviePilotStrings()
     val context = LocalContext.current
     val bottomOverlayInset = LocalBottomOverlayInset.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
@@ -4185,13 +4217,24 @@ fun TransferHistoryScreen(
     val listState = rememberLazyListState()
     var search by rememberSaveable { mutableStateOf(initialSearch) }
     var statusFilter by rememberSaveable { mutableStateOf("全部") }
-    var totalCount by remember { mutableStateOf(0) }
-    var records by remember { mutableStateOf<List<TransferHistoryDto>>(emptyList()) }
+    val auth = repository.session.collectAsState().value as? SessionState.Authenticated
+    val query = search.trim() to statusFilter
+    var displayedQuery by remember(auth) { mutableStateOf<Pair<String, String>?>(null) }
+    var totalCount by remember(auth) { mutableStateOf(0) }
+    var records by remember(auth) { mutableStateOf<List<TransferHistoryDto>>(emptyList()) }
+    var nextPage by remember(auth) { mutableStateOf(1) }
+    var hasMore by remember(auth) { mutableStateOf(false) }
+    var historyGeneration by remember(auth) { mutableStateOf(0L) }
+    var firstPageError by remember(auth) { mutableStateOf(false) }
+    var laterPageError by remember(auth) { mutableStateOf(false) }
+    var loadingPage by remember(auth) { mutableStateOf(false) }
     var storages by remember { mutableStateOf<List<StorageConfigDto>>(emptyList()) }
-    var queueItems by remember { mutableStateOf<List<TransferQueueItemDto>>(emptyList()) }
-    var showQueueSheet by remember { mutableStateOf(false) }
+    var queueItems by remember(auth) { mutableStateOf<List<TransferQueueItemDto>>(emptyList()) }
+    var queueReadFailed by remember(auth) { mutableStateOf(false) }
+    var queueAttempt by remember(auth) { mutableStateOf(0) }
+    var showQueueSheet by remember(auth) { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(true) }
-    var isLoadingQueue by remember { mutableStateOf(false) }
+    var isLoadingQueue by remember(auth) { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
     var isDeleting by remember { mutableStateOf(false) }
     var downloadingRecordId by remember { mutableStateOf<Int?>(null) }
@@ -4206,7 +4249,7 @@ fun TransferHistoryScreen(
             val catalog = storages.ifEmpty { repository.fetchStorages() }
             currentCoroutineContext().ensureActive()
             if (catalog.isEmpty()) {
-                snackbar?.showSnackbar("无法加载存储选项，请稍后重试")
+                snackbar?.showSnackbar(strings.text("无法加载存储选项，请稍后重试"))
                 return@launch
             }
             val targetStorage = StorageIdentity.resolve(catalog, rec.destStorage.ifBlank { "local" })
@@ -4250,51 +4293,109 @@ fun TransferHistoryScreen(
                     ),
                 )
             } else {
-                snackbar?.showSnackbar("无法从目标存储拉取「$fileName」，请检查文件是否存在")
+                snackbar?.showSnackbar(strings.text("无法从目标存储拉取「%@」，请检查文件是否存在", fileName))
             }
         }
     }
 
-    /** 刷新历史展示，不重写旧记录中的类型引用与完整文件项。 */
-    suspend fun reloadHistory() {
-        val (total, fetched) = repository.fetchTransferHistory(search)
-        totalCount = total
-        records = fetched
-        isLoading = false
-        isRefreshing = false
+    /** 查询、刷新、删除和换账号均校验归属，迟到的旧页不能写回。 */
+    suspend fun loadHistory(reset: Boolean) {
+        val owner = auth ?: return
+        if (!reset && (loadingPage || isLoading || !hasMore)) return
+        val requested = search.trim() to statusFilter
+        val page = if (reset) 1 else nextPage
+        if (reset) historyGeneration++
+        val generation = historyGeneration
+        val status = when (requested.second) {
+            "成功" -> true
+            "失败" -> false
+            else -> null
+        }
+        val current = {
+            generation == historyGeneration && repository.session.value === owner &&
+                requested == (search.trim() to statusFilter)
+        }
+        if (reset) {
+            isLoading = true
+            firstPageError = false
+        }
+        loadingPage = !reset
+        laterPageError = false
+        try {
+            val (total, fetched) = repository.fetchTransferHistory(
+                search = requested.first, page = page, count = 30, status = status, expectedSession = owner,
+            )
+            currentCoroutineContext().ensureActive()
+            if (!current()) return
+            records = if (reset) fetched.distinctBy { it.id } else (records + fetched).distinctBy { it.id }
+            displayedQuery = requested
+            totalCount = total
+            nextPage = page + 1
+            hasMore = fetched.isNotEmpty() && page * 30 < total
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (current() && reset) firstPageError = true
+            if (current() && !reset) laterPageError = true
+        } finally {
+            if (current()) {
+                loadingPage = false
+                isLoading = false
+                isRefreshing = false
+            }
+        }
     }
 
-    LaunchedEffect(search) {
-        if (records.isEmpty()) isLoading = true
+    /** 与整理完成和下拉刷新共用第一页读取。 */
+    suspend fun reloadHistory() = loadHistory(reset = true)
+
+    LaunchedEffect(auth, query) {
+        if (auth == null) {
+            isLoading = false
+            return@LaunchedEffect
+        }
+        if (displayedQuery != query) {
+            isLoading = true
+            firstPageError = false
+            laterPageError = false
+        }
+        if (query.first.isNotEmpty()) delay(250)
         reloadHistory()
     }
 
     LaunchedEffect(Unit) { storages = repository.fetchStorages() }
 
-    LaunchedEffect(showQueueSheet) {
-        if (showQueueSheet) {
-            isLoadingQueue = true
-            queueItems = repository.fetchTransferQueue()
+    LaunchedEffect(auth, showQueueSheet, queueAttempt) {
+        val owner = auth ?: return@LaunchedEffect
+        if (!showQueueSheet) return@LaunchedEffect
+        isLoadingQueue = true
+        queueReadFailed = false
+        try {
+            queueItems = repository.fetchTransferQueue(owner)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            queueReadFailed = true
+        } finally {
             isLoadingQueue = false
         }
     }
 
-    val statusTabs = listOf("全部", "成功", "失败")
-    val filtered = remember(records, statusFilter) {
-        when (statusFilter) {
-            "成功" -> records.filter { it.status }
-            "失败" -> records.filter { !it.status }
-            else -> records
-        }
-    }
+    val statusKeys = listOf("全部", "成功", "失败")
+    val visible = if (displayedQuery == query) records else emptyList()
+    val canLoadMore = displayedQuery == query && hasMore && !firstPageError
 
     ExpressiveTintedScaffold(
-        title = if (totalCount > 0) "整理历史 (%,d)".format(totalCount) else "整理历史",
+        title = if (displayedQuery == query && totalCount > 0) {
+            strings.text("整理历史 (%d)", totalCount)
+        } else {
+            strings.text("整理历史")
+        },
         onBack = onBack,
         actions = {
             ExpressiveHeaderActionButton(
                 icon = Icons.Rounded.Inbox,
-                contentDescription = "整理队列",
+                contentDescription = strings.text("整理队列"),
                 onClick = {
                     isLoadingQueue = true
                     showQueueSheet = true
@@ -4303,9 +4404,9 @@ fun TransferHistoryScreen(
         },
         headerExtra = {
             ExpressivePillTabRow(
-                tabs = statusTabs,
-                selectedIndex = statusTabs.indexOf(statusFilter).coerceAtLeast(0),
-                onSelect = { idx -> statusFilter = statusTabs[idx] },
+                tabs = statusKeys.map { strings.text(it) },
+                selectedIndex = statusKeys.indexOf(statusFilter).coerceAtLeast(0),
+                onSelect = { idx -> statusFilter = statusKeys[idx] },
                 onTintedHeader = true,
             )
         },
@@ -4317,7 +4418,7 @@ fun TransferHistoryScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(18.dp))
                     Box(modifier = Modifier.weight(1f)) {
-                        if (search.isEmpty()) Text("搜索片名或路径", color = colors.textMuted, fontSize = 14.sp)
+                        if (search.isEmpty()) Text(strings.text("搜索片名或路径"), color = colors.textMuted, fontSize = 14.sp)
                         BasicTextField(
                             value = search,
                             onValueChange = { search = it },
@@ -4340,7 +4441,7 @@ fun TransferHistoryScreen(
                 },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
-                if (isLoading && records.isEmpty()) {
+                if (isLoading && visible.isEmpty()) {
                     NativeCardListSkeleton(
                         style = SkeletonCardStyle.PosterRow,
                         count = 5,
@@ -4353,7 +4454,7 @@ fun TransferHistoryScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        if (filtered.isEmpty()) {
+                        if (visible.isEmpty() && !firstPageError) {
                             item {
                                 CinematicPanel(padding = 28.dp, showsShadow = false) {
                                     Column(
@@ -4362,13 +4463,13 @@ fun TransferHistoryScreen(
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(36.dp))
-                                        Text("暂无匹配的整理记录", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                        Text("完成自动或手动识别刮削整理后，历史记录将汇总于此。", color = colors.textSecondary, fontSize = 12.5.sp, textAlign = TextAlign.Center)
+                                        Text(strings.text("暂无匹配的整理记录"), color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                        Text(strings.text("完成自动或手动识别刮削整理后，历史记录将汇总于此。"), color = colors.textSecondary, fontSize = 12.5.sp, textAlign = TextAlign.Center)
                                     }
                                 }
                             }
                         }
-                        items(filtered, key = { it.id }) { rec ->
+                        items(visible, key = { it.id }) { rec ->
                         var rowMenuOpen by remember { mutableStateOf(false) }
                         val destPlayableKind = remember(rec.status, rec.dest) {
                             if (rec.status && rec.dest.isNotBlank()) RustCoreBridge.detectMediaKind(rec.dest, false) else null
@@ -4409,15 +4510,15 @@ fun TransferHistoryScreen(
                                             ).joinToString(" ")
                                             Text(fullTitle, color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                             Spacer(Modifier.width(6.dp))
-                                            NativeAdaptiveBadge(if (rec.status) "成功" else "失败", tint = if (rec.status) colors.success else colors.danger)
+                                            NativeAdaptiveBadge(strings.text(if (rec.status) "成功" else "失败"), tint = if (rec.status) colors.success else colors.danger)
                                             Box {
                                                 IconButton(onClick = { rowMenuOpen = true }, modifier = Modifier.size(28.dp)) {
-                                                    Icon(Icons.Rounded.MoreVert, contentDescription = "更多操作", tint = colors.textMuted, modifier = Modifier.size(18.dp))
+                                                    Icon(Icons.Rounded.MoreVert, contentDescription = strings.text("更多操作"), tint = colors.textMuted, modifier = Modifier.size(18.dp))
                                                 }
                                                 DropdownMenu(expanded = rowMenuOpen, onDismissRequest = { rowMenuOpen = false }) {
                                                     if (canPlayDest) {
                                                         DropdownMenuItem(
-                                                            text = { Text("本地播放") },
+                                                            text = { Text(strings.text("本地播放")) },
                                                             leadingIcon = { Icon(Icons.Rounded.PlayArrow, contentDescription = null) },
                                                             onClick = {
                                                                 rowMenuOpen = false
@@ -4426,7 +4527,7 @@ fun TransferHistoryScreen(
                                                         )
                                                     }
                                                     DropdownMenuItem(
-                                                        text = { Text("重新整理") },
+                                                        text = { Text(strings.text("重新整理")) },
                                                         leadingIcon = { Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null) },
                                                         onClick = {
                                                             rowMenuOpen = false
@@ -4434,7 +4535,7 @@ fun TransferHistoryScreen(
                                                         },
                                                     )
                                                     DropdownMenuItem(
-                                                        text = { Text("删除记录…", color = colors.danger) },
+                                                        text = { Text(strings.text("删除记录…"), color = colors.danger) },
                                                         leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger) },
                                                         onClick = {
                                                             rowMenuOpen = false
@@ -4445,7 +4546,10 @@ fun TransferHistoryScreen(
                                             }
                                         }
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            NativeAdaptiveBadge(formatTransferMode(rec.mode), tint = colors.accent)
+                                            NativeAdaptiveBadge(
+                                                transferModeKey(rec.mode)?.let { strings.text(it) } ?: rec.mode,
+                                                tint = colors.accent,
+                                            )
                                             val meta = buildList {
                                                 if (rec.sizeBytes > 0L) add(formatFileSize(rec.sizeBytes))
                                                 if (rec.date.isNotBlank()) add(rec.date.take(16))
@@ -4456,7 +4560,7 @@ fun TransferHistoryScreen(
                                             if (canPlayDest) {
                                                 Spacer(Modifier.weight(1f))
                                                 NativeAdaptivePill(
-                                                    title = if (isDownloadingThis) "拉取中…" else "本地播放",
+                                                    title = strings.text(if (isDownloadingThis) "拉取中…" else "本地播放"),
                                                     selected = true,
                                                     icon = Icons.Rounded.PlayArrow,
                                                     tint = colors.accent,
@@ -4500,6 +4604,25 @@ fun TransferHistoryScreen(
                             }
                         }
                     }
+                        if (canLoadMore || firstPageError) {
+                            item(key = "history-page-footer") {
+                                if (canLoadMore && !laterPageError && !isLoading) {
+                                    LaunchedEffect(nextPage) { loadHistory(reset = false) }
+                                }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                                    if (loadingPage) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.padding(12.dp).size(24.dp), strokeWidth = 2.dp,
+                                            color = colors.accent,
+                                        )
+                                    } else if (!isLoading) {
+                                        TextButton(onClick = {
+                                            scope.launch { loadHistory(reset = firstPageError) }
+                                        }) { Text(strings.text(if (firstPageError || laterPageError) "读取失败，重试" else "加载更多")) }
+                                    }
+                                }
+                            }
+                        }
                 }
             }
         }
@@ -4516,11 +4639,23 @@ fun TransferHistoryScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = if (isLoadingQueue && queueItems.isEmpty()) "整理队列" else "整理队列 (${queueItems.size})",
+                    text = if ((isLoadingQueue || queueReadFailed) && queueItems.isEmpty()) {
+                        strings.text("整理队列")
+                    } else {
+                        strings.text("整理队列 (%d)", queueItems.size)
+                    },
                     color = colors.textPrimary,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
                 )
+                if (queueReadFailed) {
+                    CinematicPanel(padding = 16.dp, showsShadow = false) {
+                        Column {
+                            Text(strings.text("暂时无法读取整理队列"), color = colors.textSecondary, fontSize = 14.sp)
+                            TextButton(onClick = { queueAttempt++ }) { Text(strings.text("重试")) }
+                        }
+                    }
+                }
                 if (isLoadingQueue && queueItems.isEmpty()) {
                     NativeCardListSkeleton(
                         style = SkeletonCardStyle.IconRow,
@@ -4528,17 +4663,20 @@ fun TransferHistoryScreen(
                         contentPadding = PaddingValues(0.dp),
                         scrollable = false,
                     )
-                } else if (queueItems.isEmpty()) {
+                } else if (queueItems.isEmpty() && !queueReadFailed) {
                     CinematicPanel(padding = 16.dp, showsShadow = false) {
-                        Text("当前整理队列空闲，新下载完成将自动入队识别刮削。", color = colors.textSecondary, fontSize = 14.sp)
+                        Text(strings.text("当前整理队列空闲，新下载完成将自动入队识别刮削。"), color = colors.textSecondary, fontSize = 14.sp)
                     }
                 } else {
                     queueItems.forEach { q ->
                         CinematicPanel(padding = 14.dp, showsShadow = false) {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(q.title, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    NativeAdaptiveBadge(q.state, tint = colors.accent)
+                                    Text(q.title.ifBlank { strings.text("未知文件") }, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    NativeAdaptiveBadge(
+                                        queueStateKey(q.state)?.let { strings.text(it) } ?: q.state,
+                                        tint = colors.accent,
+                                    )
                                 }
                                 Text(q.src, color = colors.textMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
@@ -4586,8 +4724,8 @@ fun TransferHistoryScreen(
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("删除整理记录：${rec.title}", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                Text("操作将同步至 MoviePilot 服务端，请谨慎选择是否连带清理磁盘/网盘文件。", color = colors.textMuted, fontSize = 12.sp)
+                Text(strings.text("删除整理记录：%@", rec.title), color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(strings.text("操作将同步至 MoviePilot 服务端，请谨慎选择是否连带清理磁盘/网盘文件。"), color = colors.textMuted, fontSize = 12.sp)
                 deleteModes.forEach { (optionLabel, deleteSrc, deleteDest) ->
                     CinematicPanel(
                         padding = 14.dp,
@@ -4605,6 +4743,7 @@ fun TransferHistoryScreen(
                                     records = records.filterNot { it.id == rec.id }
                                     totalCount = (totalCount - 1).coerceAtLeast(0)
                                     deleteTarget = null
+                                    reloadHistory()
                                 }
                                 snackbar?.showSnackbar(msg)
                             }
@@ -4616,7 +4755,7 @@ fun TransferHistoryScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = optionLabel,
+                                text = strings.text(optionLabel),
                                 color = if (deleteSrc && deleteDest) colors.danger else if (deleteSrc || deleteDest) colors.warning else colors.textPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
@@ -4637,6 +4776,9 @@ fun TransferHistoryScreen(
 @Composable
 private fun StorageTag(rawStorage: String, storages: List<StorageConfigDto>) {
     val colors = LocalMoviePilotColors.current
+    val storage = StorageIdentity.find(storages, rawStorage)
+    val fallbackKey = storageFallbackKey(rawStorage)
+    val label = storage?.name ?: if (fallbackKey != null) moviePilotText(fallbackKey) else rawStorage
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))
@@ -4647,30 +4789,47 @@ private fun StorageTag(rawStorage: String, storages: List<StorageConfigDto>) {
     ) {
         NativeEntityLogo(
             kind = "storage",
-            value = StorageIdentity.find(storages, rawStorage)?.type ?: rawStorage,
+            value = storage?.type ?: rawStorage,
             size = 13.dp,
             cornerRadius = 3.dp,
         )
-        Text(storageLabel(rawStorage, storages), color = colors.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Text(label, color = colors.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
     }
 }
 
 /** 优先实例名称；旧类型与未知引用保留兼容显示。 */
-private fun storageLabel(raw: String, storages: List<StorageConfigDto> = emptyList()): String = StorageIdentity.find(storages, raw)?.name ?: when (raw.lowercase()) {
+private fun storageLabel(raw: String, storages: List<StorageConfigDto> = emptyList()): String =
+    StorageIdentity.find(storages, raw)?.name ?: storageFallbackKey(raw) ?: raw
+
+/** 只翻译内置存储类型，未知引用仍使用原值。 */
+private fun storageFallbackKey(raw: String): String? = when (raw.lowercase()) {
     "smb" -> "SMB网络共享"
-    "local" -> "本地存储"
+    "local", "" -> "本地存储"
     "u115" -> "115网盘"
     "alipan" -> "阿里云盘"
     "rclone" -> "Rclone"
-    else -> raw.ifBlank { "本地存储" }
+    else -> if (raw.isBlank()) "本地存储" else null
 }
 
-private fun formatTransferMode(raw: String): String = when (raw.lowercase()) {
+/** 将已知整理方式映射到界面词条，保留其他服务端值。 */
+private fun transferModeKey(raw: String): String? = when (raw.lowercase()) {
     "copy" -> "复制"
     "move" -> "移动"
     "link" -> "硬链接"
     "softlink" -> "软链接"
-    else -> raw.ifBlank { "复制" }
+    "rclone_copy" -> "Rclone 复制"
+    "rclone_move" -> "Rclone 移动"
+    else -> if (raw.isBlank()) "复制" else null
+}
+
+/** 队列标签识别服务端状态码及旧客户端等待文案。 */
+private fun queueStateKey(raw: String): String? = when (raw.lowercase()) {
+    "running" -> "整理中"
+    "completed" -> "已完成"
+    "failed" -> "失败"
+    "cancelled" -> "已取消"
+    "pending", "waiting", "等待整理" -> "等待中"
+    else -> null
 }
 
 private fun formatFileSize(bytes: Long): String {

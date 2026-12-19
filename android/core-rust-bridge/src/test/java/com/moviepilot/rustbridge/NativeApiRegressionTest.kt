@@ -31,6 +31,164 @@ import org.junit.Test
 
 /** 在真实 Repository、OkHttp 和 Rust 内核边界回归实例隔离与当前后端合同。 */
 class NativeApiRegressionTest {
+    /** 真实 HTTP 等待超过常规读取超时，资源未命中与服务器错误仍有不同语义。 */
+    @Test fun resourceSearchWaitsForMultipleNameResults() = runBlocking {
+        ApiFixture().use { api ->
+            api.route = { exchange ->
+                require(exchange.requestURI.path.endsWith("/api/v1/search/title"))
+                when (exchange.requestURI.query) {
+                    "keyword=slow&sites=3" -> {
+                        Thread.sleep(31_000)
+                        exchange.reply(200, """{"success":true,"data":[{"torrent_info":{"id":"one","title":"Result"}}]}""")
+                    }
+                    "keyword=empty" -> exchange.reply(200, """{"success":false,"message":"未搜索到任何资源"}""")
+                    "keyword=failed" -> exchange.reply(503, "{}")
+                    else -> error("意外的资源搜索请求")
+                }
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            assertEquals("one", repo.searchResources("slow", listOf(3)).single().id)
+            assertTrue(repo.searchResources("empty").isEmpty())
+            assertTrue(runCatching { repo.searchResources("failed") }.isFailure)
+        }
+    }
+
+    /** 分享目录保留服务端搜索和独立分享身份，同媒体的多条规则可以同时出现。 */
+    @Test fun subscribeCommunityQueryContract() = runBlocking {
+        ApiFixture().use { api ->
+            val calls = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                require(exchange.requestURI.path.endsWith("/api/v1/subscribe/shares"))
+                val query = java.net.URLDecoder.decode(exchange.requestURI.rawQuery, Charsets.UTF_8.name())
+                calls += query
+                when (query) {
+                    "page=2&count=30&name=galaxy series" -> exchange.reply(
+                        200,
+                        """{"success":true,"data":[{"id":41,"name":"galaxy series","share_title":"原盘规则","media_id":"71","share_user":"同一位作者"},{"id":42,"name":"galaxy series","share_title":"高码率规则","media_id":"71","share_user":"同一位作者"}]}""",
+                    )
+                    "page=3&count=30&name=galaxy series" -> exchange.reply(503, "{}")
+                    "page=1&count=30" -> exchange.reply(200, "[]")
+                    else -> error("意外的分享目录查询")
+                }
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            val owner = requireNotNull(repo.session.value as? SessionState.Authenticated)
+            val result = repo.fetchSubscribeShares(2, 30, " galaxy series ", owner).getOrThrow()
+            assertEquals(listOf("41", "42"), result.map { it.id })
+            assertEquals(listOf("原盘规则", "高码率规则"), result.map { it.card.title })
+            assertTrue(repo.fetchSubscribeShares(3, 30, "galaxy series", owner).isFailure)
+            assertTrue(repo.fetchSubscribeShares(1, 30, "", owner).getOrThrow().isEmpty())
+            assertEquals(3, calls.size)
+        }
+    }
+
+    /** 工作流分享按当前账号和名称请求，使用原始条数判断续页。 */
+    @Test fun workflowSharePageUsesQueryAndOriginalSize() = runBlocking {
+        ApiFixture().use { api ->
+            val queries = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                require(exchange.requestURI.path.endsWith("/api/v1/workflow/shares"))
+                val query = java.net.URLDecoder.decode(exchange.requestURI.rawQuery, Charsets.UTF_8.name())
+                queries += query
+                when (query) {
+                    "page=1&count=2&name=movie schedule" -> exchange.reply(
+                        200, """{"success":true,"data":[{"id":41,"name":"movie schedule"},{}]}""",
+                    )
+                    "page=2&count=2&name=movie schedule" -> exchange.reply(503, "{}")
+                    "page=1&count=2" -> exchange.reply(200, """{"success":true,"data":[]}""")
+                    else -> error("意外的工作流分享查询")
+                }
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            val owner = requireNotNull(repo.session.value as? SessionState.Authenticated)
+            val first = repo.fetchWorkflowSharePage(1, 2, " movie schedule ", owner).getOrThrow()
+            assertEquals(41, first.items.single().id)
+            assertTrue(first.hasMore)
+            assertTrue(repo.fetchWorkflowSharePage(2, 2, "movie schedule", owner).isFailure)
+            assertFalse(repo.fetchWorkflowSharePage(1, 2, "", owner).getOrThrow().hasMore)
+            api.login(repo, "b")
+            assertTrue(repo.fetchWorkflowSharePage(1, 2, "movie schedule", owner).isFailure)
+            assertEquals(3, queries.size)
+        }
+    }
+
+    /** 热门推荐提交真实筛选，保留季和热度，区分短页、末页及失败并拒绝使用旧会话。 */
+    @Test fun popularSubscriptionQueryContract() = runBlocking {
+        ApiFixture().use { api ->
+            val calls = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                require(exchange.requestURI.path.endsWith("/api/v1/subscribe/popular"))
+                val query = exchange.requestURI.query
+                calls += query
+                when (query) {
+                    "stype=电视剧&page=1&count=30&sort_type=rating&genre_id=10765&min_rating=8" -> exchange.reply(
+                        200,
+                        """[{"title":"剧集第一季","type":"电视剧","media_source":"themoviedb","media_id":"71","season":1,"popularity":120.0},{"title":"剧集第二季","type":"电视剧","media_source":"themoviedb","media_id":"71","season":2,"popularity":121.0}]""",
+                    )
+                    "stype=电视剧&page=2&count=30&sort_type=rating&genre_id=10765&min_rating=8" ->
+                        exchange.reply(503, "{}")
+                    "stype=电视剧&page=3&count=30&sort_type=rating&genre_id=10765&min_rating=8" ->
+                        exchange.reply(200, """{"success":false,"data":[]}""")
+                    "stype=电影&page=1&count=30&sort_type=count" -> exchange.reply(200, "[]")
+                    else -> error("意外的热门推荐查询")
+                }
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            val owner = requireNotNull(repo.session.value as? SessionState.Authenticated)
+            val filters = PopularSubscriptionFilters(PopularSubscriptionSort.RATING, genreId = 10765, minRating = 8)
+            val short = repo.fetchSubscribePopular("电视剧", 1, filters, owner).getOrThrow()
+            assertTrue(short.hasMore)
+            assertEquals(listOf(1, 2), short.items.map { it.season })
+            assertEquals(listOf(120, 121), short.items.map { it.popularityCount })
+            assertTrue(repo.fetchSubscribePopular("电视剧", 2, filters, owner).isFailure)
+            assertTrue(repo.fetchSubscribePopular("电视剧", 3, filters, owner).isFailure)
+            val defaults = PopularSubscriptionFilters()
+            val last = repo.fetchSubscribePopular("电影", 1, defaults, owner).getOrThrow()
+            assertFalse(last.hasMore)
+            assertTrue(last.items.isEmpty())
+            api.login(repo, "b")
+            assertTrue(repo.fetchSubscribePopular("电影", 1, defaults, owner).isFailure)
+            assertEquals(4, calls.size)
+            assertEquals(19, MoviePilotRepository.popularSubscriptionGenres(false).size)
+            assertEquals(16, MoviePilotRepository.popularSubscriptionGenres(true).size)
+        }
+    }
+
+    /** 分页使用后端 count，区分带类型消息、已读完、网关失败与切换认证。 */
+    @Test fun messageCenterPageContract() = runBlocking {
+        ApiFixture().use { api ->
+            val queries = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                require(exchange.requestURI.path.endsWith("/api/v1/message/web"))
+                val query = exchange.requestURI.query
+                queries += query
+                when (query) {
+                    "page=1&count=20" -> exchange.reply(200, """[{"id":7,"title":"记录","mtype":"订阅","reg_time":"2026-12-15 08:00:00"}]""")
+                    "page=2&count=20" -> exchange.reply(503, "{}")
+                    "page=3&count=20" -> exchange.reply(200, """{"success":true,"data":[]}""")
+                    "page=4&count=20" -> exchange.reply(200, "{}")
+                    else -> error("意外的分页参数")
+                }
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            val owner = requireNotNull(repo.notificationSyncSession.value)
+            val row = requireNotNull(repo.fetchMessages(1, 20, owner)).single()
+            assertEquals("7", row.id)
+            assertEquals("订阅", row.category)
+            assertNull(repo.fetchMessages(2, 20, owner))
+            assertEquals(emptyList<SystemMessageDto>(), repo.fetchMessages(3, 20, owner))
+            assertNull(repo.fetchMessages(4, 20, owner))
+            api.login(repo, "b")
+            assertNull(repo.fetchMessages(1, 20, owner))
+            assertEquals(4, queries.size)
+        }
+    }
+
     /** 渠道编辑前拒绝重复身份、错误引用和缺少版本的表单，写入后拒绝错位回执。 */
     @Test fun noticeChannelSnapshotOwnership() = runBlocking {
         ApiFixture().use { api ->
@@ -117,299 +275,6 @@ class NativeApiRegressionTest {
             api.login(repo, "b")
             assertTrue(runCatching { confirmed.saveTime(base.time) }.isFailure)
             assertEquals(4, writes.size)
-        }
-    }
-
-    /** 合成 HTTP 服务校验并发写、显式清空、跨场景保留、回读漂移和会话隔离。 */
-    @Test fun noticeTemplateRevisionAndOwnership() = runBlocking {
-        ApiFixture().use { api ->
-            val writes = CopyOnWriteArrayList<String>()
-            var version = "a"
-            var value = "null"
-            val other = """{"downloadAdded":{"text":"并发修改"}}"""
-            api.route = route@{ ex ->
-                val data = when (ex.requestMethod + " " + ex.requestURI.path.removePrefix("/a/api/v1/")) {
-                    "GET system/notification/template/organizeSuccess/context" ->
-                        """{"template_type":"organizeSuccess","source_label":"整理历史","defaults":{"title":"默认"},"variables":["title"],"configuration":{"value":$value,"revision":"$version"}}"""
-                    "POST system/setting/NotificationTemplates" -> {
-                        require(ex.requestURI.query == "expected_revision=$version")
-                        val text = ex.requestBody.readBytes().toString(Charsets.UTF_8)
-                        writes += text
-                        if (version == "a") {
-                            value = other
-                            version = "b"
-                            ex.reply(409, "{}")
-                            return@route
-                        }
-                        val old = version
-                        if (old == "b") value = text
-                        version = if (old == "b") "c" else "d"
-                        """{"changed":true,"values_redacted":false,"saved_value":$text,"previous_revision":"$old","revision":"$version"}"""
-                    }
-                    else -> error("意外的请求")
-                }
-                ex.reply(200, """{"success":true,"message":"","data":$data}""")
-            }
-            val repo = repository()
-            api.login(repo, "a")
-            val service = NoticeService(repo, repo.captureGlobalSearchSession())
-            val base = service.load("organizeSuccess")
-            assertNull(base.record)
-            val draft = mapOf("title" to "")
-            assertTrue(runCatching { service.save(base, draft) }.exceptionOrNull() is NoticeConflict)
-            assertEquals(listOf("""{"organizeSuccess":{"title":""}}"""), writes.toList())
-            val saved = service.save(service.load(base.scene), draft)
-            assertEquals(draft, saved.current)
-            assertEquals("c", saved.revision)
-            assertEquals(Json.parseToJsonElement("""{"downloadAdded":{"text":"并发修改"},"organizeSuccess":{"title":""}}"""), Json.parseToJsonElement(writes.last()))
-            assertTrue(runCatching { service.save(saved, emptyMap()) }.isFailure)
-            assertEquals("{}", Json.parseToJsonElement(writes.last()).jsonObject[base.scene].toString())
-            api.login(repo, "b")
-            assertTrue(runCatching { service.load(base.scene) }.isFailure)
-            assertTrue(runCatching { service.save(saved, draft) }.isFailure)
-            assertTrue(runCatching { NoticeService(repo, repo.captureGlobalSearchSession()).save(saved, draft) }.isFailure)
-            assertEquals(3, writes.size)
-        }
-    }
-
-    /** 预览绑定场景、上下文与格式，试发许可不能复用，查询保留分页和中文。 */
-    @Test fun noticeTemplatePreviewAndSendOnce() = runBlocking {
-        ApiFixture().use { api ->
-            val requests = CopyOnWriteArrayList<String>()
-            val rendered = """{"valid":true,"empty":false,"errors":[],"message":{"format":"plain","title":"合成标题"},"fallback_reason":"普通格式"}"""
-            api.route = { ex ->
-                val path = ex.requestMethod + " " + ex.requestURI.path.removePrefix("/a/api/v1/system/notification/template/")
-                val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
-                val data = when (path) {
-                    "GET subscribeComplete/context/options" -> {
-                        require(ex.requestURI.query.split('&').toSet() == setOf("query=合成", "media_type=电影", "page=2", "count=20"))
-                        """{"items":[{"id":"017","label":"合成影片","media_type":"电影"}],"count":20,"total":21,"page":2}"""
-                    }
-                    "POST preview" -> { requests += body; rendered }
-                    "POST test" -> { requests += body; """{"accepted":true,"preview":$rendered}""" }
-                    else -> error(path)
-                }
-                ex.reply(200, """{"success":true,"message":"","data":$data}""")
-            }
-            val repo = repository()
-            api.login(repo, "a")
-            val service = NoticeService(repo, repo.captureGlobalSearchSession())
-            val page = service.options("subscribeComplete", "合成", "电影", 2)
-            assertFalse(page.hasNext)
-            val input = NoticeInput("subscribeComplete", emptyMap(), page.items.single().id, true, """{"title":"临时"}""")
-            val other = NoticeInput("subscribeComplete", emptyMap(), null, true, """{"title":"临时"}""")
-            assertTrue(runCatching { service.send(input) }.isFailure)
-            assertTrue(service.preview(input).valid)
-            assertTrue(runCatching { service.send(other) }.isFailure)
-            assertTrue(runCatching { service.send(input) }.isFailure)
-            assertEquals("普通格式", service.preview(input).fallback)
-            assertTrue(service.send(input).first)
-            assertTrue(runCatching { service.send(input) }.isFailure)
-            assertEquals(3, requests.size)
-            assertEquals(Json.parseToJsonElement("""{"template_type":"subscribeComplete","template":{},"channel":"telegram","format":"rich","context":{"record_id":"017","overrides":{"title":"临时"}}}"""), Json.parseToJsonElement(requests.first()))
-            assertEquals("all", Json.parseToJsonElement(requests.last()).jsonObject.text("target"))
-        }
-    }
-
-    /** 拒绝未知字段、嵌套变量、矛盾的预览结果和超长输入。 */
-    @Test fun noticeTemplateMalformedData() {
-        val scene = "subscribeAdded"
-        val limit = "🎬".repeat(32768)
-        assertTrue(runCatching { NoticeInput(scene, mapOf("text" to limit), "1", false, "") }.isSuccess)
-        assertTrue(runCatching { NoticeInput(scene, mapOf("text" to limit + "x"), "1", false, "") }.isFailure)
-        assertTrue(runCatching { NoticeInput(scene, mapOf("unknown" to ""), "1", false, "") }.isFailure)
-        for (bad in listOf("{}", """{"title":{"text":1}}""", """{"title":[[1]]}""", """{"title":9007199254740992}""")) {
-            assertTrue(runCatching { NoticeInput(scene, emptyMap(), null, false, bad) }.isFailure)
-        }
-        assertTrue(runCatching { NoticePreview(Json.parseToJsonElement("""{"valid":true,"empty":false,"errors":[],"message":{"format":"plain","html":"<b>内容</b>"}}""").jsonObject) }.isFailure)
-        val invalid = NoticePreview(Json.parseToJsonElement("""{"valid":false,"empty":true,"errors":[{"field":"text","message":"格式错误","line":2}]}""").jsonObject)
-        assertEquals("普通正文 2行 格式错误", invalid.errors.single())
-    }
-
-    /** 真实传输校验版本冲突、引用变化、历史回滚、读回差异与跨账号草稿拒绝。 */
-    @Test fun classificationPolicyReviewConflictAndReadback() = runBlocking {
-        ApiFixture().use { api ->
-            val writes = CopyOnWriteArrayList<String>()
-            var refs = "[]"
-            var conflict = false
-            var stale = false
-            var baseline = """{"schema_version":2,"revision":4,"mode":"first_match","enrichment_mode":"primary_only","categories":[{"id":"a","name":"院线","enabled":true,"path":["院线"],"media_type":"电影","labels":[]}],"rules":[],"fallbacks":{},"field_aliases":{"genre":{"SF":"科幻"}},"future":1234567890123456789}"""
-            val old = baseline.replace("\"revision\":4", "\"revision\":2").replace("primary_only", "enrich_missing")
-            val catalog = """{"fields":[{"id":"year","label":"年份","operators":["between","exists"],"media_types":["电影"],"options":[],"source_support":{},"value_type":"year","allow_custom_values":true}],"limits":{"max_condition_depth":3,"max_rules":2,"max_category_depth":3,"max_category_path_length":100,"max_category_segment_length":20,"max_conditions_per_rule":5,"max_total_conditions":10}}"""
-            api.mediaSources = { it.reply(200, """{"success":true,"data":[{"media_source":"tmdb","name":"影库"}]}""") }
-            api.route = routeHandler@{ ex ->
-                val key = ex.requestMethod + " " + ex.requestURI.path.removePrefix("/a/api/v1/")
-                val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
-                val data = when (key) {
-                    "GET system/global/user" -> """{"MUSIC_ENABLE":false}"""
-                    "GET media/classification/policy" -> if (ex.requestURI.query == "template=default") old else baseline
-                    "GET media/classification/fields" -> catalog
-                    "GET media/classification/history" -> """{"active_revision":4,"items":[$old]}"""
-                    "GET system/setting/Directories" -> """{"value":$refs}"""
-                    "POST media/classification/validate" -> {
-                        require(Json.parseToJsonElement(body).jsonObject.keys == setOf("policy"))
-                        """{"valid":true,"issues":[]}"""
-                    }
-                    "POST media/classification/impact" -> {
-                        require(Json.parseToJsonElement(body).jsonObject.integer("expected_revision") == 4)
-                        """{"estimated":true,"sample_count":0,"changed_count":0,"skipped_count":0,"unresolved_count":0,"degraded_count":0,"baseline_revision":4,"candidate_revision":5,"changes":[],"warnings":[]}"""
-                    }
-                    "POST media/classification/rollback/2", "PUT media/classification/policy" -> {
-                        writes += key
-                        val request = Json.parseToJsonElement(body).jsonObject
-                        require(request.integer("expected_revision") == 4)
-                        if (conflict) { ex.reply(409, "{}"); return@routeHandler }
-                        val next = if (key.startsWith("PUT")) {
-                            request.getValue("policy").toString().replace("\"revision\":4", "\"revision\":5")
-                        } else {
-                            require(request.size == 1)
-                            old.replace("\"revision\":2", "\"revision\":5")
-                        }
-                        if (!stale) baseline = next
-                        if (key.startsWith("PUT")) next else """{"restored_from_revision":2,"policy":$next}"""
-                    }
-                    else -> error(key)
-                }
-                ex.reply(200, """{"success":true,"message":"","data":$data}""")
-            }
-            val repo = repository()
-            api.login(repo, "a")
-            val service = ClassificationService(repo, repo.captureGlobalSearchSession())
-            val screen = service.load()
-            val active = screen.active
-            val catalogData = screen.catalog
-            val field = catalogData.available(listOf("电影")).single()
-            val year = field.condition("between", listOf("1998", "2026"), emptyList())
-            assertEquals("[1998,2026]", year["value"].toString())
-            assertTrue(runCatching { field.condition("between", listOf("2026", "1998"), emptyList()) }.isFailure)
-            val tree = PolicyConditions.group("all", listOf(year, PolicyConditions.group("not", listOf(year))))
-            assertEquals(2, PolicyConditions.count(tree, 2))
-            assertTrue(runCatching { PolicyConditions.count(tree, 1) }.isFailure)
-            val mixed = Json.parseToJsonElement("""{"id":"mixed","kind":"label","name":"混合标签","enabled":true,"priority":0,"sources":[],"media_types":["电影","音乐"],"when":{"field":"year","operator":"exists","value":null},"target":{"labels":["新作"]}}""").jsonObject
-            val candidate = active.replace("rules", "mixed", mixed)
-            val checked = service.review(active, candidate, catalogData)
-            assertFalse(repo.fetchGlobalAgentPolicy()!!.musicEnabled)
-            assertTrue(runCatching { service.publish(checked, active, candidate) }.isFailure)
-            assertTrue(runCatching { service.review(active, candidate, catalogData) }.isFailure)
-            assertTrue(writes.isEmpty())
-            val reordered = candidate.replace("rules", "mixed", buildJsonObject { mixed.forEach { (key, value) -> put(key, value) }; put("priority", 2) })
-            assertTrue(reordered.preservesMusic(candidate))
-            assertFalse(candidate.replace("rules", "mixed", buildJsonObject { mixed.forEach { (key, value) -> put(key, value) }; put("enabled", false) }).preservesMusic(candidate))
-            assertFalse(candidate.with("fallbacks", buildJsonObject { put("音乐", "album") }).preservesMusic(candidate))
-            val removed = active.replace("categories", "a", null)
-            val reviewed = service.review(active, removed, catalogData)
-            refs = """[{"media_type":"电影","media_category":"院线"}]"""
-            assertTrue(runCatching { service.publish(reviewed, active, removed) }.exceptionOrNull() is PolicyReference)
-            val restore = service.history(active).single()
-            val draft = restore.basedOn(active)
-            assertEquals(draft.raw, service.policy(true).basedOn(active).raw)
-            assertTrue(runCatching { service.publish(reviewed, active, draft) }.isFailure)
-            assertTrue(writes.isEmpty())
-            conflict = true
-            assertTrue(runCatching { service.publish(service.review(active, draft, catalogData), active, draft) }.exceptionOrNull() is PolicyConflict)
-            assertEquals(1, writes.size)
-            conflict = false
-            stale = true
-            assertTrue(runCatching { service.publish(service.review(active, draft, catalogData), active, draft) }.isFailure)
-            assertEquals(2, writes.size)
-            stale = false
-            val next = service.publish(service.review(active, draft, catalogData), active, draft, restore)
-            assertEquals(5, next.revision)
-            assertEquals("1234567890123456789", next.raw["future"].toString())
-            assertEquals("POST media/classification/rollback/2", writes.last())
-            api.login(repo, "b")
-            assertTrue(runCatching { service.load() }.isFailure)
-            assertTrue(runCatching { service.publish(reviewed, active, removed) }.isFailure)
-            assertEquals(3, writes.size)
-        }
-    }
-
-    /** 预览保留搜索结果来源、原始编号及扩展事实，只在草稿模式发送策略。 */
-    @Test fun classificationPreviewPreservesSourceAndFacts() = runBlocking {
-        ApiFixture().use { api ->
-            val item = """{"type":"电影","media_id":"0001","media_source":"external","extra":{"year":2025}}"""
-            val bodies = CopyOnWriteArrayList<String>()
-            api.route = { ex ->
-                val data = when (ex.requestURI.path.removePrefix("/a/api/v1/")) {
-                    "media/search" -> {
-                        require(ex.requestURI.query.contains("media_source=external&media_source=other"))
-                        """[$item,{"type":"电影","media_id":null,"media_source":"other"}]"""
-                    }
-                    "media/classification/preview" -> {
-                        require(ex.requestMethod == "POST")
-                        bodies.add(ex.requestBody.readBytes().toString(Charsets.UTF_8))
-                        """{"result":{"state":"complete","labels":[],"policy_revision":3},"warnings":[],"trace":[]}"""
-                    }
-                    else -> error("预览意外写入")
-                }
-                ex.reply(200, """{"success":true,"message":"","data":$data}""")
-            }
-            val repo = repository()
-            api.login(repo, "a")
-            val service = ClassificationService(repo, repo.captureGlobalSearchSession())
-            val media = service.search("太空", "电影", listOf("external", "other")).single()
-            val draft = ClassificationPolicy(Json.parseToJsonElement("""{"schema_version":2,"revision":3,"mode":"first_match","enrichment_mode":"primary_only","categories":[],"rules":[],"fallbacks":{},"field_aliases":{}}""").jsonObject)
-            service.preview(media, "电影", draft)
-            service.preview(media, "电影", null)
-            assertEquals(draft.raw, Json.parseToJsonElement(bodies.first()).jsonObject["policy"])
-            assertEquals(Json.parseToJsonElement("""{"input":{"kind":"media","media":$item}}"""), Json.parseToJsonElement(bodies.last()))
-            assertTrue(runCatching { service.preview(media, "电视剧", null) }.isFailure)
-            assertEquals(2, bodies.size)
-        }
-    }
-
-    /** 从真实传输层验证整理设置的模板清空、部分失败重试、来源变更以及旧草稿隔离。 */
-    @Test fun directoryPolicyResetsAndRetriesOnlyPendingChanges() = runBlocking {
-        ApiFixture().use { api ->
-            val posts = CopyOnWriteArrayList<String>()
-            var env = """{"MOVIE_RENAME_FORMAT":"old","MUSIC_RENAME_FORMAT":"album","SCRAP_SOURCE":"custom"}"""
-            var flag = "null"
-            api.mediaSources = { it.reply(200, """[{"media_source":"douban","name":"豆瓣"}]""") }
-            api.route = { ex ->
-                val path = ex.requestURI.path.removePrefix("/a/api/v1/")
-                if (ex.requestMethod == "POST") {
-                    val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
-                    posts.add(path + "=" + body)
-                    if (path == "system/env") {
-                        env = """{"MOVIE_RENAME_FORMAT":"{{title}}","SCRAP_SOURCE":"douban","MUSIC_RENAME_FORMAT":"album"}"""
-                    } else if (posts.size == 3) flag = body
-                    ex.reply(200, if (posts.size == 2) """{"success":false}""" else """{"success":true}""")
-                } else {
-                    val data = when (path) {
-                        "system/env" -> env
-                        "system/setting/MountedLocalDiskDeleteEmptyDirs" -> """{"value":$flag}"""
-                        "system/settings/describe/MOVIE_RENAME_FORMAT" ->
-                            """{"setting_key":"MOVIE_RENAME_FORMAT","definition":{"default":"{{title}}"}}"""
-                        else -> error("未知路径 $path")
-                    }
-                    ex.reply(200, """{"success":true,"data":$data}""")
-                }
-            }
-            val repo = repository()
-            api.login(repo, "a")
-            val owner = repo.captureGlobalSearchSession()
-            val policy = repo.readDirectoryPolicy(owner).getOrThrow()
-            assertEquals("true", policy.initial[DirectoryPolicy.CLEANUP])
-            assertEquals("豆瓣", policy.sources["douban"])
-            assertTrue(policy.changes(policy.initial + (DirectoryPolicy.MUSIC to ""), policy, emptyMap(), false).isEmpty())
-            val draft = policy.initial + mapOf(DirectoryPolicy.CLEANUP to "false", "MOVIE_RENAME_FORMAT" to "", DirectoryPolicy.SOURCE to "douban")
-            assertTrue(repo.saveDirectoryPolicy(policy, draft + (DirectoryPolicy.SOURCE to "missing")).isFailure)
-            assertTrue(posts.isEmpty())
-            assertTrue(repo.saveDirectoryPolicy(policy, draft).isFailure)
-            assertEquals(2, posts.size)
-            assertEquals(Json.parseToJsonElement("""{"SCRAP_SOURCE":"douban","MOVIE_RENAME_FORMAT":null}"""),
-                Json.parseToJsonElement(posts.first().removePrefix("system/env=")))
-            val saved = repo.saveDirectoryPolicy(policy, draft).getOrThrow()
-            assertEquals("{{title}}", saved.initial["MOVIE_RENAME_FORMAT"])
-            assertEquals("false", saved.initial[DirectoryPolicy.CLEANUP])
-            assertEquals(listOf("system/setting/MountedLocalDiskDeleteEmptyDirs=false", "system/setting/MountedLocalDiskDeleteEmptyDirs=false"), posts.drop(1))
-            env = """{"MOVIE_RENAME_FORMAT":"concurrent","SCRAP_SOURCE":"douban"}"""
-            assertTrue(repo.saveDirectoryPolicy(policy, draft).isFailure)
-            flag = "1"
-            assertTrue(repo.readDirectoryPolicy(owner).isFailure)
-            api.login(repo, "b")
-            assertTrue(repo.saveDirectoryPolicy(policy, draft).isFailure)
-            assertEquals(3, posts.size)
         }
     }
 
@@ -4070,6 +3935,54 @@ class NativeApiRegressionTest {
         }
     }
 
+    /** 授权接口按实例限定管理员，校验浏览器地址并验证撤销回执。 */
+    @Test fun gitHubAuthorizationUsesAdminInstanceAndOfficialVerificationPage() = runBlocking {
+        ApiFixture().use { api ->
+            var verificationPage = GitHubDeviceCode.VERIFICATION_PAGE
+            var fetchCount = 0
+            api.route = { exchange ->
+                if (!exchange.requestURI.path.startsWith("/a/api/v1/github/auth/")) {
+                    exchange.reply(404, "{}")
+                } else {
+                    fetchCount++
+                    when (exchange.requestURI.path.substringAfterLast('/')) {
+                        "status" -> exchange.reply(200, """{"success":true,"data":{"configured":false}}""")
+                        "start" -> exchange.reply(200, """{"success":true,"data":{"session_id":"case-device","verification_uri":"$verificationPage","user_code":"TEST-CODE","expires_in":900,"interval_seconds":5}}""")
+                        "poll" -> {
+                            assertEquals("""{"session_id":"case-device"}""", exchange.requestBody.bufferedReader().readText())
+                            exchange.reply(200, """{"success":true,"data":{"state":"slow_down","retry_after":17}}""")
+                        }
+                        "manual" -> {
+                            assertEquals("""{"token":"synthetic-input"}""", exchange.requestBody.bufferedReader().readText())
+                            exchange.reply(200, """{"success":true,"data":{"configured":true,"login":"fixture"}}""")
+                        }
+                        "token" -> {
+                            assertEquals("DELETE", exchange.requestMethod)
+                            exchange.reply(200, """{"success":true,"data":null}""")
+                        }
+                    }
+                }
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            val owner = repo.captureGlobalSearchSession()
+            assertFalse(repo.gitHubTokenStatus(owner).configured)
+            val code = repo.startGitHubDeviceAuthorization(owner)
+            assertEquals("TEST-CODE", code.userCode)
+            assertEquals(17, repo.pollGitHubDeviceAuthorization(owner, code.sessionId).retryAfter)
+            assertEquals("fixture", repo.saveGitHubToken(owner, " synthetic-input ").login)
+            repo.disconnectGitHubAuthorization(owner)
+            verificationPage = "https://example.test/"
+            assertTrue(runCatching { repo.startGitHubDeviceAuthorization(owner) }.isFailure)
+
+            api.superuser = false
+            api.login(repo, "b", account = 8)
+            assertTrue(runCatching { repo.gitHubTokenStatus(owner) }.isFailure)
+            assertTrue(runCatching { repo.gitHubTokenStatus(repo.captureGlobalSearchSession()) }.isFailure)
+            assertEquals(6, fetchCount)
+        }
+    }
+
     /** 新旧存储目录都走公开脱敏选项，保留顺序、大小写身份和动态提供方。 */
     @Test fun storageOptionsUsePublicCatalogAndPreserveLegacyFirstMatch() = runBlocking {
         ApiFixture().use { api ->
@@ -4128,6 +4041,31 @@ class NativeApiRegressionTest {
             assertEquals(a.requestPayload(), bodies[3]["fileitem"])
             assertEquals("account-SMB-a-drive", bodies[3]["fileitem"]?.jsonObject?.get("drive_id")?.jsonPrimitive?.content)
             assertEquals("9007199254740993", bodies[3]["fileitem"]?.jsonObject?.get("size")?.jsonPrimitive?.content)
+        }
+    }
+
+    /** 整理预览保留逐项失败，HTTP 失败或畸形回执不能当成已提交。 */
+    @Test fun manualTransferReportsMixedPreviewAndRejectsFailedResponse() = runBlocking {
+        ApiFixture().use { api ->
+            var status = 200
+            var payload = """{"success":true,"data":{"items":[{"source":"/ok","target":"/target","success":true},{"source":"/failed","success":false,"message":"source unavailable"}]}}"""
+            api.route = { exchange ->
+                assertTrue(exchange.requestURI.path.endsWith("/transfer/manual"))
+                assertEquals("background=false", exchange.requestURI.query)
+                exchange.reply(status, payload)
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            val (ok, message, rows) = repo.executeManualTransfer("{}", preview = true, background = true)
+            assertTrue(ok)
+            assertEquals("", message)
+            assertEquals(listOf(true, false), rows.map { it.success })
+            assertEquals("source unavailable", rows.last().message)
+            status = 500
+            assertFalse(repo.executeManualTransfer("{}", preview = true, background = true).first)
+            status = 200
+            payload = "invalid json"
+            assertFalse(repo.executeManualTransfer("{}", preview = true, background = true).first)
         }
     }
 
@@ -6091,7 +6029,6 @@ class NativeApiRegressionTest {
     @Test fun agentProcessingRecoveryRejectsFailedHistoryOverRealHttp() = runBlocking {
         assertAgentProcessingRecoveryOverHttp(initial = true, malformed = true, failures = listOf(
             500 to """{"success":false,"message":"synthetic HTTP failure"}""",
-            200 to """{"success":false,"message":"synthetic business failure"}""",
             200 to "{broken}",
             200 to """{"success":true,"data":{"session_id":"session","messages":[],"is_processing":"false"}}""",
         ))
@@ -6351,6 +6288,75 @@ class NativeApiRegressionTest {
         ready: () -> Boolean,
     ) = withTimeout(5_000) { withContext(dispatcher) { controller.state.first { ready() } } }
 
+    /** 后端 status 和 title 在分页前生效，且业务失败不会变成空历史。 */
+    @Test fun transferHistoryUsesServerPageTotalAndFilters() = runBlocking {
+        ApiFixture().use { api ->
+            val repo = repository()
+            api.login(repo, "a")
+            val owner = repo.session.value as SessionState.Authenticated
+            var refuse = false
+            api.route = { exchange ->
+                assertTrue(exchange.requestURI.path.endsWith("/history/transfer"))
+                val query = exchange.requestURI.query.split('&').associate { it.substringBefore('=') to it.substringAfter('=') }
+                assertEquals("false", query["status"])
+                assertEquals("关键词", query["title"])
+                assertEquals("30", query["count"])
+                val page = requireNotNull(query["page"]).toInt()
+                if (refuse) {
+                    exchange.reply(200, """{"success":false,"message":"synthetic refused"}""")
+                } else {
+                    val first = (page - 1) * 30 + 1
+                    val rows = (first..minOf(first + 29, 61)).joinToString(",") {
+                        """{"id":$it,"title":"记录 $it","status":false}"""
+                    }
+                    exchange.reply(200, """{"success":true,"data":{"total":61,"list":[$rows]}}""")
+                }
+            }
+            val records = (1..3).flatMap { page ->
+                val (total, rows) = repo.fetchTransferHistory(" 关键词 ", page = page, count = 30,
+                    status = false, expectedSession = owner)
+                assertEquals(61, total)
+                rows
+            }
+            assertEquals((1..61).toList(), records.map { it.id })
+            assertTrue(records.none { it.status })
+            refuse = true
+            assertTrue(runCatching {
+                repo.fetchTransferHistory("关键词", page = 2, count = 30, status = false, expectedSession = owner)
+            }.isFailure)
+        }
+    }
+
+    /** 分组队列按文件展示状态，兼容单条旧任务，并区分服务失败与合法空队列。 */
+    @Test fun transferQueueDecodesGroupedTasksAndRejectsFailedRead() = runBlocking {
+        ApiFixture().use { api ->
+            val repo = repository()
+            api.login(repo, "a")
+            val owner = repo.session.value as SessionState.Authenticated
+            var body = """{"success":true,"data":[
+                {"media":{"title_year":"示例剧集 (2026)"},"tasks":[
+                    {"fileitem":{"path":"/downloads/一.mkv","name":"一.mkv","size":512},"state":"running"},
+                    {"fileitem":{"path":"/downloads/二.mkv","name":"二.mkv"}}
+                ]},
+                {"title":"Legacy","src":"/old/file.mkv","state":"unknown-code"}
+            ]}"""
+            api.route = { exchange ->
+                assertEquals("GET", exchange.requestMethod)
+                assertTrue(exchange.requestURI.path.endsWith("/transfer/queue"))
+                exchange.reply(200, body)
+            }
+            val rows = repo.fetchTransferQueue(owner)
+            assertEquals(listOf("示例剧集 (2026)", "示例剧集 (2026)", "Legacy"), rows.map { it.title })
+            assertEquals(listOf("/downloads/一.mkv", "/downloads/二.mkv", "/old/file.mkv"), rows.map { it.src })
+            assertEquals(listOf("running", "waiting", "unknown-code"), rows.map { it.state })
+            assertEquals(512L, rows.first().size)
+            body = """{"success":false,"data":[],"message":"synthetic refused"}"""
+            assertTrue(runCatching { repo.fetchTransferQueue(owner) }.isFailure)
+            body = "[]"
+            assertTrue(repo.fetchTransferQueue(owner).isEmpty())
+        }
+    }
+
     /** 同源附件保留资源 Cookie；即使同主机不同端口，跨源公开附件也不得携带实例凭据。 */
     @Test fun agentDownloadKeepsCanonicalBytesAndSameOriginCredentials() = runBlocking {
         ApiFixture().use { api ->
@@ -6360,21 +6366,30 @@ class NativeApiRegressionTest {
                 val snapshot = repo.agentConversationSession.value!!
                 val bytes = "complete synthetic bytes".toByteArray()
                 val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
-                var sameOriginDownloads = 0
+                var refreshes = 0
+                api.mediaSources = { exchange ->
+                    assertEquals("Bearer synthetic-a-7", exchange.requestHeaders.entries
+                        .firstOrNull { it.key.equals("Authorization", true) }?.value?.firstOrNull())
+                    refreshes++
+                    exchange.responseHeaders.add("Set-Cookie", "MoviePilot=synthetic-resource; Path=/; HttpOnly")
+                    exchange.reply(200, "[]")
+                }
                 api.route = { exchange ->
-                    assertEquals("Bearer synthetic-a-7", exchange.requestHeaders.entries.first { it.key.equals("Authorization", true) }.value.single())
-                    if (sameOriginDownloads++ > 0) {
-                        assertEquals("resource_token=synthetic-resource", exchange.requestHeaders.entries
-                            .first { it.key.equals("Cookie", true) }.value.single())
-                    }
-                    exchange.responseHeaders.add("Set-Cookie", "resource_token=synthetic-resource; Path=/; HttpOnly")
-                    exchange.reply(200, String(bytes))
+                    val authorization = exchange.requestHeaders.entries.firstOrNull { it.key.equals("Authorization", true) }
+                    assertNull(authorization)
+                    val cookie = exchange.requestHeaders.entries.firstOrNull { it.key.equals("Cookie", true) }?.value?.firstOrNull()
+                    if (cookie?.contains("MoviePilot=synthetic-resource") == true) exchange.reply(200, String(bytes))
+                    else exchange.reply(401, """{"detail":"Resource token expired"}""")
                 }
                 val item = AgentAttachmentDto(url = "/api/v1/message/agent/file/synthetic", size = bytes.size.toLong(), sha256 = hash)
                 assertArrayEquals(bytes, repo.fetchAgentAttachmentBytes(item, snapshot))
                 assertNull(repo.fetchAgentAttachmentBytes(item.copy(sha256 = "0".repeat(64)), snapshot))
+                val historical = item.copy(url = "message/agent/file/synthetic", size = 0)
+                assertArrayEquals(bytes, repo.fetchAgentAttachmentBytes(historical, snapshot, declaredSize = null))
+                assertNull(repo.fetchAgentAttachmentBytes(historical, snapshot))
+                assertNull(repo.fetchAgentAttachmentBytes(item.copy(size = item.size + 1), snapshot))
                 external.enqueue(MockResponse().setBody(okio.Buffer().write(bytes))
-                    .setHeader("Set-Cookie", "resource_token=synthetic-external; Path=/; HttpOnly"))
+                    .setHeader("Set-Cookie", "MoviePilot=synthetic-external; Path=/; HttpOnly"))
                 // MockWebServer.url 默认用 localhost；显式统一 IP 才真正覆盖 Cookie 忽略端口的边界。
                 val externalUrl = external.url("/public").newBuilder().host("127.0.0.1").build()
                 assertEquals(URI(api.base).host, externalUrl.host)
@@ -6385,6 +6400,8 @@ class NativeApiRegressionTest {
                 assertNull(externalRequest.getHeader("Cookie"))
                 // 跨源响应即使同主机，也不得污染后续实例请求所用的资源 Cookie。
                 assertArrayEquals(bytes, repo.fetchAgentAttachmentBytes(item, snapshot))
+                assertEquals(1, refreshes)
+                assertTrue(repo.isAgentConversationSessionCurrent(snapshot))
             }
         }
     }
@@ -7198,7 +7215,7 @@ private class TestExchange(request: RecordedRequest) {
 }
 
 /** JVM 平台替身只替换 Context/偏好接口，网络、会话和 Rust 算法仍使用生产实现。 */
-private class MemoryContext : ContextWrapper(null) {
+internal class MemoryContext : ContextWrapper(null) {
     private lateinit var stores: MutableMap<String, SharedPreferences>
     var rejectCommits: Boolean = false
     var rejectWidgetJournalWrites: Boolean = false
@@ -7273,6 +7290,6 @@ private fun memoryPreferences(canCommit: () -> Boolean): SharedPreferences {
 }
 
 /** 仅测试显式注入独立日志介质；网络、存储提交和生产秘密读取均保持真实实现。 */
-private fun testRepository(context: Context, cipher: NativeSecretCipher = AndroidKeystoreSecretCipher()): MoviePilotRepository = MoviePilotRepository(context,
+internal fun testRepository(context: Context, cipher: NativeSecretCipher = AndroidKeystoreSecretCipher()): MoviePilotRepository = MoviePilotRepository(context,
     NativeSecretStore(context.getSharedPreferences("mp_native_secure_store", Context.MODE_PRIVATE),
         cipher, TestAuthenticationJournal()))

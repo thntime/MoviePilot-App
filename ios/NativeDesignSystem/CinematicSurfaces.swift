@@ -3,6 +3,53 @@ import MoviePilotCore
 import SwiftUI
 import UIKit
 
+/// 存储可见卡片的窗口坐标，滚动时合并同一帧的布局回调。
+@MainActor
+enum NativePetCardEdges {
+  static let changes = PassthroughSubject<Void, Never>()
+  private static var frames: [UUID: CGRect] = [:]
+
+  /// 视图退出时移除原有支撑面。
+  static func update(_ id: UUID, _ frame: CGRect?) {
+    guard frames[id] != frame else { return }
+    frames[id] = frame
+    changes.send(())
+  }
+
+  /// 全屏舞台和主窗口共用逻辑点坐标，仅传递上沿，不传递页面内容。
+  static func snapshot(size: CGSize) -> [[Any]] {
+    frames.compactMap { id, rect -> [Any]? in
+      guard !rect.isEmpty, rect.minY >= 0, rect.minY < size.height,
+        rect.maxX > 0, rect.minX < size.width
+      else { return nil }
+      return [id.uuidString, rect.minX, rect.minY, rect.width]
+    }
+  }
+}
+
+/// 背景探针不参与布局或手势命中。
+private struct NativePetCardProbe: View {
+  @State private var id = UUID()
+
+  var body: some View {
+    GeometryReader { proxy in
+      let frame = proxy.frame(in: .global)
+      Color.clear
+        .onAppear { NativePetCardEdges.update(id, frame) }
+        .onChange(of: frame) { NativePetCardEdges.update(id, $0) }
+        .onDisappear { NativePetCardEdges.update(id, nil) }
+    }
+    .allowsHitTesting(false)
+  }
+}
+
+extension View {
+  /// 标记可供全屏助手站立的原生卡片。
+  func petCardEdge(_ enabled: Bool = true) -> some View {
+    background { if enabled { NativePetCardProbe() } }
+  }
+}
+
 /// 全局自适应语义色彩体系：基于 iOS UIColor 动态 trait 自动响应深色/浅色主题，统一保障导航栏底色、角标、胶囊、状态色与输入框的高对比可读性。
 enum NativeTheme {
   /// 构造自动响应深/浅色环境的动态 SwiftUI Color。
@@ -271,6 +318,56 @@ struct NativeMediaRatingsRow: View {
       Image(systemName: "star.fill")
         .font(.system(size: compact ? 10.5 : 12, weight: .bold))
         .foregroundStyle(NativeTheme.warning)
+    }
+  }
+}
+
+/// 统一 38 点分区大胶囊页签：供词表管理、规则测试与媒体库一级切换复用，保持相同高度、字号与选中态。
+@MainActor
+struct NativeSectionTabPill: View {
+  let title: String
+  let symbol: String?
+  let isSelected: Bool
+  let minimumWidth: CGFloat?
+
+  @Environment(\.colorScheme) private var colorScheme
+  @ObservedObject private var appearance = NativeAppearanceStore.shared
+
+  init(
+    _ title: String, symbol: String? = nil, isSelected: Bool, minimumWidth: CGFloat? = nil
+  ) {
+    self.title = title
+    self.symbol = symbol
+    self.isSelected = isSelected
+    self.minimumWidth = minimumWidth
+  }
+
+  var body: some View {
+    HStack(spacing: 6) {
+      if let symbol {
+        Image(systemName: symbol)
+      }
+      Text(title)
+        .lineLimit(1)
+    }
+    .font(.subheadline.weight(isSelected ? .semibold : .medium))
+    .foregroundStyle(.primary.opacity(isSelected ? 0.98 : 0.78))
+    .padding(.horizontal, 16)
+    .frame(minWidth: minimumWidth, maxWidth: minimumWidth == nil ? .infinity : nil, minHeight: 38)
+    .background {
+      Capsule()
+        .fill(
+          isSelected
+            ? appearance.accentColor.opacity(colorScheme == .light ? 0.16 : 0.24)
+            : NativeTheme.chipFill
+        )
+        .overlay {
+          Capsule()
+            .strokeBorder(
+              isSelected ? appearance.accentColor.opacity(0.45) : NativeTheme.chipBorder,
+              lineWidth: 0.7
+            )
+        }
     }
   }
 }
@@ -985,6 +1082,7 @@ struct CinematicPanel<Content: View>: View {
       ]
     content
       .padding(padding)
+      .petCardEdge()
       .clipShape(shape)
       .modifier(
         CinematicPanelSurface(

@@ -4,6 +4,7 @@ import MoviePilotCore
 import MoviePilotSession
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// 原生设置主中心（底部「设置」标签）：围绕主链路与移动端高频需求精简重组，全部采用 ScrollView + iOS 原生分组列表卡片，彻底消除阴影裁切，右上角无任何多余按钮。
 @MainActor
@@ -30,7 +31,9 @@ struct NativeSettingsHubPage: View {
   @State private var showsNotificationSettings = false
   @State private var showsWidgetSettings = false
   @State private var showsPasskeySettings = false
+  @State private var showsGitHubAuthorization = false
   @State private var showsServerUpdate = false
+  @State private var showsClientUpdate = false
   @State private var serverUpdateStatus: NativeSystemUpdateStatus?
   @State private var showsClearCacheConfirm = false
   @State private var showsLogoutConfirm = false
@@ -81,8 +84,12 @@ struct NativeSettingsHubPage: View {
     }
   }
 
-  private func t(_ key: String) -> String {
-    L10n.text(key, language: currentLanguage)
+  /// 使用当前实例的界面语言展示固定文案、状态和计数。
+  private func t(_ key: String, _ arguments: CVarArg...) -> String {
+    let text = L10n.text(key, language: currentLanguage)
+    guard !arguments.isEmpty else { return text }
+    return String(
+      format: text, locale: Locale(identifier: currentLanguage.rawValue), arguments: arguments)
   }
 
   var body: some View {
@@ -136,12 +143,19 @@ struct NativeSettingsHubPage: View {
       NativeNotificationSettingsSheet(session: session)
         .nativeAdaptiveSheetSizing()
     }
+    .sheet(isPresented: $showsGitHubAuthorization) {
+      NativeGitHubAuthorizationSheet(session: session, language: currentLanguage)
+        .nativeAdaptiveSheetSizing()
+    }
     .sheet(isPresented: $showsPasskeySettings) {
       NativePasskeySettingsSheet(session: session).nativeAdaptiveSheetSizing()
     }
     .sheet(isPresented: $showsWidgetSettings) {
       NativeWidgetSettingsSheet(session: session)
         .nativeAdaptiveSheetSizing()
+    }
+    .sheet(isPresented: $showsClientUpdate) {
+      NativeClientUpdateSheet(currentLanguage: currentLanguage)
     }
     .sheet(
       isPresented: $showsServerUpdate,
@@ -258,12 +272,12 @@ struct NativeSettingsHubPage: View {
         HStack {
           HStack(spacing: 5) {
             Circle().fill(appearance.accentColor).frame(width: 6.5, height: 6.5)
-            Text("\(t("已用")) \(percentText)")
+            Text(t("已用 %@", percentText))
               .font(.caption)
               .foregroundStyle(.secondary)
           }
           Spacer()
-          Text("\(t("可用")) \(Self.formatBytes(freeBytes))")
+          Text(t("可用 %@", Self.formatBytes(freeBytes)))
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
         }
@@ -277,7 +291,7 @@ struct NativeSettingsHubPage: View {
       if policyStore.isResourceSearchEnabled {
         compactStatusCard(
           title: t("站点管理"),
-          statusText: siteCount.map { "\($0) \(t("启用"))" } ?? t("索引与流量"),
+          statusText: siteCount.map { t("%d 启用", $0) } ?? t("索引与流量"),
           symbol: "globe",
           statusTint: NativeTheme.success,
           id: "native-workspace-sites"
@@ -286,7 +300,7 @@ struct NativeSettingsHubPage: View {
 
       compactStatusCard(
         title: t("用户管理"),
-        statusText: userCount.map { "\($0) \(t("位成员"))" } ?? t("权限角色"),
+        statusText: userCount.map { t("%d 位成员", $0) } ?? t("权限角色"),
         symbol: "person.2",
         statusTint: NativeTheme.brand,
         id: "native-workspace-users"
@@ -295,7 +309,7 @@ struct NativeSettingsHubPage: View {
       compactStatusCard(
         title: t("渠道授权"),
         statusText: pendingAuthCount > 0
-          ? "\(pendingAuthCount) \(t("待审批"))" : "\(t("已授")) \(approvedAuthCount)",
+          ? t("%d 待审批", pendingAuthCount) : t("已授 %d", approvedAuthCount),
         symbol: "person.badge.key",
         statusTint: pendingAuthCount > 0 ? NativeTheme.warning : NativeTheme.success,
         id: "native-workspace-channel-auth"
@@ -355,11 +369,7 @@ struct NativeSettingsHubPage: View {
   // MARK: - 2. 分组一：基础
 
   private var coreWorkflowSection: some View {
-    let unit = t("个")
-    let countFmt: (Int) -> String = { count in
-      unit.isEmpty ? "\(count)" : "\(count) \(unit)"
-    }
-    return settingsGroup(t("基础")) {
+    settingsGroup(t("基础")) {
       if policyStore.isResourceSearchEnabled {
         navRow(
           title: t("订阅与搜索"), subtitle: t("站点范围 · 规则组"), symbol: "magnifyingglass.circle",
@@ -372,22 +382,17 @@ struct NativeSettingsHubPage: View {
         ) { onNavigate(.mediaSourceSettings) }
         settingsRowDivider
         navRow(
-          title: t("下载器"), subtitle: downloaderCount.map(countFmt) ?? t("新增与管理"),
+          title: t("下载器"), subtitle: downloaderCount.map { t("%d 个", $0) } ?? t("新增与管理"),
           symbol: "arrow.down.circle",
           id: "native-settings-downloaders"
         ) { onNavigate(.downloadersManage) }
         settingsRowDivider
       }
       navRow(
-        title: t("媒体服务器"), subtitle: mediaServerCount.map(countFmt) ?? t("新增与管理"),
+        title: t("媒体服务器"), subtitle: mediaServerCount.map { t("%d 个", $0) } ?? t("新增与管理"),
         symbol: "server.rack",
         id: "native-settings-mediaservers"
       ) { onNavigate(.mediaServersManage) }
-      settingsRowDivider
-      navRow(
-        title: t("高级设置"), subtitle: t("网络、更新与系统参数"), symbol: "slider.horizontal.3",
-        id: "native-workspace-settings"
-      ) { onNavigate(.settings) }
       settingsRowDivider
       navRow(
         title: t("整理与目录"), subtitle: t("目录、存储与刮削"), symbol: "folder.badge.gearshape",
@@ -398,6 +403,11 @@ struct NativeSettingsHubPage: View {
         title: t("播放偏好"), subtitle: playbackSummaryText, symbol: "play.rectangle",
         id: "native-settings-playback"
       ) { onNavigate(.playbackSettings) }
+      settingsRowDivider
+      navRow(
+        title: t("高级设置"), subtitle: t("网络、更新与系统参数"), symbol: "slider.horizontal.3",
+        id: "native-workspace-settings"
+      ) { onNavigate(.settings) }
     }
   }
 
@@ -449,35 +459,24 @@ struct NativeSettingsHubPage: View {
           id: "native-settings-hub-notifications"
         ) { onNavigate(.systemModule(.notifications)) }
       }
-      if petStore.canShowFloatingAssistant {
+      if snapshot.user.isSuperuser || petStore.canShowFloatingAssistant {
         settingsRowDivider
-        HStack(spacing: 14) {
-          iconBadge("text.bubble")
-          Text(t("悬浮智能助手"))
-            .font(.body)
-            .foregroundStyle(.primary)
-          Spacer(minLength: 8)
-          Toggle(
-            "",
-            isOn: Binding(
-              get: { petStore.canShowFloatingAssistant && showFloatingAssistant },
-              set: { next in
-                guard petStore.canShowFloatingAssistant else { return }
-                showFloatingAssistant = next
-              }
-            )
-          )
-          .labelsHidden()
-          .tint(appearance.accentColor)
-          .frame(minHeight: 44)
-          .accessibilityLabel(t("悬浮智能助手"))
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(minHeight: 56)
-        .accessibilityIdentifier("native-settings-hub-floating-assistant")
+        navRow(
+          title: t("智能助手"),
+          subtitle: assistantSummaryText,
+          symbol: "text.bubble",
+          id: "native-settings-hub-assistant"
+        ) { onNavigate(.assistantSettings) }
       }
     }
+  }
+
+  /// 管理员可管理服务端模型，普通用户仅查看本机悬浮开关的状态。
+  private var assistantSummaryText: String {
+    if snapshot.user.isSuperuser {
+      return t("悬浮开关、模型与音频")
+    }
+    return showFloatingAssistant ? t("悬浮助手已开启") : t("悬浮助手已关闭")
   }
 
   // MARK: - 4. 分组三：外观与本机
@@ -485,7 +484,8 @@ struct NativeSettingsHubPage: View {
   private var appearanceAndDeviceSection: some View {
     settingsGroup(t("外观与本机")) {
       navRow(
-        title: t("主题与外观"), subtitle: appearance.summaryText, symbol: "paintpalette",
+        title: t("主题与外观"), subtitle: appearance.summaryText(language: currentLanguage),
+        symbol: "paintpalette",
         id: "native-settings-hub-appearance"
       ) { onNavigate(.appearance) }
       settingsRowDivider
@@ -539,6 +539,7 @@ struct NativeSettingsHubPage: View {
 
   // MARK: - 5. 分组四：服务与账号
 
+  /// 服务更新和授权入口按当前用户权限放在设置首页。
   private var accountAndServerSection: some View {
     let host = session.instance.address.url.host ?? session.instance.address.url.absoluteString
     return settingsGroup(t("服务与账号")) {
@@ -546,18 +547,30 @@ struct NativeSettingsHubPage: View {
         navRow(
           title: t("服务器更新"),
           subtitle: serverUpdateStatus?.entrySummary(
-            resourceSearchEnabled: policyStore.isResourceSearchEnabled
+            resourceSearchEnabled: policyStore.isResourceSearchEnabled, language: currentLanguage
           ) ?? t("检查服务端版本与更新"),
           symbol: "arrow.clockwise.circle",
           id: "native-settings-hub-server-update"
         ) { showsServerUpdate = true }
         settingsRowDivider
       }
+      navRow(
+        title: t("客户端更新"), subtitle: NativeClientUpdateSheet.installedVersion,
+        symbol: "arrow.down.app", id: "native-settings-client-update"
+      ) { showsClientUpdate = true }
+      settingsRowDivider
       if NativePasskeyAuthenticator.isAvailable {
         navRow(
           title: t("通行密钥"), subtitle: t("管理当前账号的登录密钥"), symbol: "key",
           id: "native-settings-passkeys"
         ) { showsPasskeySettings = true }
+        settingsRowDivider
+      }
+      if snapshot.user.isSuperuser {
+        navRow(
+          title: t("GitHub 授权"), symbol: "person.badge.key",
+          id: "native-github-authorization"
+        ) { showsGitHubAuthorization = true }
         settingsRowDivider
       }
       navRow(
@@ -646,6 +659,7 @@ struct NativeSettingsHubPage: View {
       .frame(width: 24, height: 24)
   }
 
+  /// 在同一设置行展示标题和可选状态，右侧进入详情。
   private func navRow(
     title: String,
     subtitle: String? = nil,
@@ -781,6 +795,106 @@ struct NativeSettingsHubPage: View {
     formatter.countStyle = .binary
     formatter.allowedUnits = [.useGB, .useTB, .useMB, .useKB]
     return formatter.string(fromByteCount: Int64(max(0, bytes)))
+  }
+}
+
+/// 原生客户端更新弹窗，检查公开 iOS 发行版并打开浏览器中的发行页。
+@MainActor
+private struct NativeClientUpdateSheet: View {
+  let currentLanguage: AppLanguage
+  @Environment(\.dismiss) private var dismiss
+  @State private var release: ClientRelease?
+  @State private var isChecking = true
+  @State private var failed = false
+  @State private var checkRevision = 0
+
+  /// 从当前安装包读取版本，无需连接所登录的服务器。
+  static var installedVersion: String {
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+  }
+
+  /// 沿用设置中心的 Cinematic 全局渐变、分组和右侧行值。
+  var body: some View {
+    NavigationStack {
+      ZStack {
+        CinematicBackground()
+        Form {
+          CinematicFormSection {
+            CinematicFormRow {
+              Text(t("当前版本"))
+              Spacer()
+              Text(Self.installedVersion.isEmpty ? "—" : "v\(Self.installedVersion)")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+            }
+            CinematicFormDivider()
+            CinematicFormRow {
+              Text(t("检查更新"))
+              Spacer()
+              if isChecking {
+                ProgressView().accessibilityLabel(t("正在检查更新…"))
+              } else {
+                Button(t("重新检查")) { checkRevision += 1 }
+              }
+            }
+            if let status {
+              CinematicFormDivider()
+              CinematicFormRow { Text(status).foregroundStyle(.secondary) }
+            }
+          }
+          CinematicFormSection(footer: t("GitHub 提供未签名 IPA，安装前需使用适用的证书与描述文件签名。")) {
+            CinematicFormRow(symbol: "arrow.up.right.square") {
+              Link(t("查看官方发布"), destination: release?.page ?? ClientRelease.releasesPage)
+                .accessibilityIdentifier("native-client-update-release-link")
+            }
+          }
+        }
+        .scrollContentBackground(.hidden)
+      }
+      .navigationTitle(t("客户端更新"))
+      .navigationBarTitleDisplayMode(.inline)
+      .nativeTopNavigationBar()
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button(t("完成")) { dismiss() }.tint(.primary)
+        }
+      }
+      .task(id: checkRevision) { await check() }
+    }
+    .nativeGlassSheet()
+    .nativeAdaptiveSheetSizing()
+  }
+
+  /// 在当前语种展示检查结果，获取失败时保留固定的官方发布入口。
+  private var status: String? {
+    if failed || Self.installedVersion.isEmpty {
+      return t("暂时无法检查客户端更新")
+    }
+    guard let release else { return nil }
+    if release.isNewer(than: Self.installedVersion) {
+      return String(format: t("发现新版 v%@"), release.version)
+    }
+    return t("当前版本已是最新")
+  }
+
+  /// 每次主动重试都重新读取发布信息，关闭弹窗后丢弃取消的响应。
+  private func check() async {
+    isChecking = true
+    failed = false
+    release = nil
+    defer { isChecking = false }
+    do {
+      let latest = try await ClientRelease.latest()
+      try Task.checkCancellation()
+      release = latest
+    } catch {
+      if !Task.isCancelled { failed = true }
+    }
+  }
+
+  /// 使用入口传入的当前实例语言翻译本机固定文案。
+  private func t(_ key: String) -> String {
+    L10n.text(key, language: currentLanguage)
   }
 }
 
@@ -2244,25 +2358,26 @@ struct NativeSubscribeSearchSettingsPage: View {
   private func saveAll() async {
     guard !isSaving, !isLoading, hasChanges else { return }
     let changes = pendingChanges
+    let environment = policy.values
+    let fields = [
+      "RssSites", "IndexerSites", "MusicIndexerSites", "MusicRssSites",
+      "SubscribeFilterRuleGroups", "BestVersionFilterRuleGroups",
+      "SearchFilterRuleGroups", "SubscribeSearchStrategy",
+    ] + environment.keys.sorted()
+    let state = writeState
     isSaving = true
     defer { isSaving = false }
     var savedCount = 0
     do {
-      for key in [
-        "RssSites", "IndexerSites", "MusicIndexerSites", "MusicRssSites",
-        "SubscribeFilterRuleGroups",
-        "BestVersionFilterRuleGroups",
-        "SearchFilterRuleGroups", "SubscribeSearchStrategy",
-      ] + policy.values.keys.sorted() {
-        guard let value = changes[key] else { continue }
-        try Task.checkCancellation()
-        if policy.values[key] != nil {
+      try await state.save(draft: changes, fields: fields) { key, value in
+        if environment[key] != nil {
           let body = try JSONEncoder().encode([key: value])
           let endpoint = try APIEndpoint(path: ["system", "env"], method: .post, body: body)
           try await session.perform(endpoint, requiring: .init(category: .admin))
         } else {
           try await postSetting(key, value: value)
         }
+      } confirm: { key, value in
         writeState.confirmSaved(key: key, value: value)
         savedCount += 1
       }
@@ -3822,23 +3937,16 @@ struct NativePlaybackPreferencesPage: View {
   @AppStorage("nativeV2.playback.directPlay") private var directPlay = true
   @AppStorage("nativeV2.playback.cellularWarn") private var cellularWarn = false
   @AppStorage("nativeV2.playback.keepMusicMiniBar") private var keepMusicMiniBar = true
-  @AppStorage("nativeV2.playback.videoEngine") private var videoEngine = "auto"
   @AppStorage("nativeV2.playback.decodeMode") private var decodeMode = "hw_auto"
   @AppStorage("nativeV2.playback.bufferProfile") private var bufferProfile = "standard"
-  @AppStorage("nativeV2.playback.audioNightMode") private var audioNightMode = false
+  #if !AETHER_ENGINE_LEGACY
+    @AppStorage("nativeV2.playback.audioNightMode") private var audioNightMode = false
+  #endif
   @AppStorage("nativeV2.playback.ignoreAssStyle") private var ignoreAssStyle = false
   @AppStorage("nativeV2.playback.subtitleScale") private var subtitleScale = 1.0
   @AppStorage("nativeV2.playback.externalPlayerTemplate") private var externalPlayerTemplate = ""
   @ObservedObject private var appearance = NativeAppearanceStore.shared
-
-  private var videoEngineLabel: String {
-    switch videoEngine {
-    case "native": return "系统原生内核"
-    case "enhanced": return "全能增强内核"
-    case "legacy": return "兼容内核（VLCKit）"
-    default: return "自动选择（推荐）"
-    }
-  }
+  @State private var showsSubtitleFonts = false
 
   private var decodeModeLabel: String {
     decodeMode == "sw_force" ? "强制软件解码" : "硬件解码优先"
@@ -3874,57 +3982,17 @@ struct NativePlaybackPreferencesPage: View {
     }
   }
 
+  /// 原生播放偏好中的短选项和操作均在行尾显示。
   var body: some View {
     ZStack {
       CinematicBackground()
       ScrollView {
         VStack(alignment: .leading, spacing: 22) {
           VStack(alignment: .leading, spacing: 10) {
-            Text("播放内核与解码").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            Text("解码与缓冲").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
               .padding(.horizontal, 8)
             CinematicPanel(padding: 0) {
               VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 8) {
-                  HStack(alignment: .center, spacing: 12) {
-                    Text("播放内核")
-                      .font(.body)
-                      .foregroundStyle(.primary)
-                      .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Menu {
-                      ForEach(
-                        [
-                          ("auto", "自动选择（推荐）"),
-                          ("native", "系统原生内核"),
-                          ("enhanced", "全能增强内核"),
-                          ("legacy", "兼容内核（VLCKit）"),
-                        ], id: \.0
-                      ) { key, title in
-                        Button {
-                          videoEngine = key
-                        } label: {
-                          if videoEngine == key {
-                            Label(title, systemImage: "checkmark")
-                          } else {
-                            Text(title)
-                          }
-                        }
-                      }
-                    } label: {
-                      menuOptionLabel(videoEngineLabel)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("native-playback-video-engine")
-                  }
-                  Text("常规媒体走系统原生内核省电秒开；MKV、多声道原盘或特效字幕自动切至全能内核")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .frame(minHeight: 54)
-                CinematicFormDivider()
                 VStack(alignment: .leading, spacing: 6) {
                   HStack(spacing: 12) {
                     Text("解码模式").font(.body).foregroundStyle(.primary)
@@ -3948,12 +4016,6 @@ struct NativePlaybackPreferencesPage: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("native-playback-decode-mode")
-                  }
-                  if videoEngine == "native" && decodeMode == "sw_force" {
-                    Text("仅全能增强内核支持视频强制软解，系统原生内核仅支持硬解或音频软解")
-                      .font(.caption)
-                      .foregroundStyle(.orange)
-                      .multilineTextAlignment(.leading)
                   }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
@@ -3985,12 +4047,14 @@ struct NativePlaybackPreferencesPage: View {
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
                 CinematicFormDivider()
-                Toggle("夜间模式 / 人声增强", isOn: $audioNightMode)
-                  .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
-                  .padding(.horizontal, 16).padding(.vertical, 12)
-                  .frame(minHeight: 54)
-                  .accessibilityIdentifier("native-playback-audio-night-mode")
-                CinematicFormDivider()
+                #if !AETHER_ENGINE_LEGACY
+                  Toggle("夜间模式 / 人声增强", isOn: $audioNightMode)
+                    .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .frame(minHeight: 54)
+                    .accessibilityIdentifier("native-playback-audio-night-mode")
+                  CinematicFormDivider()
+                #endif
                 Toggle("忽略 ASS 字幕特效样式", isOn: $ignoreAssStyle)
                   .font(.body).foregroundStyle(.primary).tint(appearance.accentColor)
                   .padding(.horizontal, 16).padding(.vertical, 12)
@@ -4027,6 +4091,20 @@ struct NativePlaybackPreferencesPage: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .frame(minHeight: 54)
+                CinematicFormDivider()
+                Button {
+                  showsSubtitleFonts = true
+                } label: {
+                  HStack(spacing: 12) {
+                    Text(L10n.text("字幕字体")).foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                      .foregroundStyle(.secondary)
+                  }
+                  .padding(.horizontal, 16).frame(minHeight: 54).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("native-playback-subtitle-fonts")
                 CinematicFormDivider()
                 VStack(alignment: .leading, spacing: 6) {
                   Text("外部播放器 URL 模板").font(.body).foregroundStyle(.primary)
@@ -4208,6 +4286,193 @@ struct NativePlaybackPreferencesPage: View {
     .navigationTitle("播放偏好")
     .navigationBarTitleDisplayMode(.inline)
     .nativeTopNavigationBar()
+    .sheet(isPresented: $showsSubtitleFonts) { NativeSubtitleFontsSheet() }
+  }
+}
+
+/// 管理设备本地字幕字体，播放偏好弹窗沿用全局渐变和原生表单材质。
+@MainActor
+private struct NativeSubtitleFontsSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  @ObservedObject private var appearance = NativeAppearanceStore.shared
+  @State private var contents: SubtitleFontLibrary.State?
+  @State private var busy = false
+  @State private var showsImporter = false
+  @State private var errorMessage: String?
+  @State private var pendingRemoval: SubtitleFontLibrary.Font?
+
+  /// 设置、默认字体、导入入口和文件操作按存量表单的右侧布局排列。
+  var body: some View {
+    NavigationStack {
+      ZStack {
+        CinematicBackground()
+        Form {
+          if let contents {
+            preferences(contents)
+            if !contents.fonts.isEmpty { library(contents.fonts) }
+          } else {
+            CinematicFormSection {
+              CinematicFormRow {
+                if busy || errorMessage == nil {
+                  ProgressView()
+                } else {
+                  Text(L10n.text("暂时无法读取")).foregroundStyle(.secondary)
+                  Spacer()
+                  Button(L10n.text("重试")) { update { try SubtitleFontLibrary.shared.state() } }
+                }
+              }
+            }
+          }
+          if let errorMessage, contents != nil {
+            CinematicFormSection {
+              CinematicFormRow {
+                Text(errorMessage).foregroundStyle(.secondary)
+              }
+            }
+          }
+        }
+        .scrollContentBackground(.hidden)
+      }
+      .navigationTitle(L10n.text("字幕字体"))
+      .navigationBarTitleDisplayMode(.inline)
+      .nativeTopNavigationBar()
+      .toolbar {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button(L10n.text("完成")) { dismiss() }.tint(.primary)
+        }
+      }
+      .onAppear {
+        if contents == nil && errorMessage == nil { update { try SubtitleFontLibrary.shared.state() } }
+      }
+      .fileImporter(
+        isPresented: $showsImporter,
+        allowedContentTypes: SubtitleFontLibrary.formats.sorted().compactMap {
+          UTType(filenameExtension: $0)
+        }
+      ) { result in
+        switch result {
+        case .success(let url):
+          update { try SubtitleFontLibrary.shared.importFont(from: url) }
+        case .failure:
+          errorMessage = L10n.text("无法读取所选字体。")
+        }
+      }
+      .confirmationDialog(
+        L10n.text("删除字幕字体？"),
+        isPresented: Binding(
+          get: { pendingRemoval != nil },
+          set: { if !$0 { pendingRemoval = nil } }
+        ),
+        titleVisibility: .visible,
+        presenting: pendingRemoval
+      ) { font in
+        Button(L10n.text("删除"), role: .destructive) {
+          update { try SubtitleFontLibrary.shared.remove(font.id) }
+        }
+      } message: { font in
+        Text(verbatim: font.name)
+      }
+    }
+    .nativeGlassSheet()
+    .nativeAdaptiveSheetSizing()
+  }
+
+  /// 仅已导入的字体可启用。设置在下次启动增强内核时生效。
+  private func preferences(_ state: SubtitleFontLibrary.State) -> some View {
+    CinematicFormSection(footer: L10n.text("适用于全能增强内核，下次播放生效。")) {
+      CinematicFormRow {
+        Toggle(
+          L10n.text("使用自定义字体"),
+          isOn: Binding(
+            get: { state.isEnabled },
+            set: { enabled in update { try SubtitleFontLibrary.shared.setEnabled(enabled) } }
+          )
+        )
+        .tint(appearance.accentColor)
+        .disabled(busy || state.fonts.isEmpty)
+        .accessibilityIdentifier("native-subtitle-fonts-enabled")
+      }
+      CinematicFormDivider()
+      CinematicFormRow {
+        Text(L10n.text("默认字体"))
+        Spacer(minLength: 8)
+        let family = state.isEnabled ? state.fonts.first?.family : nil
+        Text(verbatim: family ?? L10n.text("内置字体"))
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.trailing)
+          .accessibilityIdentifier("native-subtitle-fonts-default")
+      }
+      CinematicFormDivider()
+      CinematicFormRow {
+        Text(L10n.text("导入字体"))
+        Spacer()
+        if busy {
+          ProgressView()
+        } else {
+          Button { showsImporter = true } label: {
+            Image(systemName: "plus")
+          }
+          .accessibilityLabel(L10n.text("导入字体"))
+          .accessibilityIdentifier("native-subtitle-fonts-import")
+        }
+      }
+    }
+  }
+
+  /// 保留实际字体名称。在右侧菜单执行重排和移除。
+  private func library(_ fonts: [SubtitleFontLibrary.Font]) -> some View {
+    CinematicFormSection(L10n.text("已导入字体")) {
+      ForEach(Array(fonts.enumerated()), id: \.element.id) { index, font in
+        if index > 0 { CinematicFormDivider() }
+        CinematicFormRow {
+          Text(verbatim: font.name).lineLimit(2)
+          Spacer(minLength: 10)
+          Menu {
+            Button {
+              update { try SubtitleFontLibrary.shared.move(font.id, offset: -1) }
+            } label: {
+              Label(L10n.text("上移"), systemImage: "arrow.up")
+            }
+            .disabled(index == 0)
+            Button {
+              update { try SubtitleFontLibrary.shared.move(font.id, offset: 1) }
+            } label: {
+              Label(L10n.text("下移"), systemImage: "arrow.down")
+            }
+            .disabled(index == fonts.count - 1)
+            Button(role: .destructive) {
+              pendingRemoval = font
+            } label: {
+              Label(L10n.text("删除"), systemImage: "trash")
+            }
+          } label: {
+            Image(systemName: "ellipsis.circle")
+          }
+          .accessibilityLabel(Text(verbatim: font.name))
+          .accessibilityIdentifier("native-subtitle-font-options-\(index)")
+          .disabled(busy)
+        }
+      }
+    }
+  }
+
+  /// 字体协调读取、校验与落盘交给后台串行存储，主线程仅应用成功状态。
+  private func update(_ work: @escaping @Sendable () throws -> SubtitleFontLibrary.State) {
+    guard !busy else { return }
+    busy = true
+    errorMessage = nil
+    Task { @MainActor in
+      defer { busy = false }
+      do {
+        contents = try await Task.detached(priority: .userInitiated, operation: work).value
+      } catch SubtitleFontLibrary.ImportError.invalidFont {
+        errorMessage = L10n.text("无法读取所选字体。")
+      } catch SubtitleFontLibrary.ImportError.storageLimit {
+        errorMessage = L10n.text("字体文件或字库超过容量上限。")
+      } catch {
+        errorMessage = L10n.text("字体设置暂不可用，请重试。")
+      }
+    }
   }
 }
 

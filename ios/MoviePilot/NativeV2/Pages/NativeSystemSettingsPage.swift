@@ -4,10 +4,79 @@ import MoviePilotCore
 import MoviePilotSession
 import SwiftUI
 
-/// 原生高级系统设置页：对应原 Web 核心与高级系统参数（网络代理、元数据域名、性能缓存与更新日志），支持单次增量保存至 `POST /api/v1/system/env`。
+/// 原生高级系统设置页：对应原 Web 核心与高级系统参数（网络代理、元数据域名、性能缓存与更新日志），支持单次增量保存至 `POST /api/v1/system/env`；智能助手与模型音频配置统一收口于「智能助手」设置页。
 @MainActor
 struct NativeSystemSettingsPage: View {
   let session: NativeSession
+
+  /// 高级设置沿用系统环境表单。
+  var body: some View {
+    NativeSystemEnvSettingsView(session: session, scope: .advanced)
+  }
+}
+
+/// 原生智能助手设置页：整合客户端悬浮智能助手开关与服务端智能助手、模型及音频配置。
+@MainActor
+struct NativeAssistantSettingsPage: View {
+  let session: NativeSession
+
+  /// 悬浮入口与服务器参数共用一个设置页。
+  var body: some View {
+    NativeSystemEnvSettingsView(session: session, scope: .assistant)
+  }
+}
+
+/// 系统环境设置页作用域：区分高级系统设置与智能助手设置。
+private enum NativeSystemSettingsScope: Equatable {
+  case advanced
+  case assistant
+
+  /// 收口到「智能助手」设置页的服务端配置分组。
+  static let assistantGroups: Set<String> = ["智能助手", "模型与音频"]
+
+  /// 设置页标题与设置首页入口保持一致。
+  var navigationTitle: String {
+    switch self {
+    case .advanced: "高级系统设置"
+    case .assistant: "智能助手"
+    }
+  }
+
+  /// 为两个入口保留独立的辅助功能标识。
+  var scrollAccessibilityID: String {
+    switch self {
+    case .advanced: "native-system-settings-scroll"
+    case .assistant: "native-assistant-settings-scroll"
+    }
+  }
+
+  /// 模块开关只在高级系统设置中使用。
+  var includesModulesCatalog: Bool {
+    self == .advanced
+  }
+
+  /// 保存后显示当前设置页对应的反馈。
+  var savedFeedbackMessage: String {
+    switch self {
+    case .advanced: "系统设置已保存"
+    case .assistant: "智能助手设置已保存"
+    }
+  }
+
+  /// 根据服务端同源表单定义划分设置页可见的分组。
+  func includes(group: String) -> Bool {
+    switch self {
+    case .advanced: !Self.assistantGroups.contains(group)
+    case .assistant: Self.assistantGroups.contains(group)
+    }
+  }
+}
+
+/// 共享系统环境变量编辑视图：按作用域承载高级系统设置或智能助手与模型音频设置。
+@MainActor
+private struct NativeSystemEnvSettingsView: View {
+  let session: NativeSession
+  let scope: NativeSystemSettingsScope
 
   @State private var loaded: SystemPolicy?
   @State private var draft: [String: String] = [:]
@@ -16,12 +85,33 @@ struct NativeSystemSettingsPage: View {
   @State private var isSaving = false
   @State private var attempt = 0
   @State private var feedback: NativeSettingsFeedback?
-  @State private var serverUpdateStatus: NativeSystemUpdateStatus?
-  @State private var showServerUpdate = false
-  @Environment(\.scenePhase) private var scenePhase
   @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
+  @AppStorage("nativeV2.showFloatingAssistant") private var showFloatingAssistant = true
+  @ObservedObject private var petStore: NativeAgentPetStore
 
-  /// 连续渐变背景、弱化层次分组玻璃卡（网络与代理、媒体与元数据、性能订阅、更新与日志）与原生保存按钮。
+  /// 仅长文本或逗号分隔列表采用上下两行编辑，其余单行参数统一右对齐放置在行尾。
+  private static let multilineFieldKeys: Set<String> = [
+    "DOH_RESOLVERS",
+    "DOH_DOMAINS",
+    "AI_RECOMMEND_USER_PREFERENCE",
+    "LLM_USER_AGENT",
+    "LOG_FILE_FORMAT",
+    "PLUGIN_LOCAL_REPO_PATHS",
+  ]
+
+  /// 复用当前登录会话的悬浮助手状态，开关修改即时同步到主界面。
+  init(session: NativeSession, scope: NativeSystemSettingsScope) {
+    self.session = session
+    self.scope = scope
+    _petStore = ObservedObject(wrappedValue: NativeAgentPetStore.shared(for: session))
+  }
+
+  /// 普通用户只管理本机悬浮入口。
+  private var canEditServerSettings: Bool {
+    session.user.isSuperuser
+  }
+
+  /// 连续渐变背景、弱化层次分组玻璃卡与原生保存按钮。
   var body: some View {
     ZStack {
       CinematicBackground()
@@ -30,17 +120,21 @@ struct NativeSystemSettingsPage: View {
           if let feedback {
             feedbackBanner(feedback)
           }
-          if isLoading && loaded == nil {
-            systemSettingsSkeleton
-              .transition(.opacity)
-          } else if loadFailed && loaded == nil {
-            failureCard
-          } else {
-            serverSection
-            ForEach(groups, id: \.self) { group in
-              fieldSection(group)
+          if scope == .assistant {
+            floatingAssistantSection
+          }
+          if canEditServerSettings {
+            if isLoading && loaded == nil {
+              systemSettingsSkeleton
+                .transition(.opacity)
+            } else if loadFailed && loaded == nil {
+              failureCard
+            } else {
+              ForEach(groups, id: \.self) { group in
+                fieldSection(group)
+              }
+              .disabled(isSaving || isLoading)
             }
-            .disabled(isSaving || isLoading)
           }
         }
         .frame(maxWidth: 820)
@@ -49,47 +143,56 @@ struct NativeSystemSettingsPage: View {
         .frame(maxWidth: .infinity)
       }
       .scrollIndicators(.hidden)
-      .refreshable { await load() }
+      .refreshable {
+        if scope == .assistant {
+          _ = await policyStore.fetchLatestPolicy()
+          petStore.refresh()
+        }
+        if canEditServerSettings {
+          await load()
+        }
+      }
       .modifier(NativeSoftTopScrollEdge())
-      .accessibilityIdentifier("native-system-settings-scroll")
+      .accessibilityIdentifier(scope.scrollAccessibilityID)
     }
-    .navigationTitle("高级系统设置")
+    .navigationTitle(scope.navigationTitle)
     .navigationBarTitleDisplayMode(.inline)
     .nativeTopNavigationBar()
     .toolbar {
-      ToolbarItem(placement: .topBarTrailing) {
-        Button {
-          Task { await save() }
-        } label: {
-          if isSaving {
-            ProgressView().tint(.primary)
-          } else {
-            Text("保存").fontWeight(.semibold)
+      if canEditServerSettings {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button {
+            Task { await save() }
+          } label: {
+            if isSaving {
+              ProgressView().tint(.primary)
+            } else {
+              Text("保存").fontWeight(.semibold)
+            }
           }
+          .tint(.primary)
+          .disabled(!hasChanges || isSaving || isLoading || loaded == nil)
+          .accessibilityIdentifier("native-settings-save")
         }
-        .tint(.primary)
-        .disabled(!hasChanges || isSaving || isLoading || loaded == nil)
-        .accessibilityIdentifier("native-settings-save")
       }
     }
-    .task(id: attempt) { await load() }
-    .task { await loadServerUpdateStatus() }
-    .onChange(of: scenePhase) { phase in
-      if phase == .active {
-        Task { await loadServerUpdateStatus() }
+    .task(id: attempt) {
+      if scope == .assistant {
+        petStore.refresh()
+      }
+      if canEditServerSettings {
+        await load()
+      } else {
+        isLoading = false
       }
     }
-    .sheet(
-      isPresented: $showServerUpdate,
-      onDismiss: { Task { await loadServerUpdateStatus() } },
-      content: { NativeServerUpdateSheet(session: session) }
-    )
   }
 
-  /// 根据当前草稿和资源开关动态决定可见项与保存范围。
+  /// 根据当前作用域、草稿和资源开关动态决定可见项与保存范围。
   private var visibleFields: [SystemField] {
     (loaded?.fields ?? []).filter {
-      $0.visible(in: draft, search: policyStore.isResourceSearchEnabled)
+      scope.includes(group: $0.group)
+        && $0.visible(in: draft, search: policyStore.isResourceSearchEnabled)
     }
   }
 
@@ -104,14 +207,50 @@ struct NativeSystemSettingsPage: View {
     visibleFields.contains { draft[$0.key] != loaded?.initial[$0.key] }
   }
 
+  /// 客户端悬浮智能助手入口开关；仅当后端启用了 Agent 且未隐藏入口时展示，变更即时生效。
+  @ViewBuilder
+  private var floatingAssistantSection: some View {
+    if petStore.canShowFloatingAssistant {
+      VStack(alignment: .leading, spacing: 8) {
+        mutedSectionHeader("悬浮入口")
+        CinematicPanel {
+          toggleSettingRow(
+            L10n.text("悬浮智能助手"),
+            isOn: Binding(
+              get: { petStore.canShowFloatingAssistant && showFloatingAssistant },
+              set: { next in
+                guard petStore.canShowFloatingAssistant else { return }
+                showFloatingAssistant = next
+              }
+            ),
+            id: "native-settings-hub-floating-assistant"
+          )
+        }
+      }
+    } else if !canEditServerSettings {
+      CinematicPanel {
+        Text("服务端当前未开启悬浮智能助手入口。")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+  }
+
   /// 首次读取使用与表单同宽的骨架。
   private var systemSettingsSkeleton: some View {
-    let sections: [(title: String, fieldRows: Int, toggleRows: Int)] = [
-      ("网络与代理", 4, 1),
-      ("媒体与元数据", 3, 1),
-      ("性能与订阅", 2, 2),
-      ("更新与日志", 2, 2),
-    ]
+    let sections: [(title: String, fieldRows: Int, toggleRows: Int)] =
+      scope == .assistant
+      ? [
+        ("智能助手", 2, 4),
+        ("模型与音频", 4, 2),
+      ]
+      : [
+        ("网络与代理", 4, 1),
+        ("媒体与元数据", 3, 1),
+        ("性能与订阅", 2, 2),
+        ("更新与日志", 2, 2),
+      ]
     return VStack(alignment: .leading, spacing: 20) {
       ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
         VStack(alignment: .leading, spacing: 8) {
@@ -120,9 +259,10 @@ struct NativeSystemSettingsPage: View {
             VStack(spacing: 14) {
               ForEach(0..<section.fieldRows, id: \.self) { idx in
                 if idx > 0 { rowDivider }
-                VStack(alignment: .leading, spacing: 6) {
-                  NativeSkeletonBlock(width: 96, height: 13, cornerRadius: 4)
-                  NativeSkeletonBlock(height: 36, cornerRadius: 10)
+                HStack {
+                  NativeSkeletonBlock(width: 96, height: 15, cornerRadius: 5)
+                  Spacer()
+                  NativeSkeletonBlock(width: 120, height: 15, cornerRadius: 5)
                 }
               }
               ForEach(0..<section.toggleRows, id: \.self) { _ in
@@ -208,44 +348,6 @@ struct NativeSystemSettingsPage: View {
       .accessibilityIdentifier(id)
   }
 
-  /// 版本、数据库与时区只读，服务器更新保留原生操作页。
-  private var serverSection: some View {
-    CinematicPanel {
-      VStack(spacing: 14) {
-        Text(
-          [draft["VERSION"], draft["DB_TYPE"], draft["TZ"]].compactMap { $0 }.joined(
-            separator: " · ")
-        )
-        .font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-        rowDivider
-        Button {
-          showServerUpdate = true
-        } label: {
-          HStack(spacing: 10) {
-            Image(systemName: "arrow.down.circle")
-              .font(.system(size: 16, weight: .semibold))
-              .foregroundStyle(Color.accentColor)
-            VStack(alignment: .leading, spacing: 2) {
-              Text("服务器更新")
-                .font(.subheadline)
-                .foregroundStyle(.primary.opacity(0.84))
-              Text(serverUpdateSubtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(.secondary)
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("native-settings-server-update")
-      }
-    }
-  }
-
   /// 使用设置页既有分隔行和卡片，避免出现空分组。
   private func fieldSection(_ group: String) -> some View {
     let rows = visibleFields.filter { $0.group == group }
@@ -262,7 +364,21 @@ struct NativeSystemSettingsPage: View {
     }
   }
 
-  /// 旧自动化标识保持兼容。密钥使用安全输入，未知枚举展示原值。
+  /// 判断字段是否属于需要独立多行编辑区的长文本或逗号分隔列表。
+  private func usesMultilineLayout(_ field: SystemField) -> Bool {
+    field.kind == "list" || Self.multilineFieldKeys.contains(field.key)
+  }
+
+  /// 按字段类型返回对应的原生键盘，避免数字与小数配置弹出无关按键。
+  private func keyboardType(for kind: String) -> UIKeyboardType {
+    switch kind {
+    case "integer": return .numberPad
+    case "decimal": return .decimalPad
+    default: return .default
+    }
+  }
+
+  /// 旧自动化标识保持兼容。密钥使用安全输入，未知枚举展示原值，非长文本参数优先右对齐放置在行尾。
   @ViewBuilder private func settingRow(_ field: SystemField) -> some View {
     let key = field.key
     let id =
@@ -287,9 +403,24 @@ struct NativeSystemSettingsPage: View {
       menuSettingRow(
         title: field.title, value: selected ?? value.wrappedValue,
         options: Array(zip(field.options, field.labels)), selection: value, id: id)
-    } else {
+    } else if usesMultilineLayout(field) {
       VStack(alignment: .leading, spacing: 6) {
         Text(field.title)
+          .font(.body)
+          .foregroundStyle(.primary)
+        TextField("未设置", text: value, axis: .vertical)
+          .accessibilityIdentifier(id)
+          .textInputAutocapitalization(.never)
+          .autocorrectionDisabled()
+          .font(.subheadline)
+          .lineLimit(1...4)
+      }
+    } else {
+      HStack(spacing: 12) {
+        Text(field.title)
+          .font(.body)
+          .foregroundStyle(.primary)
+          .layoutPriority(1)
         Group {
           if field.kind == "secret" {
             SecureField("未设置", text: value)
@@ -298,11 +429,14 @@ struct NativeSystemSettingsPage: View {
           }
         }
         .accessibilityIdentifier(id)
+        .multilineTextAlignment(.trailing)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .font(.subheadline)
-        .keyboardType(field.kind == "integer" ? .numberPad : .default)
+        .keyboardType(keyboardType(for: field.kind))
+        .frame(minWidth: 72, maxWidth: .infinity, alignment: .trailing)
       }
+      .frame(minHeight: 30)
     }
   }
 
@@ -354,7 +488,7 @@ struct NativeSystemSettingsPage: View {
       as: [String: JSONValue].self, requiring: .init(category: .admin)
     ).value
     var modules: [SystemModuleOption] = []
-    if env["MODULE_ENABLE"] != nil {
+    if scope.includesModulesCatalog, env["MODULE_ENABLE"] != nil {
       modules = try await session.request(
         APIEndpoint(path: ["system", "module-settings"]),
         as: ModuleCatalog.self, requiring: .init(category: .admin)
@@ -377,23 +511,6 @@ struct NativeSystemSettingsPage: View {
     } catch is CancellationError { return } catch {
       loadFailed = true
       if loaded != nil { feedback = NativeSettingsFeedback(isError: true, message: "刷新设置失败") }
-    }
-  }
-
-  /// 服务器更新入口副标题，完全跟随服务端状态，不在客户端本地判断版本。
-  private var serverUpdateSubtitle: String {
-    serverUpdateStatus?.entrySummary(resourceSearchEnabled: policyStore.isResourceSearchEnabled)
-      ?? "检查服务端版本与更新"
-  }
-
-  /// 自动读取服务端后台检查结果；读取失败时保持静默，入口仍可打开查看原因。
-  private func loadServerUpdateStatus() async {
-    do {
-      serverUpdateStatus = try await NativeSystemUpdateAPI.status(session: session)
-    } catch is CancellationError {
-      return
-    } catch {
-      return
     }
   }
 
@@ -420,16 +537,21 @@ struct NativeSystemSettingsPage: View {
       }
       self.loaded = saved
       draft = saved.initial
-      let images = NativeGlobalImageSettingsStore.shared
-      let current = images.currentSettings(for: session)
-      images.applySystemEnvUpdate(
-        globalImageCache: draft["GLOBAL_IMAGE_CACHE"].flatMap(Bool.init)
-          ?? current.globalImageCache,
-        tmdbImageDomain: draft["TMDB_IMAGE_DOMAIN"] ?? current.tmdbImageDomain,
-        bangumiProxyEnable: draft["BANGUMI_PROXY_ENABLE"].flatMap(Bool.init)
-          ?? current.bangumiProxyEnable,
-        for: session)
-      feedback = NativeSettingsFeedback(isError: false, message: "系统设置已保存")
+      if scope == .assistant {
+        _ = await policyStore.fetchLatestPolicy()
+        petStore.refresh()
+      } else {
+        let images = NativeGlobalImageSettingsStore.shared
+        let current = images.currentSettings(for: session)
+        images.applySystemEnvUpdate(
+          globalImageCache: draft["GLOBAL_IMAGE_CACHE"].flatMap(Bool.init)
+            ?? current.globalImageCache,
+          tmdbImageDomain: draft["TMDB_IMAGE_DOMAIN"] ?? current.tmdbImageDomain,
+          bangumiProxyEnable: draft["BANGUMI_PROXY_ENABLE"].flatMap(Bool.init)
+            ?? current.bangumiProxyEnable,
+          for: session)
+      }
+      feedback = NativeSettingsFeedback(isError: false, message: scope.savedFeedbackMessage)
     } catch is CancellationError { return } catch SystemPolicy.Failure.conflict {
       feedback = NativeSettingsFeedback(isError: true, message: "设置已在其他位置修改，请重新打开核对")
     } catch {
@@ -548,7 +670,7 @@ struct NativeSystemUpdateStatus: Decodable, Sendable {
   }
 
   /// 按站点资源策略过滤后的设置入口状态摘要，避免关闭资源搜索时泄露站点资源状态。
-  func entrySummary(resourceSearchEnabled: Bool) -> String {
+  func entrySummary(resourceSearchEnabled: Bool, language: AppLanguage = .current) -> String {
     let plan = NativeServerUpdatePlan.resolve(
       status: self,
       resourceSearchEnabled: resourceSearchEnabled
@@ -556,20 +678,20 @@ struct NativeSystemUpdateStatus: Decodable, Sendable {
     let ver = Self.formattedVersion(plan.currentVersion)
     switch plan.state {
     case "available":
-      return "\(ver) · 有可用更新"
+      return "\(ver) · \(L10n.text("有可用更新", language: language))"
     case "downloading":
-      return "正在下载更新 \(plan.progress)%"
+      return "\(L10n.text("正在下载更新", language: language)) \(plan.progress)%"
     case "ready":
       if let targetVersion = plan.targetVersion, !targetVersion.isEmpty {
-        return "待安装 · \(Self.formattedVersion(targetVersion))"
+        return "\(L10n.text("待安装", language: language)) · \(Self.formattedVersion(targetVersion))"
       }
-      return "更新包已就绪 · 待安装"
+      return L10n.text("更新包已就绪 · 待安装", language: language)
     case "installing":
-      return "正在安装更新…"
+      return L10n.text("正在安装更新…", language: language)
     case "failed":
-      return "更新失败 · 点击查看"
+      return L10n.text("更新失败 · 点击查看", language: language)
     default:
-      return "\(ver) · 已是最新"
+      return "\(ver) · \(L10n.text("已是最新", language: language))"
     }
   }
 }
