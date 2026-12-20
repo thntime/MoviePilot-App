@@ -901,7 +901,9 @@ fun ResourceSearchScreen(
                                                 tint = colors.accent,
                                                 modifier = Modifier.size(16.dp),
                                             )
-                                            Text(item.mediaTitle.ifBlank { item.siteName }, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            if (item.mediaTitle.isNotBlank()) {
+                                                Text(item.mediaTitle, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
                                             if (item.mediaYear.isNotBlank()) {
                                                 Text(item.mediaYear, color = colors.textMuted, fontSize = 12.sp)
                                             }
@@ -990,7 +992,9 @@ fun ResourceSearchScreen(
                                             Text("↑ ${group.totalSeeders}", color = colors.success, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                         }
                                     }
-                                    Text(item.resourceTeam.ifBlank { item.siteName }, color = colors.textMuted, fontSize = 12.sp)
+                                    if (item.resourceTeam.isNotBlank()) {
+                                        Text(item.resourceTeam, color = colors.textMuted, fontSize = 12.sp)
+                                    }
                                 }
                             }
                         }
@@ -1685,13 +1689,7 @@ fun DownloadsScreen(
                             actionPending = pending != null,
                             togglePending = pending == "toggle",
                             deletePending = pending == "delete",
-                            modifier = Modifier.combinedClickable(
-                                onClick = { actionSheetTask = task },
-                                onLongClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    actionSheetTask = task
-                                },
-                            ),
+                            modifier = Modifier.clickable { actionSheetTask = task },
                         )
                     }
                 }
@@ -1764,21 +1762,6 @@ fun DownloadsScreen(
                 Spacer(Modifier.height(4.dp))
                 CinematicPanel(padding = 4.dp, showsShadow = false) {
                     Column {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(enabled = !actionPending) {
-                                    actionSheetTask = null
-                                    toggleTask(target)
-                                }
-                                .padding(horizontal = 14.dp, vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Icon(if (paused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
-                            Text(moviePilotText(if (paused) "恢复下载任务" else "暂停下载任务"), color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                        }
-                        HorizontalDivider(color = colors.divider)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

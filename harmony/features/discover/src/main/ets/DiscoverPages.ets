@@ -180,6 +180,7 @@ struct DiscoverMediaShelf {
   @Prop showWatchState: boolean = false;
   onOpenMedia: (item: MpMediaItem) => void = () => {};
   onOpenExplore: (src: string) => void = () => {};
+  onQuickEditSub: (sub: MpSubscribeItem) => void = () => {};
 
   /** 海报架按模块传递角标语义，最新入库不复用已入库勾选。 */
   build() {
@@ -209,7 +210,8 @@ struct DiscoverMediaShelf {
                 item: it,
                 cardWidth: 116,
                 showWatchState: this.showWatchState,
-                onTap: () => this.onOpenMedia(it)
+                onTap: () => this.onOpenMedia(it),
+                onQuickEditSub: (sub: MpSubscribeItem) => this.onQuickEditSub(sub)
               })
             }, (it: MpMediaItem) => it.id)
           }
@@ -269,9 +271,8 @@ struct PosterCard {
   @Prop showPlayBadge: boolean = false;
   @Prop showWatchState: boolean = false;
   onTap: () => void = () => {};
+  onQuickEditSub: (sub: MpSubscribeItem) => void = () => {};
   private readonly zoomAnchorId: string = HarmonyMediaZoomStore.nextAnchorId('poster');
-  @State private activeQuickEditor: MpSubscribeItem | null = null;
-  @State private showQuickEditorSheet: boolean = false;
 
   /** 只在整部剧或季上显示已有未看集数；未支持的数据保持未知。 */
   private unplayedEpisodeCount(): number | undefined {
@@ -292,11 +293,6 @@ struct PosterCard {
   @Builder
   private posterContextMenuBuilder() {
     Menu() {
-      MenuItem({ content: this.label('查看影视详情') })
-        .onClick(() => {
-          HarmonyMediaZoomStore.captureById(this.getUIContext(), this.zoomAnchorId, 14);
-          this.onTap();
-        })
       if (!this.item.inLibrary && this.item.source !== 'mediaserver' && this.item.source !== 'library') {
         MenuItem({ content: this.label('快捷添加订阅') })
           .onClick(async () => {
@@ -306,8 +302,7 @@ struct PosterCard {
             if (res.ok && res.id > 0 && await repo.shouldShowEditDialogOnSubscribe(this.item.type)) {
               const loadedSub = await repo.fetchSubscriptionDetail(res.id);
               if (loadedSub !== null) {
-                this.activeQuickEditor = loadedSub;
-                this.showQuickEditorSheet = true;
+                this.onQuickEditSub(loadedSub);
               } else {
                 try { promptAction.showToast({ message: this.label('已订阅，规则读取失败，请到我的订阅中编辑'), duration: 2500 }); } catch { /* 页面已离开 */ }
               }
@@ -429,7 +424,18 @@ struct PosterCard {
       this.onTap();
     })
     .bindContextMenu(this.posterContextMenuBuilder(), ResponseType.LongPress)
-    .bindSheet($$this.showQuickEditorSheet, this.quickEditorSheetBuilder(), {
+  }
+}
+
+/** 单实例托管海报快捷订阅规则编辑半屏弹窗，避免每张海报各自挂载隐藏 bindSheet。 */
+@Component
+struct QuickSubscribeEditorSheetHost {
+  @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
+  @Link visible: boolean;
+  @Prop item: MpSubscribeItem | null = null;
+
+  build() {
+    Blank().width(0).height(0).bindSheet($$this.visible, this.sheetBuilder(), {
       detents: [SheetSize.LARGE],
       preferType: SheetType.BOTTOM,
       showClose: false,
@@ -438,14 +444,13 @@ struct PosterCard {
   }
 
   @Builder
-  private quickEditorSheetBuilder() {
-    if (this.activeQuickEditor !== null) {
+  private sheetBuilder() {
+    if (this.item !== null) {
       HarmonySubscribeEditorSheet({
-        item: this.activeQuickEditor,
+        item: this.item,
         isDefaultRule: false,
         onDismiss: () => {
-          this.showQuickEditorSheet = false;
-          this.activeQuickEditor = null;
+          this.visible = false;
         },
         onSaved: (_updated: MpSubscribeItem, msg: string) => {
           try { promptAction.showToast({ message: msg, duration: 2000 }); } catch { /* ignore */ }
@@ -475,6 +480,7 @@ export struct HarmonyDiscoverPage {
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_HEIGHT_VP) windowHeightVp: number = 892;
   @StorageLink(HarmonyAppearanceStore.KEY_LOCALE) locale: string = 'zh-CN';
   @State private loading: boolean = true;
+  @State private refreshing: boolean = false;
   @State private scrollOffsetY: number = 0;
   @State private heroItems: MpMediaItem[] = [];
   @State private heroRatings: Record<string, MpMediaRatingBadge[]> = {};
@@ -494,10 +500,13 @@ export struct HarmonyDiscoverPage {
   @State private showMusicAlbumSheet: boolean = false;
   @State private selectedMusicAlbum: MpMusicAlbum | null = null;
   @State private musicSheetTrigger: number = 0;
+  @State private showQuickEditorSheet: boolean = false;
+  @State private activeQuickEditor: MpSubscribeItem | null = null;
   private hasLoadedRecommendSources: boolean = false;
   private scroller: Scroller = new Scroller();
   onOpenMedia: (item: MpMediaItem) => void = () => {};
   onOpenExplore: (src: string) => void = () => {};
+  onQuickEditSub: (sub: MpSubscribeItem) => void = () => {};
   onOpenLibrary: (libraryId: string, serverName: string) => void = () => {};
   onPlayMedia: (req: HarmonyPlaybackRequest) => void = () => {};
 
@@ -938,7 +947,11 @@ export struct HarmonyDiscoverPage {
               PosterCard({
                 item: it,
                 cardWidth: 116,
-                onTap: () => this.onOpenMedia(it)
+                onTap: () => this.onOpenMedia(it),
+                onQuickEditSub: (sub: MpSubscribeItem) => {
+                  this.activeQuickEditor = sub;
+                  this.showQuickEditorSheet = true;
+                }
               })
             }, (it: MpMediaItem) => it.id)
           }
@@ -1377,7 +1390,8 @@ export struct HarmonyDiscoverPage {
         items: this.popularMovies,
         exploreKey: 'tmdb_movies',
         onOpenMedia: (it: MpMediaItem) => this.onOpenMedia(it),
-        onOpenExplore: (src: string) => this.onOpenExplore(src)
+        onOpenExplore: (src: string) => this.onOpenExplore(src),
+        onQuickEditSub: (sub: MpSubscribeItem) => { this.activeQuickEditor = sub; this.showQuickEditorSheet = true; }
       })
     } else if (modId === 'tvs') {
       DiscoverMediaShelf({
@@ -1386,7 +1400,8 @@ export struct HarmonyDiscoverPage {
         items: this.popularTvs,
         exploreKey: 'tmdb_tvs',
         onOpenMedia: (it: MpMediaItem) => this.onOpenMedia(it),
-        onOpenExplore: (src: string) => this.onOpenExplore(src)
+        onOpenExplore: (src: string) => this.onOpenExplore(src),
+        onQuickEditSub: (sub: MpSubscribeItem) => { this.activeQuickEditor = sub; this.showQuickEditorSheet = true; }
       })
     } else if (modId === 'trending') {
       this.trendingBackdropShelf()
@@ -1399,7 +1414,8 @@ export struct HarmonyDiscoverPage {
         items: this.doubanShowing,
         exploreKey: 'douban_movies',
         onOpenMedia: (it: MpMediaItem) => this.onOpenMedia(it),
-        onOpenExplore: (src: string) => this.onOpenExplore(src)
+        onOpenExplore: (src: string) => this.onOpenExplore(src),
+        onQuickEditSub: (sub: MpSubscribeItem) => { this.activeQuickEditor = sub; this.showQuickEditorSheet = true; }
       })
     } else if (modId === 'douban_top250') {
       DiscoverMediaShelf({
@@ -1408,7 +1424,8 @@ export struct HarmonyDiscoverPage {
         items: this.doubanTop250,
         exploreKey: 'douban_movies',
         onOpenMedia: (it: MpMediaItem) => this.onOpenMedia(it),
-        onOpenExplore: (src: string) => this.onOpenExplore(src)
+        onOpenExplore: (src: string) => this.onOpenExplore(src),
+        onQuickEditSub: (sub: MpSubscribeItem) => { this.activeQuickEditor = sub; this.showQuickEditorSheet = true; }
       })
     } else if (modId === 'latest') {
       DiscoverMediaShelf({
@@ -1431,13 +1448,15 @@ export struct HarmonyDiscoverPage {
         items: this.pluginRails[modId] ?? [],
         exploreKey: `${modId}|${this.modules.find((m: CustomModulePref) => m.id === modId)?.title ?? '推荐榜单'}`,
         onOpenMedia: (it: MpMediaItem) => this.onOpenMedia(it),
-        onOpenExplore: (src: string) => this.onOpenExplore(src)
+        onOpenExplore: (src: string) => this.onOpenExplore(src),
+        onQuickEditSub: (sub: MpSubscribeItem) => { this.activeQuickEditor = sub; this.showQuickEditorSheet = true; }
       })
     }
   }
 
   build() {
     Stack({ alignContent: Alignment.Top }) {
+      Refresh({ refreshing: $$this.refreshing }) {
       Scroll(this.scroller) {
         Column({ space: this.isShortLandscape() ? 16 : 22 }) {
           if (this.loading && this.heroItems.length === 0) {
@@ -1615,6 +1634,11 @@ export struct HarmonyDiscoverPage {
             openTrigger: this.musicSheetTrigger,
             onPlayMedia: (req: HarmonyPlaybackRequest) => this.onPlayMedia(req)
           })
+
+          QuickSubscribeEditorSheetHost({
+            visible: $showQuickEditorSheet,
+            item: this.activeQuickEditor
+          })
         }
         .padding({ bottom: this.isShortLandscape() ? 84 : 128 })
       }
@@ -1631,6 +1655,12 @@ export struct HarmonyDiscoverPage {
         ) {
           this.scrollOffsetY = clamped;
         }
+      })
+      .width('100%')
+      .height('100%')
+      }
+      .onRefreshing(() => {
+        this.loadData().finally(() => { this.refreshing = false; });
       })
       .width('100%')
       .height('100%')
@@ -2246,9 +2276,12 @@ export struct HarmonyExplorePage {
   @State private items: MpMediaItem[] = [];
   @State private albums: MpMusicAlbum[] = [];
   @State private loading: boolean = true;
+  @State private refreshing: boolean = false;
   @State private showMusicAlbumSheet: boolean = false;
   @State private selectedMusicAlbum: MpMusicAlbum | null = null;
   @State private musicSheetTrigger: number = 0;
+  @State private showQuickEditorSheet: boolean = false;
+  @State private activeQuickEditor: MpSubscribeItem | null = null;
   private readonly bangumiYears: ExploreFilterOption[] = buildBangumiYears();
   onBack: () => void = () => {};
   onOpenMedia: (item: MpMediaItem) => void = () => {};
@@ -2540,16 +2573,27 @@ export struct HarmonyExplorePage {
             bottomPadding: 44
           })
         }
-      } else if (this.musicEnabled && this.activeSource === 'music') {
-        if (this.albums.length === 0) {
-          Column({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.music')).fontSize(36).fontColor([mpSecondaryText(this.isDark)])
-            Text('当前榜单暂无音乐专辑').fontSize(13.5).fontColor(mpSecondaryText(this.isDark))
+      } else if (this.musicEnabled && this.activeSource === 'music' && this.albums.length === 0) {
+        Refresh({ refreshing: $$this.refreshing }) {
+          Scroll() {
+            Column({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.music')).fontSize(36).fontColor([mpSecondaryText(this.isDark)])
+              Text('当前榜单暂无音乐专辑').fontSize(13.5).fontColor(mpSecondaryText(this.isDark))
+            }
+            .width('100%')
+            .constraintSize({ minHeight: '100%' })
+            .justifyContent(FlexAlign.Center)
           }
           .width('100%')
-          .layoutWeight(1)
-          .justifyContent(FlexAlign.Center)
-        } else {
+          .height('100%')
+          .scrollBar(BarState.Off)
+        }
+        .onRefreshing(() => {
+          this.fetchCurrent().finally(() => { this.refreshing = false; });
+        })
+        .layoutWeight(1)
+      } else if (this.musicEnabled && this.activeSource === 'music') {
+        Refresh({ refreshing: $$this.refreshing }) {
           Grid() {
             ForEach(this.albums, (al: MpMusicAlbum) => {
               GridItem() {
@@ -2595,24 +2639,45 @@ export struct HarmonyExplorePage {
           .rowsGap(16)
           .padding({ left: 16, right: 16, bottom: 44 })
           .scrollBar(BarState.Off)
-          .layoutWeight(1)
+          .width('100%')
+          .height('100%')
         }
-      } else if (this.items.length === 0) {
-        Column({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.compass')).fontSize(36).fontColor([mpSecondaryText(this.isDark)])
-          Text('暂无探索条目').fontSize(13.5).fontColor(mpSecondaryText(this.isDark))
-        }
-        .width('100%')
+        .onRefreshing(() => {
+          this.fetchCurrent().finally(() => { this.refreshing = false; });
+        })
         .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
+      } else if (this.items.length === 0) {
+        Refresh({ refreshing: $$this.refreshing }) {
+          Scroll() {
+            Column({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.compass')).fontSize(36).fontColor([mpSecondaryText(this.isDark)])
+              Text('暂无探索条目').fontSize(13.5).fontColor(mpSecondaryText(this.isDark))
+            }
+            .width('100%')
+            .constraintSize({ minHeight: '100%' })
+            .justifyContent(FlexAlign.Center)
+          }
+          .width('100%')
+          .height('100%')
+          .scrollBar(BarState.Off)
+        }
+        .onRefreshing(() => {
+          this.fetchCurrent().finally(() => { this.refreshing = false; });
+        })
+        .layoutWeight(1)
       } else {
-        Grid() {
+        Refresh({ refreshing: $$this.refreshing }) {
+          Grid() {
           ForEach(this.items, (it: MpMediaItem) => {
             GridItem() {
               PosterCard({
                 item: it,
                 fillWidth: true,
-                onTap: () => this.onOpenMedia(it)
+                onTap: () => this.onOpenMedia(it),
+                onQuickEditSub: (sub: MpSubscribeItem) => {
+                  this.activeQuickEditor = sub;
+                  this.showQuickEditorSheet = true;
+                }
               })
             }
           }, (it: MpMediaItem) => it.id)
@@ -2622,10 +2687,16 @@ export struct HarmonyExplorePage {
         .rowsGap(14)
         .padding({ left: 16, right: 16, bottom: 44 })
         .scrollBar(BarState.Off)
-        .layoutWeight(1)
+        .width('100%')
+        .height('100%')
         .onReachEnd(() => {
           this.loadNextPage();
         })
+        }
+        .onRefreshing(() => {
+          this.fetchCurrent().finally(() => { this.refreshing = false; });
+        })
+        .layoutWeight(1)
       }
 
       MusicAlbumArtistSheetHost({
@@ -2633,6 +2704,11 @@ export struct HarmonyExplorePage {
         seedAlbum: this.selectedMusicAlbum,
         openTrigger: this.musicSheetTrigger,
         onPlayMedia: (req: HarmonyPlaybackRequest) => this.onPlayMedia(req)
+      })
+
+      QuickSubscribeEditorSheetHost({
+        visible: $showQuickEditorSheet,
+        item: this.activeQuickEditor
       })
     }
     .width('100%')
@@ -2660,6 +2736,8 @@ export struct HarmonyGlobalSearchPage {
   @State private selectedMusicAlbum: MpMusicAlbum | null = null;
   @State private musicSheetTrigger: number = 0;
   @State private showEpisodePickerSheet: boolean = false;
+  @State private showQuickEditorSheet: boolean = false;
+  @State private activeQuickEditor: MpSubscribeItem | null = null;
   @State private selectedSeriesItem: MpMediaItem | null = null;
   @State private episodeSheetTrigger: number = 0;
   @State private mediaSources: MpMediaSearchSource[] = [];
@@ -3135,6 +3213,10 @@ export struct HarmonyGlobalSearchPage {
                     } else {
                       this.onOpenMedia(it);
                     }
+                  },
+                  onQuickEditSub: (sub: MpSubscribeItem) => {
+                    this.activeQuickEditor = sub;
+                    this.showQuickEditorSheet = true;
                   }
                 })
 
@@ -3224,6 +3306,11 @@ export struct HarmonyGlobalSearchPage {
         openTrigger: this.episodeSheetTrigger,
         onPlayMedia: (req: HarmonyPlaybackRequest) => this.onPlayMedia(req),
         onOpenDetail: (item: MpMediaItem) => this.onOpenMedia(item)
+      })
+
+      QuickSubscribeEditorSheetHost({
+        visible: $showQuickEditorSheet,
+        item: this.activeQuickEditor
       })
     }
     .width('100%')

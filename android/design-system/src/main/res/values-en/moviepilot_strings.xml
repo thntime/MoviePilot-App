@@ -85,6 +85,7 @@
     <string name="mp_10_f9e98b75" formatted="false">Forward 10 seconds</string>
     <string name="mp_10b7d8ec" formatted="false">Test Connection</string>
     <string name="mp_10e20c82" formatted="false">This service is already set up. Please sign in.</string>
+    <string name="mp_111e93bc" formatted="false">System &amp; Extensions</string>
     <string name="mp_112c8584" formatted="false">Enhanced Engine</string>
     <string name="mp_1135a57a" formatted="false">Now showing on Douban</string>
     <string name="mp_115_bd886121" formatted="false">115 Cloud Drive</string>
@@ -122,6 +123,7 @@
     <string name="mp_16b5bb58" formatted="false">Configure &amp; view plugin data</string>
     <string name="mp_16e959bb" formatted="false">New folder name</string>
     <string name="mp_178375d9" formatted="false">No widget content is available for this account.</string>
+    <string name="mp_17877464" formatted="false">Account &amp; Security</string>
     <string name="mp_178fcbda" formatted="false">Danmaku Settings</string>
     <string name="mp_17e519c5" formatted="false">Submitting…</string>
     <string name="mp_17f73df7" formatted="false">Edit one field here. Enter a full custom value on the previous page.</string>
@@ -148,6 +150,7 @@
     <string name="mp_1_c78c2a8f" formatted="false">Auto if blank, e.g. 1</string>
     <string name="mp_1_eea4bd1a" formatted="false">First day of each month</string>
     <string name="mp_1a04fd43" formatted="false">Downloads from sites and subscriptions will appear here.</string>
+    <string name="mp_1a1f6dff" formatted="false">System</string>
     <string name="mp_1a317b13" formatted="false">Sign-in password</string>
     <string name="mp_1a5c2087" formatted="false">Organizing…</string>
     <string name="mp_1ac7a893" formatted="false">Romance</string>
@@ -373,6 +376,7 @@
     <string name="mp_40fc30c6" formatted="false">Widget profile unavailable</string>
     <string name="mp_410e8b9d" formatted="false">Numeric weekdays follow the plugin’s rules. Choose weekday names to change them.</string>
     <string name="mp_414099c3" formatted="false">Clear Danmaku Cache</string>
+    <string name="mp_4199fe19" formatted="false">Multi-site search</string>
     <string name="mp_41e5243e" formatted="false">Folder</string>
     <string name="mp_4204338b" formatted="false">Downloading update %1$s</string>
     <string name="mp_422157a7" formatted="false">Share names (comma-separated)</string>
@@ -493,6 +497,7 @@
     <string name="mp_567cb450" formatted="false">No danmaku matched</string>
     <string name="mp_56807dfa" formatted="false">Notification channels</string>
     <string name="mp_5692388b" formatted="false">Quick Tools &amp; Diagnostics</string>
+    <string name="mp_569cc602" formatted="false">Resources &amp; Organize</string>
     <string name="mp_56c841b2" formatted="false">Season number</string>
     <string name="mp_56e68f31" formatted="false">Reused subscription “%1$s”</string>
     <string name="mp_5799d90a" formatted="false">Auto (directory settings)</string>
@@ -513,6 +518,7 @@
     <string name="mp_5_d66ed3ca" formatted="false">5-minute pairing code</string>
     <string name="mp_5a60ab93" formatted="false">No popular recommendations</string>
     <string name="mp_5a781bec" formatted="false">Resume listening?</string>
+    <string name="mp_5aa0eefe" formatted="false">Quick Tools</string>
     <string name="mp_5aeba377" formatted="false">Size ↑</string>
     <string name="mp_5af0bfbc" formatted="false">Sign out (%1$s)</string>
     <string name="mp_5b18abd0" formatted="false">Retry classification preview</string>
@@ -616,6 +622,7 @@
     <string name="mp_6cbb7335" formatted="false">Port</string>
     <string name="mp_6d09dc34" formatted="false">Plugin Center</string>
     <string name="mp_6d1ef961" formatted="false">Music entity type</string>
+    <string name="mp_6d48c4a8" formatted="false">Preferences</string>
     <string name="mp_6d941b90" formatted="false">Leave blank to use %1$s</string>
     <string name="mp_6da021f2" formatted="false">Hard link</string>
     <string name="mp_6db9e6f1" formatted="false">Check for updates on launch and in the background. Downloads are manual.</string>
@@ -708,6 +715,7 @@
     <string name="mp_80ec9e2b" formatted="false">Light</string>
     <string name="mp_814bafdb" formatted="false">Type (by extension)</string>
     <string name="mp_8150b51b" formatted="false">Format unsupported by native engine; switched to enhanced engine</string>
+    <string name="mp_81a0b3a0" formatted="false">Directories &amp; Files</string>
     <string name="mp_81c80048" formatted="false">Playback Engine &amp; Decoding</string>
     <string name="mp_81d56e3e" formatted="false">Network Buffer</string>
     <string name="mp_81e25794" formatted="false">Run in background</string>
@@ -739,6 +747,7 @@
     <string name="mp_86e11829" formatted="false">Server address</string>
     <string name="mp_871ca4ff" formatted="false">Memory usage</string>
     <string name="mp_873fc984" formatted="false">Kids</string>
+    <string name="mp_8752c650" formatted="false">Notifications</string>
     <string name="mp_875b23e9" formatted="false">Media recognition (optional)</string>
     <string name="mp_878af01d" formatted="false">Bottom Fixed</string>
     <string name="mp_886237e7" formatted="false">Western</string>
@@ -758,6 +767,8 @@
     <string name="mp_8a391350" formatted="false">Standard layering</string>
     <string name="mp_8a895958" formatted="false">Try another search or pull to refresh.</string>
     <string name="mp_8ac75bab" formatted="false">Stretch</string>
+    <string name="mp_8ade4163" formatted="false">Local cache cleared</string>
+    <string name="mp_8b8045a0" formatted="false">Clear cached images and plugin files</string>
     <string name="mp_8b826b8b" formatted="false">First-time Setup</string>
     <string name="mp_8b867a6b" formatted="false">This download client doesn’t support advanced settings.</string>
     <string name="mp_8b86ab2c" formatted="false">Couldn’t complete the operation. Check your connection and try again.</string>
@@ -772,6 +783,7 @@
     <string name="mp_8de89067" formatted="false">Notifications &amp; AI</string>
     <string name="mp_8f085bab" formatted="false">Saved servers</string>
     <string name="mp_8f468b9f" formatted="false">Copy task name</string>
+    <string name="mp_8f7aed73" formatted="false">Maintenance</string>
     <string name="mp_8f8c2c22" formatted="false">Server updates</string>
     <string name="mp_8feb9308" formatted="false">Sci-Fi &amp; Fantasy</string>
     <string name="mp_8ff09352" formatted="false">Media category</string>
@@ -899,6 +911,7 @@
     <string name="mp_aac2733b" formatted="false">No recommendations yet</string>
     <string name="mp_ab107fd4" formatted="false">This cannot be undone.</string>
     <string name="mp_ab324996" formatted="false">Unable to enable system notifications. Check the notification server and system settings.</string>
+    <string name="mp_ab3a2778" formatted="false">Installed · Market</string>
     <string name="mp_ab5b27de" formatted="false">Remove local profile?</string>
     <string name="mp_ab6b454b" formatted="false">Network, updates and system options</string>
     <string name="mp_ab701696" formatted="false">Music album</string>
@@ -1001,6 +1014,7 @@
     <string name="mp_b7d4128d" formatted="false">Task status</string>
     <string name="mp_b819becc" formatted="false">Customize recommendations</string>
     <string name="mp_b8286fe6" formatted="false">Android notifications are on</string>
+    <string name="mp_b829eff8" formatted="false">Experience &amp; Device</string>
     <string name="mp_b845758d" formatted="false">Sort and filter</string>
     <string name="mp_b8659855" formatted="false">New name</string>
     <string name="mp_b887c18d" formatted="false">Destination path copied.</string>
@@ -1037,6 +1051,7 @@
     <string name="mp_bd63f469" formatted="false">Transfer</string>
     <string name="mp_bd7866eb" formatted="false">Used %1$s times</string>
     <string name="mp_bd8ba02a" formatted="false">Download task deleted.</string>
+    <string name="mp_bd8d896a" formatted="false">Member</string>
     <string name="mp_bd973a61" formatted="false">Filter and sort</string>
     <string name="mp_bd_j_36664fd0" formatted="false">Interactive BD-J disc · Play the main feature</string>
     <string name="mp_bda61500" formatted="false">%1$s · Offline</string>
@@ -1125,6 +1140,7 @@
     <string name="mp_cc9aa20a" formatted="false">Live Logs</string>
     <string name="mp_cc9bbd8c" formatted="false">Show Danmaku</string>
     <string name="mp_ccc3a7ae" formatted="false">Finding the main feature…</string>
+    <string name="mp_cce6d703" formatted="false">Core Settings</string>
     <string name="mp_cd99b225" formatted="false">Language</string>
     <string name="mp_cdc02134" formatted="false">Plugin notifications</string>
     <string name="mp_cde9b52b" formatted="false">Resolution</string>
@@ -1176,6 +1192,7 @@
     <string name="mp_d5246109" formatted="false">Obsidian Rose</string>
     <string name="mp_d53f301f" formatted="false">Full expression</string>
     <string name="mp_d552fc46" formatted="false">Couldn’t verify the save. Check the task and try again.</string>
+    <string name="mp_d57967e2" formatted="false">Tasks &amp; Transfers</string>
     <string name="mp_d59f45e8" formatted="false">Module health &amp; status</string>
     <string name="mp_d5bb6069" formatted="false">Waiting for the connection and page resources to finish loading.</string>
     <string name="mp_d5d8edd1" formatted="false">Language</string>
@@ -1271,6 +1288,7 @@
     <string name="mp_dd9f6606" formatted="false">Suggested name applied: %1$s</string>
     <string name="mp_ddc722f7" formatted="false">Could not delete the organization record</string>
     <string name="mp_dde633c1" formatted="false">Refresh downloads</string>
+    <string name="mp_ddf38685" formatted="false">Recognition Rules</string>
     <string name="mp_ddf77dbb" formatted="false">The session or server changed. Close and reopen settings to continue.</string>
     <string name="mp_de0ce7ec" formatted="false">Settings for this download client are read-only. Update the app or server and try again.</string>
     <string name="mp_de82a284" formatted="false">Additions</string>
@@ -1294,6 +1312,7 @@
     <string name="mp_e27c25f0" formatted="false">See all %1$s</string>
     <string name="mp_e2a97512" formatted="false">Direct Stream</string>
     <string name="mp_e2d53a6d" formatted="false">Retry</string>
+    <string name="mp_e30e3415" formatted="false">Node automation</string>
     <string name="mp_e3526937" formatted="false">Weekday</string>
     <string name="mp_e396d3e8" formatted="false">Play Blu-ray</string>
     <string name="mp_e39b02ad" formatted="false">Directories &amp; Scraping</string>
@@ -1342,6 +1361,7 @@
     <string name="mp_eb4289d8" formatted="false">Prefer Direct Media Server Streaming</string>
     <string name="mp_eb562977" formatted="false">Automatic engine</string>
     <string name="mp_eb88ff57" formatted="false">Installed</string>
+    <string name="mp_ebef74a0" formatted="false">Media Pipeline</string>
     <string name="mp_ebf0f69d" formatted="false">Video Surface</string>
     <string name="mp_ec37c5dd" formatted="false">Could not load Discover</string>
     <string name="mp_ec7d9afe" formatted="false">Couldn’t load task settings. Check download client support, refresh, and try again.</string>

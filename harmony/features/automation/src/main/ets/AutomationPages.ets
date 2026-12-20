@@ -117,6 +117,8 @@ export struct HarmonyWorkflowCanvasPage {
   @State private workflows: MpWorkflowItem[] = [];
   @State private shares: MpWorkflowShareItem[] = [];
   @State private loading: boolean = true;
+  @State private refreshingWorkflows: boolean = false;
+  @State private refreshingShares: boolean = false;
   @State private workflowLoadError: string = '';
   @State private loadingShares: boolean = false;
   @State private loadingMoreShares: boolean = false;
@@ -877,12 +879,8 @@ export struct HarmonyWorkflowCanvasPage {
   @Builder
   private workflowCardMenuBuilder(wf: MpWorkflowItem) {
     Menu() {
-      MenuItem({ content: '编排画布' })
-        .onClick(() => { this.enterCanvas(wf); })
       MenuItem({ content: '编辑工作流' })
         .onClick(() => { this.openEditWorkflow(wf); })
-      MenuItem({ content: '从头运行' })
-        .onClick(() => { this.handleRun(wf, true); })
       MenuItem({ content: '继续运行' })
         .onClick(() => { this.handleRun(wf, false); })
       MenuItem({ content: this.isPaused(wf) ? '启用工作流' : '停用工作流' })
@@ -1507,18 +1505,9 @@ export struct HarmonyWorkflowCanvasPage {
       } else {
         NativeBackHeader({
           title: (this.loading && this.workflows.length === 0) ? '工作流' : `工作流 (${this.workflows.length})`,
-          secondarySymbol: 'sys.symbol.arrow_clockwise',
-          secondaryAccessibility: '刷新工作流',
           trailingText: '新增',
           trailingPrimary: true,
           onBack: () => this.onBack(),
-          onSecondaryClick: () => {
-            if (this.wfTabIdx === 0) {
-              this.loadWorkflows();
-            } else {
-              this.loadSharePage(true);
-            }
-          },
           onTrailingClick: () => { this.openCreateWorkflow(); }
         })
 
@@ -1542,6 +1531,7 @@ export struct HarmonyWorkflowCanvasPage {
         }
 
         if (this.wfTabIdx === 0) {
+          Refresh({ refreshing: $$this.refreshingWorkflows }) {
           Scroll() {
             Column({ space: 12 }) {
               if (this.loading && this.workflows.length === 0) {
@@ -1613,44 +1603,13 @@ export struct HarmonyWorkflowCanvasPage {
                               Text(`已执行 ${wf.runCount} 次`).fontSize(11.5).fontColor(mpSecondaryText(this.isDark))
                             }.width('100%')
 
-                            Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 6, unit: 1 }, cross: { value: 6, unit: 1 } } }) {
-                              NativeAdaptivePill({
-                                title: '画布',
-                                selected: true,
-                                onTap: () => { this.enterCanvas(wf); }
-                              })
-                              NativeAdaptivePill({
-                                title: '编辑',
-                                selected: false,
-                                onTap: () => { this.openEditWorkflow(wf); }
-                              })
+                            Row() {
+                              Blank()
                               NativeAdaptivePill({
                                 title: '运行',
                                 selected: false,
                                 onTap: () => { this.handleRun(wf, true); }
                               })
-                              NativeAdaptivePill({
-                                title: this.isPaused(wf) ? '启用' : '停用',
-                                selected: false,
-                                onTap: () => { this.handleToggleState(wf); }
-                              })
-                              NativeAdaptivePill({
-                                title: '分享',
-                                selected: false,
-                                onTap: () => { this.handleShareWorkflow(wf); }
-                              })
-                              NativeAdaptivePill({
-                                title: '重置',
-                                selected: false,
-                                onTap: () => { this.confirmResetWorkflow(wf); }
-                              })
-                              Button({ type: ButtonType.Circle }) {
-                                SymbolGlyph($r('sys.symbol.trash')).fontSize(13).fontColor(['#E84855'])
-                              }
-                              .width(30).height(30)
-                              .backgroundColor(HarmonyThemeColors.softDangerBg(this.isDark))
-                              .accessibilityText('删除工作流')
-                              .onClick(() => this.confirmDeleteWorkflow(wf))
                             }.width('100%')
                           }
                         }
@@ -1667,7 +1626,12 @@ export struct HarmonyWorkflowCanvasPage {
                 .width('100%')
               }
             }.padding({ left: 16, right: 16, bottom: 44 })
-          }.align(Alignment.Top).scrollBar(BarState.Off).layoutWeight(1)
+          }.align(Alignment.Top).scrollBar(BarState.Off).width('100%').height('100%')
+          }
+          .onRefreshing(() => {
+            this.loadWorkflows().finally(() => { this.refreshingWorkflows = false; });
+          })
+          .layoutWeight(1)
         } else {
           Row({ space: 8 }) {
             HarmonyFormSearchBar({
@@ -1694,11 +1658,26 @@ export struct HarmonyWorkflowCanvasPage {
               bottomPadding: 44
             })
           } else if (this.shares.length === 0 && this.failedSharePage === 0) {
-            Column({ space: 8 }) {
-              SymbolGlyph($r('sys.symbol.share')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
-              Text('暂无匹配的社区工作流').fontSize(14).fontColor(mpSecondaryText(this.isDark))
-            }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+            Refresh({ refreshing: $$this.refreshingShares }) {
+              Scroll() {
+                Column({ space: 8 }) {
+                  SymbolGlyph($r('sys.symbol.share')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
+                  Text('暂无匹配的社区工作流').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+                }
+                .width('100%')
+                .constraintSize({ minHeight: '100%' })
+                .justifyContent(FlexAlign.Center)
+              }
+              .width('100%')
+              .height('100%')
+              .scrollBar(BarState.Off)
+            }
+            .onRefreshing(() => {
+              this.loadSharePage(true).finally(() => { this.refreshingShares = false; });
+            })
+            .layoutWeight(1)
           } else if (this.shares.length > 0) {
+            Refresh({ refreshing: $$this.refreshingShares }) {
             Grid() {
               ForEach(this.shares, (sh: MpWorkflowShareItem) => {
                 GridItem() {
@@ -1736,6 +1715,12 @@ export struct HarmonyWorkflowCanvasPage {
             .rowsGap(10)
             .padding({ left: 16, right: 16, bottom: this.sharesHaveMore ? 12 : 44 })
             .scrollBar(BarState.Off)
+            .width('100%')
+            .height('100%')
+            }
+            .onRefreshing(() => {
+              this.loadSharePage(true).finally(() => { this.refreshingShares = false; });
+            })
             .layoutWeight(1)
           }
           if (this.sharesHaveMore && !this.loadingShares && this.failedSharePage !== 1) {
@@ -1800,6 +1785,7 @@ export struct HarmonySitesPage {
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_HEIGHT_VP) windowHeightVp: number = 892;
   @State private sites: MpSiteItem[] = [];
   @State private loading: boolean = true;
+  @State private refreshingSites: boolean = false;
   @State private notice: string = '';
   @State private searchQuery: string = '';
   @State private testingSiteId: number = -1;
@@ -2202,12 +2188,8 @@ export struct HarmonySitesPage {
   @Builder
   private siteCardMenuBuilder(s: MpSiteItem) {
     Menu() {
-      MenuItem({ content: '查看流量详情' })
-        .onClick(() => { this.openSiteDetail(s); })
       MenuItem({ content: '编辑站点配置' })
         .onClick(() => { this.openEditSite(s); })
-      MenuItem({ content: '测试站点连通性' })
-        .onClick(() => { this.runSiteConnectivityTest(s); })
       MenuItem({ content: '删除站点' })
         .contentFontColor('#E84855')
         .onClick(() => {
@@ -2277,6 +2259,7 @@ export struct HarmonySitesPage {
         })
 
         if (this.detailNotice) { Text(this.detailNotice).fontSize(13).fontColor(mpSecondaryText(this.isDark)) }
+        Refresh({ refreshing: $$this.refreshingDetail }) {
         Scroll() {
           Column({ space: 14 }) {
             CinematicPanel({ panelPadding: 14, cornerRadius: 16 }) {
@@ -2306,18 +2289,7 @@ export struct HarmonySitesPage {
                         tintHex: this.selectedSite.isActive ? '#34C759' : '#F29B38'
                       })
                     }.width('100%')
-                    if (this.latestHistoryRecord() && this.latestHistoryRecord()!.updatedDay.length > 0) {
-                      Text(`数据更新：${this.latestHistoryRecord()!.updatedDay} ${this.latestHistoryRecord()!.updatedTime}`.trim())
-                        .fontSize(11)
-                        .fontColor(mpSecondaryText(this.isDark))
-                    }
                   }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-
-                  NativeAdaptivePill({
-                    title: this.refreshingDetail ? '刷新中…' : '刷新数据',
-                    selected: false,
-                    onTap: () => { this.refreshSelectedSiteData(); }
-                  })
                 }.width('100%')
 
                 this.trafficBarBuilder(this.selectedSite)
@@ -2448,7 +2420,7 @@ export struct HarmonySitesPage {
               }
             } else if (this.siteHistory.length === 0) {
               CinematicPanel({ panelPadding: 14, cornerRadius: 16 }) {
-                Text('暂无站点历史统计数据，可点击上方「刷新数据」立即抓取。')
+                Text('暂无站点历史统计数据，下拉可立即抓取。')
                   .fontSize(12.5)
                   .fontColor(mpSecondaryText(this.isDark))
                   .width('100%')
@@ -2521,8 +2493,15 @@ export struct HarmonySitesPage {
         }
         .align(Alignment.Top)
         .scrollBar(BarState.Off)
-        .layoutWeight(1)
+        .height('100%')
         .width('100%')
+        }
+        .onRefreshing(() => {
+          this.refreshSelectedSiteData().finally(() => {
+            if (this.active()) { this.refreshingDetail = false; }
+          });
+        })
+        .layoutWeight(1)
       }
     }
     .padding(20)
@@ -2745,23 +2724,50 @@ export struct HarmonySitesPage {
           bottomPadding: 44
         })
       } else if (this.sites.length === 0 && !this.listFailed) {
-        Column({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.worldclock')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
-          Text('暂无已配置站点，点击右上角添加').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+        Refresh({ refreshing: $$this.refreshingSites }) {
+          Scroll() {
+            Column({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.worldclock')).fontSize(38).fontColor([mpSecondaryText(this.isDark)])
+              Text('暂无已配置站点，点击右上角添加').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+            }
+            .width('100%')
+            .constraintSize({ minHeight: '100%' })
+            .justifyContent(FlexAlign.Center)
+          }
+          .width('100%')
+          .height('100%')
+          .scrollBar(BarState.Off)
         }
-        .width('100%')
+        .onRefreshing(() => {
+          this.loadSites().finally(() => {
+            if (this.active()) { this.refreshingSites = false; }
+          });
+        })
         .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
       } else if (this.sites.length > 0 && this.filteredSites().length === 0) {
-        Column({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(32).fontColor([mpSecondaryText(this.isDark)])
-          Text('未找到匹配的站点').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+        Refresh({ refreshing: $$this.refreshingSites }) {
+          Scroll() {
+            Column({ space: 8 }) {
+              SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(32).fontColor([mpSecondaryText(this.isDark)])
+              Text('未找到匹配的站点').fontSize(14).fontColor(mpSecondaryText(this.isDark))
+            }
+            .width('100%')
+            .constraintSize({ minHeight: '100%' })
+            .justifyContent(FlexAlign.Center)
+          }
+          .width('100%')
+          .height('100%')
+          .scrollBar(BarState.Off)
         }
-        .width('100%')
+        .onRefreshing(() => {
+          this.loadSites().finally(() => {
+            if (this.active()) { this.refreshingSites = false; }
+          });
+        })
         .layoutWeight(1)
-        .justifyContent(FlexAlign.Center)
       } else {
-        Grid() {
+        Refresh({ refreshing: $$this.refreshingSites }) {
+          Grid() {
           ForEach(this.filteredSites(), (s: MpSiteItem) => {
             GridItem() {
               Column() {
@@ -2808,7 +2814,6 @@ export struct HarmonySitesPage {
                         selected: false,
                         onTap: () => { this.runSiteConnectivityTest(s); }
                       })
-                      NativeAdaptivePill({ title: '编辑', selected: false, onTap: () => this.openEditSite(s) })
                     }.width('100%')
 
                     Row({ space: 8 }) {
@@ -2839,6 +2844,14 @@ export struct HarmonySitesPage {
         .rowsGap(12)
         .padding({ left: 16, right: 16, bottom: 44 })
         .scrollBar(BarState.Off)
+        .width('100%')
+        .height('100%')
+        }
+        .onRefreshing(() => {
+          this.loadSites().finally(() => {
+            if (this.active()) { this.refreshingSites = false; }
+          });
+        })
         .layoutWeight(1)
       }
 

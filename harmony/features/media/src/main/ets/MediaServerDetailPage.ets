@@ -99,6 +99,7 @@ export struct HarmonyMediaServerDetailPage {
   };
 
   @State private loading: boolean = true;
+  @State private refreshing: boolean = false;
   @State private detail: MpMediaServerDetail | null = null;
   @State private partDetail: MpMediaServerDetail | null = null;
   private partDetailSeq: number = 0;
@@ -1340,14 +1341,14 @@ export struct HarmonyMediaServerDetailPage {
                       .linearGradient({ angle: 180, colors: [['#00000000', 0], ['#C8000000', 1]] })
 
                     Stack() {
-                      SymbolGlyph($r(ep.played ? 'sys.symbol.checkmark' : 'sys.symbol.play_fill'))
+                      SymbolGlyph($r('sys.symbol.play_fill'))
                         .fontSize(16)
                         .fontColor([Color.White])
                     }
                     .width(30)
                     .height(30)
                     .borderRadius(15)
-                    .backgroundColor(ep.played ? '#E034C759' : '#80000000')
+                    .backgroundColor('#80000000')
                     .position({ right: 8, bottom: 8 })
                     .accessibilityText(ep.played ? '已播放，再次播放' : '播放')
 
@@ -1397,7 +1398,7 @@ export struct HarmonyMediaServerDetailPage {
                   }
                   .shadow({ radius: 10, color: this.isDark ? '#32000000' : '#14000000', offsetY: 4 })
 
-                  Text(`${ep.episodeNumber > 0 ? ep.episodeNumber + '. ' : ''}${ep.title}`)
+                  Text(ep.title.length > 0 ? ep.title : (ep.episodeNumber > 0 ? `第 ${ep.episodeNumber} 集` : '单集'))
                     .fontSize(13.5)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(mpPrimaryText(this.isDark))
@@ -1684,6 +1685,7 @@ export struct HarmonyMediaServerDetailPage {
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
+      Refresh({ refreshing: $$this.refreshing }) {
       Scroll(this.scroller) {
         Column({ space: this.isShortLandscape() ? 14 : 20 }) {
           // 1. 顶部响应式 Hero 背景
@@ -2124,6 +2126,12 @@ export struct HarmonyMediaServerDetailPage {
         const off = this.scroller.currentOffset();
         this.scrollOffsetY = off ? off.yOffset : 0;
         HarmonyMediaZoomStore.setDetailAtTop(this.scrollOffsetY <= 1);
+      })
+      .width('100%')
+      .height('100%')
+      }
+      .onRefreshing(() => {
+        this.loadAll().finally(() => { this.refreshing = false; });
       })
       .width('100%')
       .height('100%')

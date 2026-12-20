@@ -683,6 +683,7 @@ struct Index {
     routeByKind.set('plugins', 'plugins');
     routeByKind.set('pluginDetail', 'pluginDetail');
     routeByKind.set('users', 'users');
+    routeByKind.set('authorizations', 'authorizations');
     routeByKind.set('systemSettings', 'systemSettings');
     routeByKind.set('diagnostics', 'diag_check');
     routeByKind.set('mediaDetail', 'detail');
@@ -1392,6 +1393,8 @@ struct Index {
 
       TabContent() {
         HarmonyMoreHubPage({
+          serverUrl: this.serverUrl,
+          canDiscover: this.permissionState.status === 'resolved' && this.permissionState.permissions?.discovery === true,
           canSearch: this.permissionState.status === 'resolved' && this.permissionState.permissions?.search === true,
           canManage: this.permissionState.status === 'resolved' && this.permissionState.permissions?.manage === true,
           canAdmin: this.permissionState.status === 'resolved' && this.permissionState.permissions?.admin === true,
@@ -1402,6 +1405,11 @@ struct Index {
             }
             if (routeId === 'resources') {
               this.resourceSearchKeyword = '';
+            }
+            if (routeId === 'users') {
+              AppStorage.setOrCreate('mp_open_settings_sheet', 'users');
+            } else if (routeId === 'authorizations') {
+              AppStorage.setOrCreate('mp_open_settings_sheet', 'authorizations');
             }
             this.pushRoute(routeId);
           }
@@ -1631,7 +1639,6 @@ struct Index {
           userName: this.userName,
           isSuperuser: this.isSuperuser,
           onBack: () => this.popRoute(),
-          onOpenSites: () => this.pushRoute('sites'),
           onSwitchServer: () => {
             this.serverSwitchReturnStage = 'main';
           },
@@ -1822,7 +1829,7 @@ struct Index {
               HarmonyBottomNavBar({
                 selectedTab: this.selectedTab,
                 userInitial: this.userName.substring(0, 1).toUpperCase(),
-                userAvatar: MoviePilotRepository.shared().resolveImageUrl(this.userAvatar),
+                userAvatar: this.safeNavAvatarUrl(),
                 canDiscover: this.canUsePermissionCategory('discovery'),
                 canSubscribe: this.canUsePermissionCategory('subscribe'),
                 canSearch: this.canUsePermissionCategory('search'),
@@ -1876,8 +1883,7 @@ struct Index {
             userAvatar: this.userAvatar,
             isSuperuser: this.isSuperuser,
             isVisible: !this.showAgentPetPicker &&
-              this.currentRoute() !== 'messages' &&
-              this.currentRoute() !== 'workflowCanvas' &&
+              this.currentRoute() !== 'workflows' &&
               this.currentRoute() !== 'plugins',
             panelOpen: this.currentRoute() === 'agent',
             dockVisible: !this.isWideLayout(),
@@ -1911,17 +1917,15 @@ struct Index {
           }
         })
       }
-      if (this.showAgentPetPicker && this.authStage === 'main' && this.agentFloatingAvailable) {
-        Column() {
-          HarmonyAgentPetPickerSheet({
-            onClose: () => { this.showAgentPetPicker = false; }
-          })
-        }
-        .width('100%')
-        .height('78%')
-        .borderRadius({ topLeft: 24, topRight: 24 })
-        .backgroundColor(HarmonyThemeColors.cardElevated(this.isDark))
-        .shadow({ radius: 24, color: '#44000000', offsetY: -6 })
+      if (this.authStage === 'main' && this.agentFloatingAvailable) {
+        Row().width(0).height(0).bindSheet($$this.showAgentPetPicker, this.agentPetPickerSheetBuilder(), {
+          detents: [SheetSize.LARGE],
+          preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
+          blurStyle: BlurStyle.COMPONENT_REGULAR,
+          dragBar: true,
+          showClose: false,
+          backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
+        })
       }
 
       if (this.activePlayer) {
@@ -1961,6 +1965,24 @@ struct Index {
   }
 
   /** 设备共享入口对登录页和文件管理器复用同一系统弹层。 */
+  private safeNavAvatarUrl(): string {
+    const resolved = MoviePilotRepository.shared().resolveImageUrl(this.userAvatar);
+    if (resolved.length === 0) {
+      return '';
+    }
+    if (resolved.startsWith('data:') || resolved.startsWith('file:')) {
+      return resolved;
+    }
+    return RustCoreBridge.serverAddressContains(this.serverUrl, resolved) ? resolved : '';
+  }
+
+  @Builder
+  private agentPetPickerSheetBuilder() {
+    HarmonyAgentPetPickerSheet({
+      onClose: () => { this.showAgentPetPicker = false; }
+    })
+  }
+
   @Builder
   private deviceSmbSheetBuilder() {
     HarmonyDeviceSmbSheet({

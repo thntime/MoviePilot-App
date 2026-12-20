@@ -24,7 +24,7 @@ private struct NativeIPadTabRoot: View {
 
 /// 已认证 MoviePilot 的原生主导航：统一 4+1 主架构（发现 / 订阅 / 我的 / 更多 + 右侧独立动态或全局搜索按钮），跨 iPhone、iPad 与 iPhone Duo 自适应呈现。
 @MainActor
-struct NativeV2MainShell<PluginDestination: View>: View {
+struct NativeV2MainShell: View {
   /// 主导航目的地：iPhone 为 4+1 底部架构，iPad 额外扩展侧栏工作台直达入口，iPhone Duo 通过系统竖向侧边操作区切换。
   private enum Page: Hashable {
     case discover
@@ -37,12 +37,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
 
   let session: NativeSession
   let snapshot: NativeSessionSnapshot
-  @Binding var showsPlugins: Bool
   let currentLanguage: AppLanguage
   let onSelectLanguage: (AppLanguage) -> Void
   let onSwitchServer: () -> Void
   let onLogout: () -> Void
-  let pluginDestination: () -> PluginDestination
 
   @StateObject private var dynamicActionCenter = NativeDynamicActionCenter()
   @ObservedObject private var routeHub = NativeSystemRouteHub.shared
@@ -114,21 +112,17 @@ struct NativeV2MainShell<PluginDestination: View>: View {
   /// 保留 root 原有账号动作与插件路由，主导航由系统 TabView 承载各标签独立栈。
   init(
     session: NativeSession, snapshot: NativeSessionSnapshot,
-    showsPlugins: Binding<Bool>,
     currentLanguage: AppLanguage,
     onSelectLanguage: @escaping (AppLanguage) -> Void,
     onSwitchServer: @escaping () -> Void,
-    onLogout: @escaping () -> Void,
-    @ViewBuilder pluginDestination: @escaping () -> PluginDestination
+    onLogout: @escaping () -> Void
   ) {
     self.session = session
     self.snapshot = snapshot
-    _showsPlugins = showsPlugins
     self.currentLanguage = currentLanguage
     self.onSelectLanguage = onSelectLanguage
     self.onSwitchServer = onSwitchServer
     self.onLogout = onLogout
-    self.pluginDestination = pluginDestination
     _policyStore = ObservedObject(wrappedValue: NativeGlobalUserPolicyStore.shared(for: session))
     _petStore = ObservedObject(wrappedValue: NativeAgentPetStore.shared(for: session))
     _dashboardScheduleCoordinator = ObservedObject(
@@ -471,18 +465,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     .environmentObject(policyStore)
   }
 
-  /// 仅在一级根 Tab 停留时展示浮动助手，推入详情、设置、插件或工作流画布后自动隐藏以免遮挡内容与按钮。
-  private var isAtRootNavigationLevel: Bool {
-    switch selectedTab {
-    case .discover: discoverPath.isEmpty
-    case .subscriptions: subscriptionsPath.isEmpty
-    case .mine: minePath.isEmpty
-    case .more: morePath.isEmpty && !showsPlugins
-    case .search: searchPath.isEmpty
-    case .sidebarWorkspace: false
-    }
-  }
-
   /// 当前「我的」底栏显示头像：未选中态轻度降饱和融入单色图标群，选中态呈现全彩高亮。
   private var displayedMineTabAvatar: UIImage? {
     selectedTab == .mine ? userTabAvatar : (userTabAvatarInactive ?? userTabAvatar)
@@ -649,7 +631,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
             minePath = []
           case .more:
             morePath = []
-            showsPlugins = false
           case .search:
             searchPath = []
           case .sidebarWorkspace:
@@ -859,7 +840,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         minePath = []
       case .more:
         morePath = []
-        showsPlugins = false
       case .search:
         searchPath = []
       case .sidebarWorkspace:
@@ -937,17 +917,9 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         .accessibilityIdentifier("native-v2-search-tab-item")
       }
 
-      if canSubscribe || canSearchResources || canManageDownloads || snapshot.user.isSuperuser {
+      if canSubscribe || canSearchResources || canManageDownloads {
         TabSection(t("工作台")) {
           if canSubscribe {
-            Tab(
-              t("我的订阅"), systemImage: "bookmark.fill",
-              value: Page.sidebarWorkspace(.subscriptions)
-            ) {
-              NativeIPadTabRoot { sidebarWorkspaceTab(.subscriptions) }
-            }
-            .accessibilityIdentifier("native-sidebar-subscriptions")
-
             Tab(
               t("订阅日历"), systemImage: "calendar",
               value: Page.sidebarWorkspace(.calendar)
@@ -991,46 +963,10 @@ struct NativeV2MainShell<PluginDestination: View>: View {
               NativeIPadTabRoot { sidebarWorkspaceTab(.history) }
             }
             .accessibilityIdentifier("native-sidebar-history")
-
-            Tab(
-              t("工作流"), systemImage: "flowchart",
-              value: Page.sidebarWorkspace(.workflows)
-            ) {
-              NativeIPadTabRoot { sidebarWorkspaceTab(.workflows) }
-            }
-            .accessibilityIdentifier("native-sidebar-workflows")
-          }
-          if snapshot.user.isSuperuser {
-            Tab(
-              t("插件"), systemImage: "puzzlepiece.extension.fill",
-              value: Page.sidebarWorkspace(.pluginMarket)
-            ) {
-              NativeIPadTabRoot { sidebarWorkspaceTab(.pluginMarket) }
-            }
-            .accessibilityIdentifier("native-sidebar-plugins")
           }
         }
         .tabPlacement(.sidebarOnly)
       }
-
-      TabSection(t("快捷工具")) {
-        if canDiscover && policyStore.isMusicEnabled {
-          Tab(t("音乐"), systemImage: "music.note.list", value: Page.sidebarWorkspace(.music)) {
-            NativeIPadTabRoot { sidebarWorkspaceTab(.music) }
-          }
-          .accessibilityIdentifier("native-sidebar-music")
-        }
-        Tab(t("消息中心"), systemImage: "bell.fill", value: Page.sidebarWorkspace(.messages)) {
-          NativeIPadTabRoot { sidebarWorkspaceTab(.messages) }
-        }
-        .accessibilityIdentifier("native-sidebar-messages")
-
-        Tab(t("智能助手"), systemImage: "text.bubble", value: Page.sidebarWorkspace(.agent)) {
-          NativeIPadTabRoot { sidebarWorkspaceTab(.agent) }
-        }
-        .accessibilityIdentifier("native-sidebar-agent")
-      }
-      .tabPlacement(.sidebarOnly)
     }
     .tabViewStyle(.sidebarAdaptable)
   }
@@ -1233,26 +1169,9 @@ struct NativeV2MainShell<PluginDestination: View>: View {
           )
 
           if canSubscribe {
-            HStack(spacing: 12) {
-              memberShortcutCard(title: t("我的订阅"), symbol: "bookmark.fill") {
-                subscriptionsPath = []
-                selectedTab = .subscriptions
-              }
-              memberShortcutCard(title: t("追剧日历"), symbol: "calendar") {
-                selectedTab = .subscriptions
-                subscriptionsPath = [.calendar]
-              }
-            }
-          }
-
-          HStack(spacing: 12) {
-            memberShortcutCard(title: "消息中心", symbol: "bell.fill") {
-              showsMessagesSheet = true
-            }
-            if petStore.isAgentEnabled {
-              memberShortcutCard(title: t("智能助手"), symbol: "text.bubble") {
-                showsAgentSheet = true
-              }
+            memberShortcutCard(title: t("追剧日历"), symbol: "calendar") {
+              selectedTab = .subscriptions
+              subscriptionsPath = [.calendar]
             }
           }
         }
@@ -1302,10 +1221,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     .buttonStyle(.plain)
   }
 
-  /// 更多标签：承载四大分组全功能入口卡片，右上角齿轮按钮推入设置中心。
+  /// 更多标签：按统一毛玻璃设置风格承载全部功能、管理与系统工具入口，右上角齿轮按钮推入纯设置中心。
   private var moreTab: some View {
     NavigationStack(path: $morePath) {
       NativeMoreHubPage(
+        session: session,
         snapshot: snapshot,
         currentLanguage: currentLanguage,
         onNavigate: { destination in
@@ -1334,10 +1254,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
               duoPushedDynamicActionToolbar
             }
           }
-      }
-      .navigationDestination(isPresented: $showsPlugins) {
-        pluginDestination()
-          .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
       }
     }
     .modifier(
@@ -1608,9 +1524,9 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativeCalendarPage(session: session)
     case .resources:
       NativeResourceSearchPage(session: session, target: .lastResults)
-    case .resourcesQuery(let keyword, let browseHome):
+    case .resourcesQuery(let keyword):
       NativeResourceSearchPage(
-        session: session, target: .lastResults, initialKeyword: keyword, browseHome: browseHome)
+        session: session, target: .lastResults, initialKeyword: keyword)
     case .history:
       NativeTransferHistoryPage(session: session, currentLanguage: currentLanguage)
     case .historyQuery(let search):
@@ -1647,12 +1563,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
             morePath.append(next)
           }
         },
-        onOpenModules: { showsModuleSheet = true },
-        onOpenPlugins: {
-          selectedTab = .more
-          morePath = []
-          showsPlugins = true
-        },
         onSelectLanguage: onSelectLanguage,
         onSwitchServer: onSwitchServer,
         onLogout: onLogout
@@ -1679,8 +1589,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       NativeDownloadersManagePage(session: session)
     case .mediaServersManage:
       NativeMediaServersManagePage(session: session)
-    case .mediaServerBindings:
-      NativeMediaServerAccountBindingsPage(session: session)
     case .playbackSettings:
       NativePlaybackPreferencesPage(session: session)
     case .assistantSettings:
@@ -1690,7 +1598,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
 
   /// 在「更多 → 设置中心」导航栈下打开专项设置子页面。
   private func openSettingsDestination(_ destination: NativeWorkspaceDestination) {
-    showsPlugins = false
     selectedTab = .more
     morePath = [.settingsHub, destination]
   }
@@ -1879,7 +1786,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       selectedTab = .mine
 
     case .settings:
-      showsPlugins = false
       selectedTab = .more
       morePath = [.settingsHub]
 
@@ -1935,7 +1841,7 @@ struct NativeV2MainShell<PluginDestination: View>: View {
       selectedTab = .subscriptions
       subscriptionsPath = [.calendar]
 
-    case .resources(let keyword, let browseHome):
+    case .resources(let keyword, _):
       guard policyStore.isResourceSearchEnabled else {
         routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
         return
@@ -1944,12 +1850,11 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         routeHub.postBanner(t("当前账号没有搜索站点资源的权限。"))
         return
       }
-      showsPlugins = false
       selectedTab = .more
-      if keyword == nil && !browseHome {
+      if keyword == nil {
         morePath = [.resources]
       } else {
-        morePath = [.resourcesQuery(keyword: keyword, browseHome: browseHome)]
+        morePath = [.resourcesQuery(keyword: keyword)]
       }
 
     case .downloads:
@@ -1961,7 +1866,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         routeHub.postBanner(t("当前账号没有访问下载管理的权限。"))
         return
       }
-      showsPlugins = false
       selectedTab = .more
       morePath = [.downloads]
 
@@ -1970,7 +1874,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         routeHub.postBanner(t("当前账号没有访问文件管理的权限。"))
         return
       }
-      showsPlugins = false
       selectedTab = .more
       if storage == nil && path == nil {
         morePath = [.files]
@@ -1983,7 +1886,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         routeHub.postBanner(t("当前账号没有访问整理历史的权限。"))
         return
       }
-      showsPlugins = false
       selectedTab = .more
       if let search, !search.isEmpty {
         morePath = [.historyQuery(search)]
@@ -1996,7 +1898,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         routeHub.postBanner(t("当前账号没有访问工作流的权限。"))
         return
       }
-      showsPlugins = false
       selectedTab = .more
       morePath = [.workflows]
 
@@ -2014,20 +1915,13 @@ struct NativeV2MainShell<PluginDestination: View>: View {
     case .messages:
       showsMessagesSheet = true
 
-    case .plugins(let installedOnly):
+    case .plugins:
       guard snapshot.user.isSuperuser else {
         routeHub.postBanner(t("仅管理员可访问插件中心。"))
         return
       }
-      if installedOnly {
-        selectedTab = .more
-        morePath = []
-        showsPlugins = true
-      } else {
-        showsPlugins = false
-        selectedTab = .more
-        morePath = [.pluginMarket]
-      }
+      selectedTab = .more
+      morePath = [.pluginMarket]
 
     case .pluginDetail(let pluginID, let surface):
       guard snapshot.user.isSuperuser else {
@@ -2049,7 +1943,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         routeHub.postBanner(t("当前账号没有访问音乐中心的权限。"))
         return
       }
-      showsPlugins = false
       selectedTab = .more
       morePath = [.music]
 
@@ -2058,7 +1951,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         routeHub.postBanner(t("仅管理员可访问系统诊断工具。"))
         return
       }
-      showsPlugins = false
       selectedTab = .more
       morePath = []
 
@@ -2085,11 +1977,19 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         return
       }
       guard let domain = Self.systemModuleDomain(for: rawDomain) else { return }
-      if domain == .siteScope, !policyStore.isResourceSearchEnabled {
-        routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
-        return
+      switch domain {
+      case .siteScope, .rules:
+        if domain == .siteScope, !policyStore.isResourceSearchEnabled {
+          routeHub.postBanner(t("当前服务器已关闭 APP 资源搜索功能。"))
+          return
+        }
+        openSettingsDestination(.subscribeSearchSettings)
+      case .nettest:
+        selectedTab = .more
+        morePath = [.diagnostics(.nettest)]
+      default:
+        openSettingsDestination(.systemModule(domain))
       }
-      openSettingsDestination(.systemModule(domain))
 
     case .diagnostics(let rawTool):
       guard snapshot.user.isSuperuser else {
@@ -2097,7 +1997,6 @@ struct NativeV2MainShell<PluginDestination: View>: View {
         return
       }
       guard let tool = Self.diagnosticsTool(for: rawTool) else { return }
-      showsPlugins = false
       selectedTab = .more
       morePath = [.diagnostics(tool)]
 
@@ -3328,7 +3227,7 @@ enum NativeWorkspaceDestination: Hashable {
   case downloads
   case calendar
   case resources
-  case resourcesQuery(keyword: String?, browseHome: Bool)
+  case resourcesQuery(keyword: String?)
   case history
   case historyQuery(String)
   case sites
@@ -3349,7 +3248,6 @@ enum NativeWorkspaceDestination: Hashable {
   case mediaSourceSettings
   case downloadersManage
   case mediaServersManage
-  case mediaServerBindings
   case playbackSettings
   case assistantSettings
 }

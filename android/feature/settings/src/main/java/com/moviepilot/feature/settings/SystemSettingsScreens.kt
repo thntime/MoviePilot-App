@@ -51,6 +51,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -2325,13 +2326,6 @@ fun DirectoriesStorageSettingsScreen(
                                                     onDismissRequest = { menuOpen = false },
                                                 ) {
                                                     DropdownMenuItem(
-                                                        text = { Text(if (st.type in setOf("alipan", "u115")) "扫码 / 授权" else "配置存储") },
-                                                        onClick = {
-                                                            menuOpen = false
-                                                            configuringStorage = st
-                                                        },
-                                                    )
-                                                    DropdownMenuItem(
                                                         text = { Text("重命名") },
                                                         onClick = {
                                                             menuOpen = false
@@ -2868,12 +2862,18 @@ fun PlaybackPreferencesScreen(
     }
     // 字体管理放到独立二级页，这里只显示概况入口。
     val fontSummary = subtitleFontSummary()
+    var showAdvancedPlayback by remember { mutableStateOf(false) }
 
     ExpressiveTintedScaffold(
         title = "播放偏好",
         subtitle = store.summaryText(rememberMoviePilotStrings()),
         onBack = onBack,
     ) {
+        PullToRefreshBox(
+            isRefreshing = repository != null && bindingsLoading && bindings.isNotEmpty(),
+            onRefresh = { if (repository != null) scope.launch { reloadBindings() } },
+            modifier = Modifier.fillMaxSize(),
+        ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
@@ -2887,7 +2887,7 @@ fun PlaybackPreferencesScreen(
             item(key = "playback_engine_section") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "播放内核与解码",
+                        "字幕与高级参数",
                         color = colors.textSecondary,
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2895,92 +2895,6 @@ fun PlaybackPreferencesScreen(
                     )
                     CinematicPanel(padding = 16.dp) {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("播放内核", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    engineChoices.forEach { (id, label, _) ->
-                                        NativeAdaptivePill(
-                                            title = label,
-                                            selected = store.videoEngine == id,
-                                            onClick = { store.updateVideoEngine(id) },
-                                        )
-                                    }
-                                }
-                                val currentEngineDesc = engineChoices.firstOrNull { it.first == store.videoEngine }?.third.orEmpty()
-                                if (currentEngineDesc.isNotBlank()) {
-                                    Text(currentEngineDesc, color = colors.textMuted, fontSize = 12.sp)
-                                }
-                            }
-                            HorizontalDivider(color = colors.divider)
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("解码模式", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    decodeChoices.forEach { (id, label) ->
-                                        NativeAdaptivePill(
-                                            title = label,
-                                            selected = store.decodeMode == id,
-                                            onClick = { store.updateDecodeMode(id) },
-                                        )
-                                    }
-                                }
-                                if (store.videoEngine == "native" && store.decodeMode == "sw_force") {
-                                    Text(
-                                        "仅全能增强内核（MPV）支持视频软解；当前已固定系统原生内核，建议切为自动选择或全能增强内核。",
-                                        color = colors.warning,
-                                        fontSize = 12.sp,
-                                    )
-                                } else {
-                                    Text(
-                                        "遇到异常片源花屏或黑屏时可切换强制软件解码，自动模式下将优先交由 MPV 软解。",
-                                        color = colors.textMuted,
-                                        fontSize = 12.sp,
-                                    )
-                                }
-                            }
-                            HorizontalDivider(color = colors.divider)
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("网络缓冲", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    bufferChoices.forEach { (id, label) ->
-                                        NativeAdaptivePill(
-                                            title = label,
-                                            selected = store.bufferProfile == id,
-                                            onClick = { store.updateBufferProfile(id) },
-                                        )
-                                    }
-                                }
-                            }
-                            HorizontalDivider(color = colors.divider)
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("渲染视图（Media3）", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    surfaceChoices.forEach { (id, label) ->
-                                        NativeAdaptivePill(
-                                            title = label,
-                                            selected = store.surfaceType == id,
-                                            onClick = { store.updateSurfaceType(id) },
-                                        )
-                                    }
-                                }
-                                Text(
-                                    "SurfaceView 功耗更低且支持 HDR 直通；折叠屏切换动画黑闪时可改用 TextureView。",
-                                    color = colors.textMuted,
-                                    fontSize = 12.sp,
-                                )
-                            }
-                            HorizontalDivider(color = colors.divider)
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("字幕字号", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
                                 FlowRow(
@@ -2994,6 +2908,118 @@ fun PlaybackPreferencesScreen(
                                             onClick = { store.updateSubtitleScale(scale) },
                                         )
                                     }
+                                }
+                            }
+                            HorizontalDivider(color = colors.divider)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showAdvancedPlayback = !showAdvancedPlayback }
+                                    .padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("高级选项", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        "内核、解码、缓冲与渲染视图（一般保持默认）",
+                                        color = colors.textMuted,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                                Text(
+                                    if (showAdvancedPlayback) "收起" else "展开",
+                                    color = colors.accent,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            if (showAdvancedPlayback) {
+                                HorizontalDivider(color = colors.divider)
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("播放内核", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        engineChoices.forEach { (id, label, _) ->
+                                            NativeAdaptivePill(
+                                                title = label,
+                                                selected = store.videoEngine == id,
+                                                onClick = { store.updateVideoEngine(id) },
+                                            )
+                                        }
+                                    }
+                                    val currentEngineDesc = engineChoices.firstOrNull { it.first == store.videoEngine }?.third.orEmpty()
+                                    if (currentEngineDesc.isNotBlank()) {
+                                        Text(currentEngineDesc, color = colors.textMuted, fontSize = 12.sp)
+                                    }
+                                }
+                                HorizontalDivider(color = colors.divider)
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("解码模式", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        decodeChoices.forEach { (id, label) ->
+                                            NativeAdaptivePill(
+                                                title = label,
+                                                selected = store.decodeMode == id,
+                                                onClick = { store.updateDecodeMode(id) },
+                                            )
+                                        }
+                                    }
+                                    if (store.videoEngine == "native" && store.decodeMode == "sw_force") {
+                                        Text(
+                                            "仅全能增强内核（MPV）支持视频软解；当前已固定系统原生内核，建议切为自动选择或全能增强内核。",
+                                            color = colors.warning,
+                                            fontSize = 12.sp,
+                                        )
+                                    } else {
+                                        Text(
+                                            "遇到异常片源花屏或黑屏时可切换强制软件解码，自动模式下将优先交由 MPV 软解。",
+                                            color = colors.textMuted,
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                }
+                                HorizontalDivider(color = colors.divider)
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("网络缓冲", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        bufferChoices.forEach { (id, label) ->
+                                            NativeAdaptivePill(
+                                                title = label,
+                                                selected = store.bufferProfile == id,
+                                                onClick = { store.updateBufferProfile(id) },
+                                            )
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(color = colors.divider)
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("渲染视图（Media3）", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        surfaceChoices.forEach { (id, label) ->
+                                            NativeAdaptivePill(
+                                                title = label,
+                                                selected = store.surfaceType == id,
+                                                onClick = { store.updateSurfaceType(id) },
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        "SurfaceView 功耗更低且支持 HDR 直通；折叠屏切换动画黑闪时可改用 TextureView。",
+                                        color = colors.textMuted,
+                                        fontSize = 12.sp,
+                                    )
                                 }
                             }
                         }
@@ -3316,18 +3342,6 @@ fun PlaybackPreferencesScreen(
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
-                            IconButton(
-                                onClick = { scope.launch { reloadBindings() } },
-                                enabled = !bindingsLoading,
-                                modifier = Modifier.size(30.dp),
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Refresh,
-                                    contentDescription = "刷新媒体服务器绑定状态",
-                                    tint = colors.textMuted,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                            }
                         }
                         CinematicPanel(padding = 0.dp, showsShadow = false) {
                             when {
@@ -3459,6 +3473,7 @@ fun PlaybackPreferencesScreen(
                     }
                 }
             }
+        }
         }
     }
 
@@ -4037,18 +4052,12 @@ fun MediaServerAccountBindingsScreen(
         title = "绑定媒体服务器账号",
         subtitle = "Emby · Jellyfin · Plex 实时播放会话同步",
         onBack = onBack,
-        actions = {
-            ExpressiveHeaderActionButton(
-                icon = Icons.Rounded.Refresh,
-                contentDescription = "刷新媒体服务器绑定状态",
-                onClick = {
-                    if (!bindingsLoading) {
-                        scope.launch { reloadBindings() }
-                    }
-                },
-            )
-        },
     ) {
+        PullToRefreshBox(
+            isRefreshing = bindingsLoading && bindings.isNotEmpty(),
+            onRefresh = { if (!bindingsLoading) scope.launch { reloadBindings() } },
+            modifier = Modifier.fillMaxSize(),
+        ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
@@ -4132,6 +4141,7 @@ fun MediaServerAccountBindingsScreen(
                     )
                 }
             }
+        }
         }
     }
 

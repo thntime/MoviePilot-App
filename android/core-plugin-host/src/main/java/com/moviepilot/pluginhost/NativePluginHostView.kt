@@ -156,10 +156,10 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import java.net.URLEncoder
 
-private fun JsonElement?.safeObj(): JsonObject? = this as? JsonObject
+internal fun JsonElement?.safeObj(): JsonObject? = this as? JsonObject
 private fun JsonElement?.safeArr(): JsonArray? = this as? JsonArray
-private fun JsonElement?.safePrim(): JsonPrimitive? = this as? JsonPrimitive
-private fun JsonObject.safeStr(key: String): String? = this[key].safePrim()?.content?.takeIf { it != "null" }
+internal fun JsonElement?.safePrim(): JsonPrimitive? = this as? JsonPrimitive
+internal fun JsonObject.safeStr(key: String): String? = this[key].safePrim()?.content?.takeIf { it != "null" }
 
 /** 将 Vuetify 进度值限制到 0..100；Vuetify 的数字始终表示百分比。 */
 internal fun normalizeVuetifyProgressPercent(value: Double): Float =
@@ -1219,11 +1219,11 @@ fun NativePluginDataPageView(
                     put("allowRefresh", true)
                 },
                 onRequestExit = onRequestExit,
-                modifier = modifier.fillMaxWidth().then(if (scrollable) Modifier else Modifier.heightIn(min = 240.dp, max = 480.dp)),
+                modifier = modifier.fillMaxWidth().then(if (scrollable) Modifier else Modifier.heightIn(max = 640.dp)),
             )
         } else {
             Box(
-                modifier = modifier.fillMaxWidth().then(if (scrollable) Modifier else Modifier.heightIn(min = 240.dp, max = 480.dp)),
+                modifier = modifier.fillMaxWidth().then(if (scrollable) Modifier else Modifier.height(72.dp)),
                 contentAlignment = Alignment.Center,
             ) {
                 Text("插件仪表盘已暂停", color = colors.textMuted, fontSize = 12.sp)
@@ -1255,16 +1255,36 @@ fun NativePluginDataPageView(
             nodes.isEmpty() -> CinematicPanel(padding = 16.dp, showsShadow = false) {
                 Text("暂无插件数据内容", color = colors.textSecondary, fontSize = 14.sp)
             }
-            else -> nodes.forEach { el ->
-                RenderVuetifyNode(
-                    element = el,
-                    resolveImageUrl = resolveImageUrl,
-                    onInvokeApi = { api, method, params ->
-                        if (onTriggerAction != null) {
-                            scope.launch { actionFeedback = onTriggerAction(api, method, params) }
-                        }
-                    },
-                )
+            else -> {
+                val styleSheet = remember(nodes) { NativePluginCssStyleSheet.fromNodes(nodes) }
+                val invokeAction: (String, String, String?) -> Unit = { api, method, params ->
+                    if (onTriggerAction != null) {
+                        scope.launch { actionFeedback = onTriggerAction(api, method, params) }
+                    }
+                }
+                if (!styleSheet.isEmpty) {
+                    RenderStyledVuetifyTree(
+                        nodes = nodes.mapNotNull { it.safeObj() },
+                        styleSheet = styleSheet,
+                        resolveImageUrl = resolveImageUrl,
+                        onInvokeApi = invokeAction,
+                        fallbackNode = { childObj ->
+                            RenderVuetifyNode(
+                                element = childObj,
+                                resolveImageUrl = resolveImageUrl,
+                                onInvokeApi = invokeAction,
+                            )
+                        },
+                    )
+                } else {
+                    nodes.forEach { el ->
+                        RenderVuetifyNode(
+                            element = el,
+                            resolveImageUrl = resolveImageUrl,
+                            onInvokeApi = invokeAction,
+                        )
+                    }
+                }
             }
         }
     }

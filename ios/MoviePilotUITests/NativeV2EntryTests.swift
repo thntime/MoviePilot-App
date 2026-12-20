@@ -634,7 +634,6 @@ final class NativeV2EntryTests: XCTestCase {
       // 从「更多」页快捷工具与系统诊断分组进入各诊断工具
       for (shortcutID, snapName) in [
         ("native-shortcut-词表", "native-v2-live-diag-words"),
-        ("native-shortcut-定时服务", "native-v2-live-diag-schedulers"),
         ("native-shortcut-实时日志", "native-v2-live-diag-logs"),
       ] {
         openOverflowItem(shortcutID, app: app)
@@ -658,13 +657,14 @@ final class NativeV2EntryTests: XCTestCase {
         try await Task.sleep(nanoseconds: 500_000_000)
       }
 
-      // 通过「更多 -> 右上角设置」进入多样化设置中心（存储概览 + 站点/用户/渠道三卡 + 原生分组列表）
-      openSettingsHub(app: app)
-      XCTAssertTrue(app.buttons["native-workspace-sites"].waitForExistence(timeout: 12))
-      try await Task.sleep(nanoseconds: 1_500_000_000)
-      capture("native-v2-live-settings-hub")
+      // 切到「更多」总枢纽（存储概览 + 用户/渠道双卡 + 常用功能 3×2 + Web 分类分组）
+      tap(tabButton("更多", app: app), app: app)
+      XCTAssertTrue(app.scrollViews["native-more-scroll"].waitForExistence(timeout: 12))
+      try await Task.sleep(nanoseconds: 1_000_000_000)
+      capture("native-v2-live-more-hub")
 
       let sitesCard = app.buttons["native-workspace-sites"]
+      reveal(sitesCard, app: app)
       if sitesCard.waitForExistence(timeout: 6) {
         tap(sitesCard, app: app)
         XCTAssertTrue(app.scrollViews["native-sites-scroll"].waitForExistence(timeout: 15))
@@ -687,6 +687,7 @@ final class NativeV2EntryTests: XCTestCase {
         try await Task.sleep(nanoseconds: 500_000_000)
       }
       let usersEntry = app.buttons["native-workspace-users"]
+      reveal(usersEntry, app: app)
       if usersEntry.waitForExistence(timeout: 8) {
         tap(usersEntry, app: app)
         XCTAssertTrue(app.scrollViews["native-users-scroll"].waitForExistence(timeout: 15))
@@ -696,6 +697,7 @@ final class NativeV2EntryTests: XCTestCase {
         try await Task.sleep(nanoseconds: 400_000_000)
       }
       let channelAuthEntry = app.buttons["native-workspace-channel-auth"]
+      reveal(channelAuthEntry, app: app)
       if channelAuthEntry.waitForExistence(timeout: 8) {
         tap(channelAuthEntry, app: app)
         try await Task.sleep(nanoseconds: 1_500_000_000)
@@ -703,6 +705,11 @@ final class NativeV2EntryTests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         try await Task.sleep(nanoseconds: 400_000_000)
       }
+      // 通过「更多 -> 右上角设置」进入纯设置中心
+      openSettingsHub(app: app)
+      XCTAssertTrue(app.scrollViews["native-settings-scroll"].waitForExistence(timeout: 12))
+      try await Task.sleep(nanoseconds: 1_000_000_000)
+      capture("native-v2-live-settings-hub")
       let subSearchEntry = app.buttons["native-settings-subscribe-search"]
       reveal(subSearchEntry, app: app)
       if subSearchEntry.waitForExistence(timeout: 6) {
@@ -2035,9 +2042,10 @@ final class NativeV2EntryTests: XCTestCase {
         .waitForExistence(timeout: 8))
     app.navigationBars.buttons.firstMatch.tap()
 
-    // 站点管理位于「更多 -> 设置」中心
-    openSettingsHub(app: app)
+    // 站点管理已迁入「更多 -> 系统」分组
+    tap(tabButton("更多", app: app), app: app)
     let sitesEntry = app.buttons["native-workspace-sites"]
+    reveal(sitesEntry, app: app)
     XCTAssertTrue(sitesEntry.waitForExistence(timeout: 10))
     tap(sitesEntry, app: app)
     XCTAssertTrue(app.scrollViews["native-sites-scroll"].waitForExistence(timeout: 10))
@@ -2696,6 +2704,9 @@ final class NativeV2EntryTests: XCTestCase {
     capture("assistant-settings-admin")
     app.navigationBars.buttons.firstMatch.tap()
 
+    // 返回「更多」打开用户管理
+    app.navigationBars.buttons.firstMatch.tap()
+    XCTAssertTrue(app.scrollViews["native-more-scroll"].waitForExistence(timeout: 10))
     let usersEntry = app.buttons["native-workspace-users"]
     reveal(usersEntry, app: app)
     XCTAssertTrue(usersEntry.waitForExistence(timeout: 10))
@@ -2736,7 +2747,7 @@ final class NativeV2EntryTests: XCTestCase {
   func testUserEditorPreservesUneditedFields() async throws {
     let app = try await signInToNativeBusiness()
     defer { app.terminate() }
-    openSettingsHub(app: app)
+    tap(tabButton("更多", app: app), app: app)
     let usersEntry = app.buttons["native-workspace-users"]
     reveal(usersEntry, app: app)
     tap(usersEntry, app: app)
@@ -3048,11 +3059,7 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertFalse(app.buttons["native-media-search-kind-music"].exists)
 
     openOverflowItem("native-workspace-subscriptions", app: app)
-    tap(app.buttons["native-subscriptions-default-rules"], app: app)
-    XCTAssertTrue(app.buttons["电影默认订阅规则"].waitForExistence(timeout: 6))
-    XCTAssertFalse(app.buttons["音乐默认订阅规则"].exists)
-    app.buttons["电影默认订阅规则"].tap()
-    tap(app.buttons["native-subscribe-editor-cancel"], app: app)
+    XCTAssertFalse(app.buttons["native-subscriptions-default-rules"].exists)
 
     openSettingsHub(app: app)
     let subscribeSettings = app.buttons["native-settings-subscribe-search"]
@@ -3698,6 +3705,68 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertEqual(counts["a"]?["GET api/v1/message/agent/file/picture"], 1)
     XCTAssertEqual(counts["a"]?["GET api/v1/message/agent/file/document"], 1)
     XCTAssertEqual(counts["unexpected"], [:])
+  }
+
+  /// 智能助手在 sheet 内通过「+」菜单打开系统相册与文件选择器后，悬浮助手窗口应隐藏且选择器均可正常响应取消并返回对话页。
+  func testNativeAgentPhotoAndFilePickersInteractive() async throws {
+    continueAfterFailure = false
+    let app = try await signInToNativeBusiness(
+      extra: ["-nativeV2.showFloatingAssistant", "YES", "-nativeV2.mascot.x", "0.5"])
+    defer { app.terminate() }
+    try await openAgentConversation(app)
+
+    let mascot = app.buttons["native-agent-floating-mascot"]
+    let sheetClose = app.buttons["native-agent-sheet-close"]
+    let addButton = app.buttons["添加图片或文件"]
+    XCTAssertTrue(addButton.waitForExistence(timeout: 12))
+    XCTAssertFalse(mascot.exists, "打开智能助手弹窗后悬浮助手窗口应隐藏")
+
+    // 通过「+」打开「发送图片」，验证菜单退场后相册选择器可正常取消返回且悬浮窗隐藏。
+    addButton.tap()
+    let sendPhoto = app.buttons["发送图片"]
+    XCTAssertTrue(sendPhoto.waitForExistence(timeout: 8))
+    sendPhoto.tap()
+
+    let photoCancel = app.buttons.matching(
+      NSPredicate(
+        format: "identifier != 'native-agent-sheet-close' AND label IN %@",
+        ["取消", "Cancel"])
+    ).firstMatch
+    XCTAssertTrue(photoCancel.waitForExistence(timeout: 15), "系统相册选择器应显示可点击的取消按钮")
+    XCTAssertFalse(mascot.exists, "系统相册选择器显示期间悬浮助手窗口不应挂载在上层")
+    XCTAssertTrue(photoCancel.isHittable, "系统相册取消按钮应可点击")
+    photoCancel.tap()
+    XCTAssertTrue(
+      sheetClose.waitForExistence(timeout: 10),
+      "取消相册选择器后应返回智能助手对话页")
+    XCTAssertTrue(sheetClose.isHittable, "取消相册选择器后对话页应恢复可交互")
+
+    // 再次通过「+」打开「发送文件」，验证文件选择器可正常取消返回，且可连续打开。
+    XCTAssertTrue(addButton.waitForExistence(timeout: 8))
+    addButton.tap()
+    let sendFile = app.buttons["发送文件"]
+    XCTAssertTrue(sendFile.waitForExistence(timeout: 8))
+    sendFile.tap()
+
+    let fileCancel = app.buttons.matching(
+      NSPredicate(
+        format: "identifier != 'native-agent-sheet-close' AND label IN %@",
+        ["取消", "Cancel"])
+    ).firstMatch
+    XCTAssertTrue(fileCancel.waitForExistence(timeout: 15), "系统文件选择器应显示可点击的取消按钮")
+    XCTAssertFalse(mascot.exists, "系统文件选择器显示期间悬浮助手窗口不应挂载在上层")
+    XCTAssertTrue(fileCancel.isHittable, "系统文件取消按钮应可点击")
+    fileCancel.tap()
+    XCTAssertTrue(
+      sheetClose.waitForExistence(timeout: 10),
+      "取消文件选择器后应返回智能助手对话页")
+    XCTAssertTrue(sheetClose.isHittable, "取消文件选择器后对话页应恢复可交互")
+
+    // 关闭智能助手弹窗后悬浮助手窗口应自动恢复显示并可再次点击打开对话页。
+    sheetClose.tap()
+    XCTAssertTrue(mascot.waitForExistence(timeout: 10), "关闭弹窗后悬浮助手应恢复显示")
+    try await openAgentConversation(app)
+    XCTAssertTrue(sheetClose.waitForExistence(timeout: 10), "恢复显示的悬浮助手应可再次点击打开对话页")
   }
 
   /// 仅有服务端历史时仍可在连续四次失败后手动重读，且不提供放弃本地内容的按钮。
@@ -5670,25 +5739,29 @@ final class NativeV2EntryTests: XCTestCase {
     let app = try await signInToNativeBusiness(mode: "music-subscription")
     defer { app.terminate() }
     openOverflowItem("native-workspace-subscriptions", app: app)
-    let rules = app.buttons["native-subscriptions-default-rules"]
+    XCTAssertFalse(app.buttons["native-subscriptions-default-rules"].exists)
     let format = app.buttons["native-subscribe-editor-audio-format"]
     let save = app.buttons["native-subscribe-editor-save"]
     let cancel = app.buttons["native-subscribe-editor-cancel"]
 
-    /// 走顶栏原生菜单，确认三种规则均可选。
+    /// 默认订阅规则统一从「设置 -> 订阅与搜索」进入，订阅页右上角不再重复展示入口。
     func openDefaults() {
-      tap(rules, app: app)
-      let music = app.buttons["音乐默认订阅规则"]
+      openSettingsHub(app: app)
+      let subscribeSettings = app.buttons["native-settings-subscribe-search"]
+      reveal(subscribeSettings, app: app)
+      XCTAssertTrue(subscribeSettings.waitForExistence(timeout: 10))
+      tap(subscribeSettings, app: app)
+      let music = app.buttons["native-settings-default-rule-music"]
+      reveal(music, app: app)
       XCTAssertTrue(music.waitForExistence(timeout: 6))
-      XCTAssertTrue(app.buttons["电影默认订阅规则"].exists)
-      XCTAssertTrue(app.buttons["电视剧默认订阅规则"].exists)
-      music.tap()
+      tap(music, app: app)
       XCTAssertTrue(format.waitForExistence(timeout: 10))
       XCTAssertTrue(format.label.contains("CUSTOM"), format.label)
     }
 
     /// 从订阅卡片的长按菜单重新读取单条订阅。
     func openAlbum() {
+      openOverflowItem("native-workspace-subscriptions", app: app)
       let card = app.descendants(matching: .any)["native-subscribe-card-703"].firstMatch
       XCTAssertTrue(card.waitForExistence(timeout: 10))
       card.press(forDuration: 1.0)
@@ -5978,8 +6051,10 @@ final class NativeV2EntryTests: XCTestCase {
     continueAfterFailure = false
     let app = try await signInToNativeBusiness()
     defer { app.terminate() }
-    openSettingsHub(app: app)
-    tap(app.buttons["native-workspace-sites"], app: app)
+    tap(tabButton("更多", app: app), app: app)
+    let sitesBtn = app.buttons["native-workspace-sites"]
+    reveal(sitesBtn, app: app)
+    tap(sitesBtn, app: app)
     let gear = app.buttons["native-site-policy"]
     XCTAssertTrue(gear.waitForExistence(timeout: 12))
     tap(gear, app: app)
@@ -6025,9 +6100,11 @@ final class NativeV2EntryTests: XCTestCase {
     continueAfterFailure = false
     let app = try await signInToNativeBusiness()
     defer { app.terminate() }
-    openSettingsHub(app: app)
+    tap(tabButton("更多", app: app), app: app)
     try await configure("a", mode: "site-duplicate")
-    tap(app.buttons["native-workspace-sites"], app: app)
+    let sitesBtn = app.buttons["native-workspace-sites"]
+    reveal(sitesBtn, app: app)
+    tap(sitesBtn, app: app)
     let card = app.descendants(matching: .any)["native-site-card-3"].firstMatch
     let listRetry = app.buttons["native-sites-retry"]
     XCTAssertTrue(listRetry.waitForExistence(timeout: 10))
@@ -6824,11 +6901,13 @@ final class NativeV2EntryTests: XCTestCase {
     XCTAssertFalse(tabButton("探索", app: app).exists)
     XCTAssertFalse(tabButton("设置", app: app).exists)
 
-    // 切到「更多」总枢纽，验证四大分组磁贴存在，且再次点击底栏不会弹出旧式溢出菜单
+    // 切到「更多」总枢纽，验证全部功能/管理/工具入口均已整合至此，且再次点击底栏不会弹出旧式溢出菜单
     tap(tabButton("更多", app: app), app: app)
     XCTAssertTrue(app.scrollViews["native-more-scroll"].waitForExistence(timeout: 8))
+    XCTAssertTrue(app.buttons["native-workspace-users"].exists)
+    XCTAssertTrue(app.buttons["native-workspace-channel-auth"].exists)
     XCTAssertTrue(app.buttons["native-workspace-resources"].exists)
-    XCTAssertTrue(app.buttons["native-more-sites"].exists)
+    XCTAssertTrue(app.buttons["native-workspace-sites"].exists)
     XCTAssertTrue(app.buttons["native-workspace-downloads"].exists)
     XCTAssertTrue(app.buttons["native-workspace-files"].exists)
     XCTAssertTrue(app.buttons["native-workspace-history"].exists)
@@ -6842,15 +6921,12 @@ final class NativeV2EntryTests: XCTestCase {
     // 一级主标签页保留浮动智能助手形象，推入二级页面后自动隐藏避免遮挡正文与操作按钮
     XCTAssertTrue(app.buttons["native-agent-floating-mascot"].waitForExistence(timeout: 8))
 
-    // 通过「更多」右上角齿轮按钮推入「设置」中心，验证站点/用户双卡、站点范围、目录/刮削保存/网络诊断
-    openSettingsHub(app: app)
-    XCTAssertTrue(app.buttons["native-workspace-sites"].waitForExistence(timeout: 10))
+    // 从「更多」进入「用户管理」验证右上角已有新增按钮时右下角统一保持「搜索」，并通过长按菜单编辑用户权限
     let usersEntry = app.buttons["native-workspace-users"]
+    reveal(usersEntry, app: app)
     XCTAssertTrue(usersEntry.exists)
-    XCTAssertFalse(app.buttons["native-agent-floating-mascot"].exists)
-
-    // 先进入顶部的「用户管理」验证右上角已有新增按钮时右下角统一保持「搜索」，并通过长按菜单编辑用户权限
     tap(usersEntry, app: app)
+    XCTAssertFalse(app.buttons["native-agent-floating-mascot"].exists)
     XCTAssertTrue(app.scrollViews["native-users-scroll"].waitForExistence(timeout: 10))
     XCTAssertTrue(app.buttons["native-users-add"].waitForExistence(timeout: 8))
     XCTAssertFalse(app.tabBars.buttons["新增用户"].exists)
@@ -7326,7 +7402,10 @@ final class NativeV2EntryTests: XCTestCase {
       ])
     defer { app.terminate() }
     openSettingsHub(app: app)
-    XCTAssertTrue(app.buttons["native-workspace-sites"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.scrollViews["native-settings-scroll"].waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["native-workspace-sites"].exists)
+    XCTAssertFalse(app.buttons["native-workspace-users"].exists)
+    XCTAssertFalse(app.buttons["native-workspace-channel-auth"].exists)
     try await Task.sleep(nanoseconds: 1_500_000_000)
     capture("native-settings-cinematic-top")
 

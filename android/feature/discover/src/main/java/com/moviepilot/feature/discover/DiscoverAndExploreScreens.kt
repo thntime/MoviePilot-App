@@ -143,6 +143,7 @@ import com.moviepilot.designsystem.NativeTopStatusBarProgressiveBlur
 import com.moviepilot.designsystem.ProvideSkeletonShimmer
 import com.moviepilot.designsystem.moviePilotText
 import com.moviepilot.designsystem.nativePosterGridSkeletonItems
+import com.moviepilot.designsystem.petCardEdge
 import com.moviepilot.designsystem.rememberIsTelevision
 import com.moviepilot.designsystem.remoteFocusHighlight
 import com.moviepilot.media.MediaPlaybackRequest
@@ -326,7 +327,6 @@ fun DiscoverScreen(
     repository: MoviePilotRepository,
     onOpenMedia: (MediaCardItem) -> Unit,
     onOpenExplore: (String) -> Unit,
-    onOpenMusic: () -> Unit,
     onOpenMusicAlbum: ((MusicAlbumDto) -> Unit)? = null,
     onOpenMediaLibrary: (MediaServerLibraryDto) -> Unit = {},
     onPlayMedia: (MediaPlaybackRequest) -> Unit,
@@ -518,14 +518,6 @@ fun DiscoverScreen(
     @Composable
     fun PosterQuickMenu(item: MediaCardItem, dismiss: () -> Unit) {
         val readbackFailed = moviePilotText("已订阅，规则读取失败，请到我的订阅中编辑")
-        DropdownMenuItem(
-            text = { Text(moviePilotText("查看影视详情")) },
-            leadingIcon = { Icon(Icons.Rounded.ChevronRight, contentDescription = null) },
-            onClick = {
-                dismiss()
-                onOpenMedia(item)
-            },
-        )
         DropdownMenuItem(
             text = { Text(moviePilotText("快捷添加订阅")) },
             leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },
@@ -1536,6 +1528,7 @@ fun DiscoverScreen(
                                                     modifier = Modifier
                                                         .width(landscapeCardWidth)
                                                         .aspectRatio(16f / 9f)
+                                                        .petCardEdge()
                                                         .clip(RoundedCornerShape(18.dp))
                                                         .background(colors.surfaceContainerHigh)
                                                         .border(0.7.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(18.dp))
@@ -2649,14 +2642,6 @@ fun ExploreScreen(
                                 inLibrary = item.inLibrary,
                                 onClick = { onOpenMedia(item) },
                                 contextMenuContent = { dismiss ->
-                                    DropdownMenuItem(
-                                        text = { Text("查看影视详情") },
-                                        leadingIcon = { Icon(Icons.Rounded.ChevronRight, contentDescription = null) },
-                                        onClick = {
-                                            dismiss()
-                                            onOpenMedia(item)
-                                        },
-                                    )
                                     DropdownMenuItem(
                                         text = { Text("快捷添加订阅") },
                                         leadingIcon = { Icon(Icons.Rounded.BookmarkAdd, contentDescription = null) },

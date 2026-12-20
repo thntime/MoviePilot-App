@@ -89,6 +89,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -212,25 +213,20 @@ fun SettingsHubScreen(
     serverUrl: String,
     userName: String,
     onBack: (() -> Unit)? = null,
-    onOpenSites: () -> Unit,
-    onOpenUsers: () -> Unit,
     onOpenSubscribeSearch: () -> Unit,
     onOpenMediaSources: () -> Unit,
     onOpenSystemSettings: () -> Unit,
     onOpenDownloaders: () -> Unit,
     onOpenMediaServers: () -> Unit,
-    onOpenMediaServerBindings: () -> Unit = {},
     onOpenDirectories: () -> Unit,
     onOpenPlayback: () -> Unit,
     onOpenNotifications: () -> Unit,
     onOpenAssistantSettings: () -> Unit,
     canShowFloatingAssistant: Boolean,
     onOpenAppearance: () -> Unit,
-    onOpenPlugins: () -> Unit,
     onOpenServerUpdate: () -> Unit = {},
     onLogout: () -> Boolean,
     onSwitchServer: (() -> Unit)? = null,
-    onOpenChannelAuth: () -> Unit = {},
     onSendTestNotification: (() -> Boolean)? = null,
     onAutomaticAppUpdateChecksChanged: (Boolean) -> Unit = {},
     permissions: PermissionsFfi? = null,
@@ -269,13 +265,52 @@ fun SettingsHubScreen(
     }
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val bottomOverlayInset = LocalBottomOverlayInset.current
-    val host = serverUrl.substringAfter("://").substringBefore("/")
     val listState = rememberLazyListState()
     val isAdmin = permissions?.admin != false
     val resourceSearchEnabled by repository.resourceSearchEnabled.collectAsState()
     val siteOwner by repository.globalSearchSession.collectAsState()
     val siteSession by repository.session.collectAsState()
     val showSites = resourceSearchEnabled && siteSession == repository.session.value && repository.canManageSites(siteOwner)
+
+    val updateRepository = remember(context) { AppUpdateRepository(context) }
+    val installedAppVersion = remember(context) {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.removePrefix("v")?.takeIf(String::isNotBlank) ?: ""
+    }
+    var showClientUpdateSheet by remember { mutableStateOf(false) }
+    var cacheClearedNotice by remember { mutableStateOf(false) }
+    if (showClientUpdateSheet) {
+        NativeGlassSheet(onDismissRequest = { showClientUpdateSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = strings.text("客户端更新"),
+                        color = colors.textPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    TextButton(onClick = { showClientUpdateSheet = false }) {
+                        Text(strings.text("完成"), color = colors.textSecondary)
+                    }
+                }
+                AppUpdateSettingsPanel(
+                    updateRepository = updateRepository,
+                    onAutomaticChecksChanged = onAutomaticAppUpdateChecksChanged,
+                )
+            }
+        }
+    }
 
     var showGitHubAuthorization by remember(siteOwner) { mutableStateOf(false) }
     val canAuthorizeGitHub = isAdmin && repository.canConfigureSystem(siteOwner)
@@ -301,38 +336,30 @@ fun SettingsHubScreen(
     var loadedSitesSummary by remember { mutableStateOf(initialSummary != null && resourceSearchEnabled) }
 
     suspend fun loadAll() {
-        val allowSites = repository.canManageSites(siteOwner)
+        val previous = repository.cachedSettingsSummary
         if (isAdmin) {
             coroutineScope {
-                val statsDef = async { repository.fetchDashboardStats() }
-                val sitesDef = if (allowSites) async { repository.fetchSites().count { it.isActive } } else null
-                val usersDef = async { repository.fetchUsers().size.coerceAtLeast(1) }
-                val serversDef = async { repository.fetchMediaServers().count { it.enabled } }
+                val serversDef = async { runCatching { repository.fetchMediaServers().count { it.enabled } }.getOrNull() }
                 val notifDef = async {
-                    repository.fetchChannelSettings()
-                        .getOrNull()
-                        ?.connections
-                        ?.count { it.enabled }
-                        ?: repository.fetchNotificationChannels().count { it.enabled }
+                    runCatching {
+                        repository.fetchChannelSettings()
+                            .getOrNull()
+                            ?.connections
+                            ?.count { it.enabled }
+                            ?: repository.fetchNotificationChannels().count { it.enabled }
+                    }.getOrNull()
                 }
-                val authDef = async { runCatching { repository.fetchChannelAuthorizations().size }.getOrDefault(0) }
-                stats = statsDef.await()
-                if (sitesDef != null) {
-                    activeSitesCount = sitesDef.await()
-                    loadedSitesSummary = true
-                }
-                usersCount = usersDef.await()
-                mediaServersCount = serversDef.await()
-                notificationsCount = notifDef.await()
-                authorizedCount = authDef.await()
+                serversDef.await()?.let { mediaServersCount = it }
+                notifDef.await()?.let { notificationsCount = it }
             }
             repository.cachedSettingsSummary = com.moviepilot.rustbridge.SettingsSummarySnapshot(
-                stats = stats,
-                activeSitesCount = activeSitesCount,
-                usersCount = usersCount,
+                stats = previous?.stats ?: stats,
+                activeSitesCount = previous?.activeSitesCount ?: activeSitesCount,
+                usersCount = previous?.usersCount ?: usersCount,
                 mediaServersCount = mediaServersCount,
                 notificationsCount = notificationsCount,
-                authorizedCount = authorizedCount,
+                authorizedCount = previous?.authorizedCount ?: authorizedCount,
+                pendingAuthorizedCount = previous?.pendingAuthorizedCount ?: 0,
             )
         }
         isLoading = false
@@ -354,12 +381,8 @@ fun SettingsHubScreen(
     val serverUpdateSummary = serverUpdate?.let {
         formatServerUpdateEntrySummary(it, resourceSearchEnabled, { key -> strings.text(key) })
     } ?: strings.text("检查服务端版本与更新")
-    val usedRatio = if (stats.totalBytes > 0) (stats.usedBytes / stats.totalBytes).toFloat().coerceIn(0.02f, 1f) else 0f
-    val freeBytes = (stats.totalBytes - stats.usedBytes).coerceAtLeast(0.0)
-
     ExpressiveTintedScaffold(
         title = strings.text("设置"),
-        subtitle = host.ifBlank { strings.text("MoviePilot 实例配置") },
         onBack = onBack,
     ) {
         PullToRefreshBox(
@@ -381,112 +404,15 @@ fun SettingsHubScreen(
                     top = 16.dp,
                     bottom = bottomOverlayInset + 28.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                // 1. 顶部实例存储卡（管理员）或个人账号绑定分组（普通成员）
+                // 1. 媒体链路（仅管理员）
                 if (isAdmin) {
-                    item {
-                        CinematicPanel(padding = 16.dp) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Box(Modifier.size(8.dp).clip(CircleShape).background(colors.success))
-                                        Text(host.ifBlank { "MoviePilot" }, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                    }
-                                    if (showInlineShimmer) {
-                                        NativeSkeletonBlock(
-                                            cornerRadius = 5.dp,
-                                            role = SkeletonSurfaceRole.Bar,
-                                            modifier = Modifier.size(width = 112.dp, height = 14.dp),
-                                        )
-                                    } else {
-                                        Text(
-                                            text = if (stats.totalBytes > 0) "${fmtStorage(stats.usedBytes)} / ${fmtStorage(stats.totalBytes)}" else "-- / --",
-                                            color = colors.textPrimary,
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
-                                }
-                                if (showInlineShimmer) {
-                                    NativeSkeletonBlock(
-                                        cornerRadius = 4.dp,
-                                        role = SkeletonSurfaceRole.Bar,
-                                        modifier = Modifier.fillMaxWidth().height(7.dp),
-                                    )
-                                } else {
-                                    Box(modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape).background(colors.chipFill)) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(usedRatio)
-                                                .height(7.dp)
-                                                .clip(CircleShape)
-                                                .background(Brush.horizontalGradient(listOf(colors.accent, colors.pink))),
-                                        )
-                                    }
-                                }
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    if (showInlineShimmer) {
-                                        NativeSkeletonBlock(
-                                            cornerRadius = 4.dp,
-                                            role = SkeletonSurfaceRole.Bar,
-                                            modifier = Modifier.size(width = 58.dp, height = 12.dp),
-                                        )
-                                        NativeSkeletonBlock(
-                                            cornerRadius = 4.dp,
-                                            role = SkeletonSurfaceRole.Bar,
-                                            modifier = Modifier.size(width = 72.dp, height = 12.dp),
-                                        )
-                                    } else {
-                                        Text(strings.text("• 已用 %@", "${(usedRatio * 100).roundToInt()}%"), color = colors.accent, fontSize = 12.sp)
-                                        Text(strings.text("可用 %@", fmtStorage(freeBytes)), color = colors.textSecondary, fontSize = 12.sp)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. 并列快捷磁贴（开启资源搜索时展示 站点管理 / 用户管理 / 渠道授权；关闭时收敛为双列 用户管理 / 渠道授权）
-                    item {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            if (showSites) {
-                                QuickTile(strings.text("站点管理"), strings.text("%d 启用", activeSitesCount), Icons.Outlined.Language, colors.success, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenSites)
-                            }
-                            QuickTile(strings.text("用户管理"), strings.text("%d 位成员", usersCount), Icons.Outlined.Group, colors.accent, Modifier.weight(1f), isLoading = showInlineShimmer, onClick = onOpenUsers)
-                            QuickTile(
-                                title = strings.text("渠道授权"),
-                                subtitle = if (authorizedCount > 0) strings.text("已绑 %d", authorizedCount) else strings.text("5分钟绑定码"),
-                                icon = Icons.Outlined.Key,
-                                dotColor = colors.success,
-                                modifier = Modifier.weight(1f),
-                                isLoading = showInlineShimmer,
-                                onClick = onOpenChannelAuth,
-                            )
-                        }
-                    }
-                } else {
-                    item {
+                    item(key = "settings_media_pipeline") {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(strings.text("账号与绑定"), color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
-                            CinematicPanel(padding = 0.dp, showsShadow = false) {
+                            Text(strings.text("媒体链路"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                            CinematicPanel(padding = 0.dp, cornerRadius = 22.dp, showsShadow = false) {
                                 Column {
-                                    if (showSites) {
-                                        SettingsRow(Icons.Outlined.Language, strings.text("站点管理"), strings.text("索引与流量"), onOpenSites)
-                                    }
-                                    SettingsRow(Icons.Outlined.Key, strings.text("渠道授权与绑定"), strings.text("生成 5 分钟机器人绑定码"), onOpenChannelAuth)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. 基础分组列表（非管理员展示本机播放偏好，管理员额外包含媒体服务器管理及个人账号绑定）
-                item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(strings.text("基础配置"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
-                        CinematicPanel(padding = 0.dp, showsShadow = false) {
-                            Column {
-                                if (isAdmin) {
                                     if (resourceSearchEnabled) {
                                         SettingsRow(Icons.Outlined.Search, strings.text("订阅与搜索"), strings.text("站点范围 · 规则组"), onOpenSubscribeSearch)
                                         NativeSettingsDivider()
@@ -498,16 +424,8 @@ fun SettingsHubScreen(
                                     SettingsRow(Icons.Outlined.Dns, strings.text("媒体服务器"), strings.text("%d 个", mediaServersCount), onOpenMediaServers, isLoadingValue = showInlineShimmer)
                                     NativeSettingsDivider()
                                     SettingsRow(Icons.Outlined.Folder, strings.text("整理与目录"), strings.text("目录映射与刮削"), onOpenDirectories)
-                                    NativeSettingsDivider()
-                                }
-                                SettingsRow(Icons.Outlined.PlayCircle, strings.text("播放偏好"), playbackPrefs.summaryText(strings), onOpenPlayback)
-                                if (isAdmin) {
-                                    NativeSettingsDivider()
-                                    SettingsRow(Icons.Outlined.Settings, strings.text("高级设置"), strings.text("网络、更新与系统参数"), onOpenSystemSettings)
                                 }
                             }
-                        }
-                        if (isAdmin) {
                             Text(
                                 strings.text("底层代理、并发与高级系统参数请在 Web 管理台配置。"),
                                 color = colors.textMuted,
@@ -518,11 +436,11 @@ fun SettingsHubScreen(
                     }
                 }
 
-                // 4. 通知与个性化
-                item {
+                // 2. 消息通知
+                item(key = "settings_notifications") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(strings.text("通知与个性化"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
-                        CinematicPanel(padding = 0.dp, showsShadow = false) {
+                        Text(strings.text("消息通知"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        CinematicPanel(padding = 0.dp, cornerRadius = 22.dp, showsShadow = false) {
                             Column {
                                 val notifActive = systemNotifPrefs.systemBarNotificationsEnabled && osNotifGranted
                                 NativeSettingsToggleRow(
@@ -620,12 +538,26 @@ fun SettingsHubScreen(
                                         }
                                     },
                                 )
-                                NativeSettingsDivider()
                                 if (isAdmin) {
-                                    SettingsRow(Icons.Outlined.Notifications, strings.text("服务端通知渠道"), strings.text("%d 个已启用", notificationsCount), onOpenNotifications, isLoadingValue = showInlineShimmer)
                                     NativeSettingsDivider()
+                                    SettingsRow(Icons.Outlined.Notifications, strings.text("服务端通知渠道"), strings.text("%d 个已启用", notificationsCount), onOpenNotifications, isLoadingValue = showInlineShimmer)
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // 3. 通用偏好
+                item(key = "settings_preferences") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(strings.text("通用偏好"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        CinematicPanel(padding = 0.dp, cornerRadius = 22.dp, showsShadow = false) {
+                            Column {
+                                SettingsRow(Icons.Outlined.PlayCircle, strings.text("播放偏好"), playbackPrefs.summaryText(strings), onOpenPlayback)
+                                NativeSettingsDivider()
+                                SettingsRow(Icons.Outlined.Palette, strings.text("外观与主题"), appearance.summaryText(strings), onOpenAppearance)
                                 if (isAdmin || canShowFloatingAssistant) {
+                                    NativeSettingsDivider()
                                     SettingsRow(
                                         icon = Icons.Outlined.SmartToy,
                                         title = strings.text("智能助手"),
@@ -638,20 +570,42 @@ fun SettingsHubScreen(
                                         },
                                         onClick = onOpenAssistantSettings,
                                     )
+                                }
+                                NativeSettingsDivider()
+                                NativeLanguageSettingsRow()
+                            }
+                        }
+                    }
+                }
+
+                // 4. 系统维护
+                item(key = "settings_maintenance") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(strings.text("系统维护"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        CinematicPanel(padding = 0.dp, cornerRadius = 22.dp, showsShadow = false) {
+                            Column {
+                                if (isAdmin) {
+                                    SettingsRow(Icons.Outlined.Settings, strings.text("高级设置"), strings.text("网络、更新与系统参数"), onOpenSystemSettings)
+                                    NativeSettingsDivider()
+                                    SettingsRow(Icons.Rounded.Refresh, strings.text("服务器更新"), serverUpdateSummary, onOpenServerUpdate)
                                     NativeSettingsDivider()
                                 }
-                                NativeLanguageSettingsRow()
-                                NativeSettingsDivider()
-                                SettingsRow(Icons.Outlined.Palette, strings.text("外观与主题"), appearance.summaryText(strings), onOpenAppearance)
+                                SettingsRow(
+                                    icon = Icons.Rounded.SystemUpdateAlt,
+                                    title = strings.text("客户端更新"),
+                                    value = if (installedAppVersion.isNotBlank()) "v$installedAppVersion" else "",
+                                    onClick = { showClientUpdateSheet = true },
+                                )
                                 NativeSettingsDivider()
                                 SettingsRow(
                                     icon = Icons.Outlined.CleaningServices,
-                                    title = strings.text("清理 Vue 插件本地缓存"),
-                                    value = strings.text("释放联邦分片缓存"),
+                                    title = strings.text("本地缓存清理"),
+                                    value = if (cacheClearedNotice) strings.text("已清理") else strings.text("释放图片与插件缓存"),
                                     onClick = {
                                         AndroidPluginWebViewPool.resetForSessionChange()
                                         PluginRemoteDiskCache.clearAll(context)
-                                        scope.launch { snackbar?.showSnackbar(strings.text("已清理 Vue 插件本地缓存")) }
+                                        cacheClearedNotice = true
+                                        scope.launch { snackbar?.showSnackbar(strings.text("已清理本地缓存")) }
                                     },
                                 )
                             }
@@ -659,27 +613,12 @@ fun SettingsHubScreen(
                     }
                 }
 
-                // 5. 客户端版本与更新（独立卡片分组，彻底消除嵌套面板与错位标题）
-                item {
+                // 5. 账号安全
+                item(key = "settings_account_security") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(strings.text("客户端版本"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
-                        AppUpdateSettingsPanel(
-                            updateRepository = remember(context) { AppUpdateRepository(context) },
-                            onAutomaticChecksChanged = onAutomaticAppUpdateChecksChanged,
-                        )
-                    }
-                }
-
-                // 6. 服务与账号
-                item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(strings.text("服务与账号"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
-                        CinematicPanel(padding = 0.dp, showsShadow = false) {
+                        Text(strings.text("账号安全"), color = colors.textSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 6.dp))
+                        CinematicPanel(padding = 0.dp, cornerRadius = 22.dp, showsShadow = false) {
                             Column {
-                                if (isAdmin) {
-                                    SettingsRow(Icons.Rounded.Refresh, strings.text("服务器更新"), serverUpdateSummary, onOpenServerUpdate)
-                                    NativeSettingsDivider()
-                                }
                                 SettingsRow(Icons.Outlined.Key, strings.text("通行密钥"), strings.text("管理当前账号的登录密钥"), onClick = { showPasskeySettings = true })
                                 if (canAuthorizeGitHub) {
                                     NativeSettingsDivider()
@@ -724,37 +663,6 @@ fun SettingsHubScreen(
     }
 }
 
-@Composable
-private fun QuickTile(
-    title: String,
-    subtitle: String,
-    icon: ImageVector,
-    dotColor: Color,
-    modifier: Modifier = Modifier,
-    isLoading: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val colors = LocalMoviePilotColors.current
-    CinematicPanel(padding = 14.dp, modifier = modifier.clickable(onClick = onClick)) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(icon, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(22.dp))
-            Text(title, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
-                if (isLoading) {
-                    NativeSkeletonBlock(
-                        cornerRadius = 4.dp,
-                        role = SkeletonSurfaceRole.Bar,
-                        modifier = Modifier.size(width = 48.dp, height = 11.dp),
-                    )
-                } else {
-                    Text(subtitle, color = colors.textSecondary, fontSize = 11.sp, maxLines = 1)
-                }
-            }
-        }
-    }
-}
-
 /** 设置首页使用同一行样式显示图标、标题、可选状态和入口箭头。 */
 @Composable
 private fun SettingsRow(
@@ -764,10 +672,13 @@ private fun SettingsRow(
     onClick: () -> Unit,
     isLoadingValue: Boolean = false,
 ) {
+    val colors = LocalMoviePilotColors.current
     NativeSettingsItemRow(
         icon = icon,
         title = title,
         subtitle = value.takeIf { it.isNotBlank() },
+        iconTint = colors.textPrimary.copy(alpha = 0.92f),
+        iconContainerColor = Color.Transparent,
         isLoadingSubtitle = isLoadingValue,
         onClick = onClick,
     )
@@ -786,8 +697,6 @@ fun AppearanceSettingsScreen(onBack: () -> Unit) {
     val store = LocalAppearanceStore.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
     val paletteCols = if (LocalConfiguration.current.screenWidthDp >= 680) 3 else 2
-    var previewPlaying by remember { mutableStateOf(true) }
-    var previewProgress by remember { mutableStateOf(0.58f) }
 
     ExpressiveTintedScaffold(
         title = "主题与外观",
@@ -795,7 +704,7 @@ fun AppearanceSettingsScreen(onBack: () -> Unit) {
         onBack = onBack,
         actions = {
             ExpressiveHeaderActionButton(
-                icon = Icons.Rounded.Refresh,
+                icon = Icons.Rounded.RestartAlt,
                 contentDescription = "恢复默认外观",
                 onClick = { store.resetToDefaults() },
             )
@@ -807,130 +716,7 @@ fun AppearanceSettingsScreen(onBack: () -> Unit) {
             contentPadding = PaddingValues(start = margin, end = margin, top = 16.dp, bottom = 56.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            // 1. 实时表现力预览舞台（可点击测试形变主钮与流动波浪进度条）
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("实时预览", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(colors.sheetRadiusDp.dp))
-                            .background(colors.headerTint)
-                            .border(0.8.dp, colors.divider, RoundedCornerShape(colors.sheetRadiusDp.dp)),
-                    ) {
-                        Column {
-                            // 模拟染色顶栏 + 表现力胶囊页签
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = "MoviePilot",
-                                        color = colors.headerTitle,
-                                        fontSize = 20.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                    )
-                                    NativeAdaptiveBadge(
-                                        text = if (store.dynamicColorEnabled) "Material You" else store.currentPreset.titleZh,
-                                        tint = colors.accent,
-                                        filled = true,
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(colors.accent)
-                                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                                    ) {
-                                        Text("发现", color = colors.primaryButtonFg, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(if (colors.isDark) Color(0xFF0A1220).copy(alpha = 0.72f) else Color.White.copy(alpha = 0.75f))
-                                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                                    ) {
-                                        Text("订阅", color = colors.headerTitle, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(if (colors.isDark) Color(0xFF0A1220).copy(alpha = 0.72f) else Color.White.copy(alpha = 0.75f))
-                                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                                    ) {
-                                        Text("我的", color = colors.headerTitle, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(if (colors.isDark) Color(0xFF0A1220).copy(alpha = 0.72f) else Color.White.copy(alpha = 0.75f))
-                                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                                    ) {
-                                        Text("更多", color = colors.headerTitle, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
-
-                            // 模拟 28dp 圆角正文区 + 丝绒播控条预览
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(topStart = colors.sheetRadiusDp.dp, topEnd = colors.sheetRadiusDp.dp))
-                                    .background(colors.sheetSurface)
-                                    .padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(colors.cardRadiusDp.dp))
-                                        .background(colors.playerTint)
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Text(
-                                            text = "正在播放 · 交互预览",
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                        ExpressiveWavySlider(
-                                            value = previewProgress,
-                                            onValueChange = { previewProgress = it },
-                                            onValueChangeFinished = {},
-                                            isPlaying = previewPlaying,
-                                            activeColor = colors.playerAccent,
-                                            inactiveColor = Color.White.copy(alpha = 0.28f),
-                                            modifier = Modifier.height(22.dp),
-                                        )
-                                    }
-                                    ExpressiveMorphingPlayButton(
-                                        isPlaying = previewPlaying,
-                                        onClick = { previewPlaying = !previewPlaying },
-                                        containerColor = colors.playerAccent,
-                                        contentColor = colors.playerOnAccent,
-                                        width = 50.dp,
-                                        height = 46.dp,
-                                        iconSize = 24.dp,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. 外观模式 + AMOLED 纯黑开关
+            // 1. 外观模式 + AMOLED 纯黑开关
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("显示模式", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
@@ -1101,36 +887,6 @@ fun AppearanceSettingsScreen(onBack: () -> Unit) {
                                         checkedTrackColor = colors.accent,
                                         checkedThumbColor = colors.primaryButtonFg,
                                     ),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. 界面形状与导航栏样式自定义
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("形状与导航布局", color = colors.textSecondary, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp))
-                    CinematicPanel(padding = 16.dp) {
-                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("卡片圆角尺度", color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                val cornerOptions = ExpressiveCornerStyle.entries
-                                NativeSegmentedControl(
-                                    options = cornerOptions.map { it.title },
-                                    selectedIndex = cornerOptions.indexOf(store.cornerStyle).coerceAtLeast(0),
-                                    onSelect = { idx -> store.updateCornerStyle(cornerOptions[idx]) },
-                                )
-                            }
-                            HorizontalDivider(color = colors.divider)
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("底部导航栏形态", color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                                val navOptions = ExpressiveNavBarStyle.entries
-                                NativeSegmentedControl(
-                                    options = navOptions.map { it.title },
-                                    selectedIndex = navOptions.indexOf(store.navBarStyle).coerceAtLeast(0),
-                                    onSelect = { idx -> store.updateNavBarStyle(navOptions[idx]) },
                                 )
                             }
                         }
@@ -1639,10 +1395,7 @@ fun PluginsCenterScreen(
                                             onOpenPluginDetail(plugin, false)
                                         }
                                     },
-                                    onCardLongClick = if (pageIdx == 1 && plugin.installed) ({
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        actionSheetPlugin = plugin
-                                    }) else null,
+                                    onCardLongClick = null,
                                     onInstallOrUpdate = {
                                         scope.launch {
                                             installingIds[plugin.id] = true
@@ -2227,9 +1980,7 @@ private fun PluginCardItem(
                             }
                         }
                     }
-                    if (plugin.hasUpdate) {
-                        NativeAdaptiveBadge("有更新", tint = colors.warning)
-                    } else if (!isInstalledContext && plugin.installed) {
+                    if (!plugin.hasUpdate && !isInstalledContext && plugin.installed) {
                         NativeAdaptiveBadge("已安装", tint = colors.success)
                     }
                 }
@@ -2493,7 +2244,6 @@ private fun PluginDetailContent(
     var forceVueWebMode by remember(plugin.id) { mutableStateOf(false) }
     var usingLegacyVueFallback by remember(plugin.id) { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var showAdvancedMenu by remember(plugin.id) { mutableStateOf(false) }
     var refreshState by remember(plugin.id) { mutableStateOf(PluginDetailRefreshState()) }
     val hasUnsavedChanges = refreshState.formDirty
     val isSavingConfig = refreshState.formSaving
@@ -2651,23 +2401,6 @@ private fun PluginDetailContent(
                             leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
                             onClick = { showOverflowMenu = false; managementPage = PluginManagementPage.Clone },
                         )
-                        DropdownMenuItem(
-                            text = { Text(if (showAdvancedMenu) "高级操作 · 收起" else "高级操作 · 展开") },
-                            leadingIcon = { Icon(Icons.Rounded.Build, contentDescription = null) },
-                            onClick = { showAdvancedMenu = !showAdvancedMenu },
-                        )
-                        if (showAdvancedMenu) {
-                            listOf(
-                                "运行能力" to PluginManagementPage.Capabilities,
-                                "数据摘要" to PluginManagementPage.DataSummary,
-                                "实例管理" to PluginManagementPage.Instances,
-                            ).forEach { (label, page) ->
-                                DropdownMenuItem(
-                                    text = { Text(label) },
-                                    onClick = { showOverflowMenu = false; managementPage = page },
-                                )
-                            }
-                        }
                         if (!hasUpdate) {
                             DropdownMenuItem(
                                 text = { Text("版本历史") },
@@ -2717,22 +2450,6 @@ private fun PluginDetailContent(
                                 },
                             )
                         }
-                        if (!detectedVuePlugin) {
-                            DropdownMenuItem(
-                                text = { Text(if (forceVueWebMode) "标准视图查看" else "网页视图查看") },
-                                enabled = !hasUnsavedChanges && !isSavingConfig,
-                                leadingIcon = {
-                                    Icon(
-                                        if (forceVueWebMode) Icons.Rounded.Tune else Icons.Rounded.Language,
-                                        contentDescription = null,
-                                    )
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    forceVueWebMode = !forceVueWebMode
-                                },
-                            )
-                        }
                         DropdownMenuItem(
                             text = { Text("查看插件日志") },
                             leadingIcon = { Icon(Icons.Rounded.Description, contentDescription = null) },
@@ -2744,7 +2461,7 @@ private fun PluginDetailContent(
                         DropdownMenuItem(
                             text = { Text("重新加载插件") },
                             enabled = !hasUnsavedChanges && !isSavingConfig,
-                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                            leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null) },
                             onClick = {
                                 showOverflowMenu = false
                                 scope.launch {
@@ -2754,15 +2471,6 @@ private fun PluginDetailContent(
                                     if (ok) requestPluginRefresh()
                                     snackbar?.showSnackbar(msg)
                                 }
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("刷新插件数据") },
-                            enabled = !hasUnsavedChanges && !isSavingConfig,
-                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
-                            onClick = {
-                                showOverflowMenu = false
-                                scope.launch { requestPluginRefresh() }
                             },
                         )
                         DropdownMenuItem(
@@ -3198,12 +2906,6 @@ private fun PluginLogsSheet(
                     Text("${plugin.name} · 运行日志", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("plugins/${plugin.id.lowercase()}.log", color = colors.textMuted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
                 }
-                NativeAdaptivePill(
-                    title = if (loading) "刷新中" else "刷新",
-                    selected = false,
-                    icon = Icons.Rounded.Refresh,
-                    onClick = { if (!loading) scope.launch { reloadLogs() } },
-                )
             }
 
             if (loading && lines.isEmpty()) {
@@ -3211,11 +2913,24 @@ private fun PluginLogsSheet(
                     CircularProgressIndicator(color = colors.accent, strokeWidth = 2.5.dp, modifier = Modifier.size(26.dp))
                 }
             } else if (lines.isEmpty()) {
-                CinematicPanel(padding = 20.dp, showsShadow = false) {
-                    Text("当前插件暂无输出日志记录。", color = colors.textSecondary, fontSize = 13.5.sp)
+                PullToRefreshBox(
+                    isRefreshing = loading,
+                    onRefresh = { if (!loading) scope.launch { reloadLogs() } },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                        CinematicPanel(padding = 20.dp, showsShadow = false) {
+                            Text("当前插件暂无输出日志记录。", color = colors.textSecondary, fontSize = 13.5.sp)
+                        }
+                    }
                 }
             } else {
-                CinematicPanel(padding = 10.dp, showsShadow = false, modifier = Modifier.weight(1f, fill = false)) {
+                PullToRefreshBox(
+                    isRefreshing = loading,
+                    onRefresh = { if (!loading) scope.launch { reloadLogs() } },
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                ) {
+                CinematicPanel(padding = 10.dp, showsShadow = false, modifier = Modifier.fillMaxWidth()) {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         items(lines.size) { i ->
                             val ln = lines[i]
@@ -3235,6 +2950,7 @@ private fun PluginLogsSheet(
                             )
                         }
                     }
+                }
                 }
             }
             Spacer(Modifier.height(14.dp))

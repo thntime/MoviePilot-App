@@ -494,25 +494,14 @@ struct NativePluginMarketPage: View {
         Button {
           DispatchQueue.main.async {
             if isVuePlugin(plugin) {
-              vueSheetTarget = VueSheetTarget(plugin: plugin, surface: .dataPage)
+              vueSheetTarget = VueSheetTarget(plugin: plugin, surface: .config)
             } else {
-              navigate(to: .dataPage(plugin))
+              openForm(for: plugin)
             }
           }
         } label: {
-          Label("查看数据", systemImage: "doc.text.magnifyingglass")
+          Label("设置", systemImage: "slider.horizontal.3")
         }
-      }
-      Button {
-        DispatchQueue.main.async {
-          if isVuePlugin(plugin) {
-            vueSheetTarget = VueSheetTarget(plugin: plugin, surface: .config)
-          } else {
-            openForm(for: plugin)
-          }
-        }
-      } label: {
-        Label("设置", systemImage: "slider.horizontal.3")
       }
       Button {
         detailTarget = plugin
@@ -524,13 +513,6 @@ struct NativePluginMarketPage: View {
           cloneTarget = plugin
         } label: {
           Label("创建分身", systemImage: "plus.square.on.square")
-        }
-      }
-      if plugin.hasUpdate {
-        Button {
-          pendingInstall = plugin
-        } label: {
-          Label("更新插件", systemImage: "arrow.triangle.2.circlepath")
         }
       }
       Button {
@@ -1870,26 +1852,29 @@ private struct NativePluginCardSurface: View {
 
     return Group {
       if isDark {
-        // 深色采用原生磨砂玻璃平面卡面（.ultraThinMaterial + 极细平边，零斜向高光、零投影立体感）
+        // 深色采用通透染色玻璃卡面（.ultraThinMaterial + 极轻底色 + 单层渐变细边，避免双层描边发闷）
         cardInner
           .background {
             ZStack {
               cardShape.fill(.ultraThinMaterial)
-              cardShape.fill(Color.white.opacity(appearance.pureBlackDark ? 0.03 : 0.055))
+              cardShape.fill(
+                Color(red: 14.0 / 255.0, green: 15.0 / 255.0, blue: 20.0 / 255.0)
+                  .opacity(appearance.pureBlackDark ? 0.72 : 0.46))
             }
           }
           .clipShape(cardShape)
           .overlay {
             cardShape.strokeBorder(
-              Color.white.opacity(0.14),
-              lineWidth: 0.75
-            )
-            .allowsHitTesting(false)
-          }
-          .overlay {
-            cardShape.strokeBorder(
-              accent.opacity(isInactive ? 0.12 : 0.22),
-              lineWidth: 0.75
+              LinearGradient(
+                stops: [
+                  .init(color: Color.white.opacity(0.16), location: 0.0),
+                  .init(color: Color.white.opacity(0.065), location: 0.5),
+                  .init(color: accent.opacity(isInactive ? 0.08 : 0.18), location: 1.0),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+              ),
+              lineWidth: 0.65
             )
             .allowsHitTesting(false)
           }

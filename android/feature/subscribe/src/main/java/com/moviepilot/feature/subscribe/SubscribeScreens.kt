@@ -407,27 +407,6 @@ fun SubscriptionsScreen(
             )
         },
         actions = {
-            if (editor.defaultTypes.isNotEmpty()) {
-                var expanded by remember(editor) { mutableStateOf(false) }
-                Box {
-                    ExpressiveHeaderActionButton(
-                        icon = Icons.Rounded.FilterList,
-                        contentDescription = "默认订阅规则",
-                        onClick = { expanded = true },
-                    )
-                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                        editor.defaultTypes.forEach { type ->
-                            DropdownMenuItem(
-                                text = { Text("${type}默认订阅规则") },
-                                onClick = {
-                                    expanded = false
-                                    openRules(type)
-                                },
-                            )
-                        }
-                    }
-                }
-            }
             ExpressiveHeaderActionButton(
                 icon = Icons.Rounded.History,
                 contentDescription = "订阅历史",
@@ -773,21 +752,6 @@ fun SubscriptionsScreen(
                             }
                             HorizontalDivider(color = colors.divider)
                         }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    actionSheetSub = null
-                                    viewingFilesItem = target
-                                }
-                                .padding(horizontal = 14.dp, vertical = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
-                            Text("查看关联下载与媒体库文件", color = colors.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                        }
-                        HorizontalDivider(color = colors.divider)
                         if (target.mediaId.isNotBlank() && target.mediaSource.isNotBlank() && target.type in setOf("电影", "电视剧")) {
                             Row(
                                 modifier = Modifier
@@ -2237,14 +2201,7 @@ private fun SubscribeCommunityContent(
                         val shareKey = entry.id
                         val isForked = shareKey in forkedIds
                         val isForking = forkingId == shareKey
-                        CinematicPanel(
-                            padding = 14.dp,
-                            modifier = Modifier.clickable {
-                                if (!isForked && !isForking) {
-                                    pendingForkShare = entry
-                                }
-                            },
-                        ) {
+                        CinematicPanel(padding = 14.dp) {
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     modifier = Modifier.width(58.dp).height(86.dp).clip(RoundedCornerShape(10.dp)).background(colors.chipFill),
@@ -2766,21 +2723,21 @@ fun SubscribeFilesSheet(
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                 textAlign = TextAlign.Center,
             )
-            IconButton(
-                onClick = { scope.launch { reloadFiles() } },
-                modifier = Modifier.size(36.dp),
-            ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "刷新文件状态", tint = colors.textSecondary, modifier = Modifier.size(20.dp))
-            }
+            Spacer(Modifier.size(36.dp))
         }
 
         val isInitialFilesLoading = loading && filesInfo == null
 
         ProvideSkeletonShimmer {
-        LazyColumn(
+        PullToRefreshBox(
+            isRefreshing = loading && filesInfo != null,
+            onRefresh = { scope.launch { reloadFiles() } },
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false),
+        ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -3112,6 +3069,7 @@ fun SubscribeFilesSheet(
             }
         }
         }
+        }
     }
 }
 
@@ -3312,9 +3270,6 @@ private fun LibraryFileEntryCard(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(9.dp))
                     .background(colors.surfaceContainerHigh.copy(alpha = 0.65f))
-                    .clickable {
-                        if (isHttpUrl) onOpenBrowser(lib.filePath) else onCopyPath(lib.filePath)
-                    }
                     .padding(horizontal = 10.dp, vertical = 7.dp),
             ) {
                 Text(
@@ -3578,13 +3533,6 @@ fun SubscribeHistoryScreen(
     ExpressiveTintedScaffold(
         title = "订阅历史",
         onBack = onBack,
-        actions = {
-            ExpressiveHeaderActionButton(
-                icon = Icons.Rounded.Refresh,
-                contentDescription = "刷新订阅历史",
-                onClick = { reloadTrigger += 1 },
-            )
-        },
         headerExtra = {
             ExpressivePillTabRow(
                 tabs = historyTypes,
