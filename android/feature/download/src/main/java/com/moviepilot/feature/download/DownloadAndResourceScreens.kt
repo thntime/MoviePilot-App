@@ -914,11 +914,13 @@ fun ResourceSearchScreen(
                                     }
                                 }
 
+                                // 首部胶囊限制最多 4 枚，避免标签堆砌；次要规格折叠到标题下方单行摘要
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Row(
                                         modifier = Modifier
                                             .clip(CircleShape)
-                                            .background(colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.14f))
+                                            .background(colors.chipFill)
+                                            .border(0.7.dp, colors.borderSubtle, CircleShape)
                                             .padding(horizontal = 8.dp, vertical = 3.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -930,7 +932,28 @@ fun ResourceSearchScreen(
                                             size = 14.dp,
                                             cornerRadius = 3.dp,
                                         )
-                                        Text(item.siteName, color = colors.accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Text(item.siteName, color = colors.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                    var extraBadgeCount = 0
+                                    if (item.resourcePix.isNotBlank() && extraBadgeCount < 3) {
+                                        NativeAdaptiveBadge(item.resourcePix, tint = colors.info)
+                                        extraBadgeCount++
+                                    }
+                                    if (item.downloadvolumefactor == 0.0 && extraBadgeCount < 3) {
+                                        NativeAdaptiveBadge("免费", tint = colors.success)
+                                        extraBadgeCount++
+                                    }
+                                    if (group.items.size > 1 && extraBadgeCount < 3) {
+                                        NativeAdaptiveBadge("同规格 ${group.items.size} 源", tint = colors.pink)
+                                        extraBadgeCount++
+                                    }
+                                    if (item.seasonEpisode.isNotBlank() && extraBadgeCount < 3) {
+                                        NativeAdaptiveBadge(item.seasonEpisode, tint = colors.brand)
+                                        extraBadgeCount++
+                                    }
+                                    if (item.edition.isNotBlank() && extraBadgeCount < 3) {
+                                        NativeAdaptiveBadge(item.edition, tint = colors.textSecondary)
+                                        extraBadgeCount++
                                     }
                                     if (item.netdiskPlatform.isNotBlank()) {
                                         NativeAdaptiveBadge(netdiskPlatformLabel(item.netdiskPlatform), tint = colors.brand)
@@ -953,6 +976,20 @@ fun ResourceSearchScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     lineHeight = 20.sp,
                                 )
+                                val compactMeta = buildList {
+                                    if (item.videoEncode.isNotBlank()) add(item.videoEncode)
+                                    if (item.edition.isNotBlank()) add(item.edition)
+                                    item.labels.take(2).forEach { if (it.isNotBlank()) add(it) }
+                                }.joinToString(" · ")
+                                if (compactMeta.isNotBlank()) {
+                                    Text(
+                                        text = compactMeta,
+                                        color = colors.textMuted,
+                                        fontSize = 11.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 if (item.description.isNotBlank()) {
                                     Text(
                                         text = item.description,

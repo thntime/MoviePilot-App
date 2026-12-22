@@ -1515,14 +1515,18 @@ export struct HarmonyResourceSearchPage {
                         Text(row.siteName)
                           .fontSize(11)
                           .fontWeight(FontWeight.Bold)
-                          .fontColor(Color.White)
+                          .fontColor(this.isDark ? '#E6EAF2' : '#1C1F26')
                       }
                       .padding({ left: 6, right: 8, top: 2, bottom: 2 })
                       .borderRadius(8)
-                      .backgroundColor(this.accentHex)
+                      .backgroundColor(this.isDark ? '#26FFFFFF' : '#14000000')
+                      .border({ width: 0.7, color: this.isDark ? '#24FFFFFF' : '#1F000000', radius: 8 })
 
                       if (row.resolution.length > 0) {
-                        NativeAdaptiveBadge({ text: row.resolution, tintHex: '#5AC8FA' })
+                        NativeAdaptiveBadge({ text: row.resolution, tintHex: '#75C7FF' })
+                      }
+                      if (row.volumeFactor.length > 0) {
+                        NativeAdaptiveBadge({ text: row.volumeFactor, tintHex: '#75E6A3' })
                       }
                       if (row.resourceType.length > 0) {
                         NativeAdaptiveBadge({ text: row.resourceType, tintHex: '#8E7BFF' })
@@ -1532,10 +1536,8 @@ export struct HarmonyResourceSearchPage {
                       }
                       if (row.volumeFactor.length > 0) {
                         NativeAdaptiveBadge({ text: row.volumeFactor, tintHex: '#34C759' })
-                      }
                       if ((row.netdiskPlatform ?? '').length > 0) {
                         NativeAdaptiveBadge({ text: netdiskPlatformLabel(row.netdiskPlatform ?? ''), tintHex: '#BF5AF2' })
-                      }
                     }.width('100%')
 
                     Text(row.title)
@@ -1545,8 +1547,8 @@ export struct HarmonyResourceSearchPage {
                       .maxLines(2)
                       .width('100%')
 
-                    if (row.description.length > 0) {
-                      Text(row.description)
+                    if (row.videoEncode.length > 0 || row.description.length > 0) {
+                      Text([row.videoEncode, row.description].filter((s: string) => s.length > 0).join(' · '))
                         .fontSize(12)
                         .fontColor(mpSecondaryText(this.isDark))
                         .maxLines(2)
