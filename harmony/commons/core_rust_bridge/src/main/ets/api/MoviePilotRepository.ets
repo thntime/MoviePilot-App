@@ -1,5 +1,32 @@
 import { ScrapingPolicy } from './ScrapingPolicy';
 import { SystemPolicy } from './SystemPolicy';
+import {
+  PluginSourceInstallOutcome,
+  PluginSourceOptions,
+  isValidPluginSourceId,
+  parsePluginSourceInstallResponse,
+  parsePluginSourceOptionsResponse,
+  safePluginSourceUrl
+} from './PluginSourceBinding';
+import {
+  AgentMcpServerConfig,
+  AgentMcpTestResult,
+  llmAuthPollAction,
+  LlmModelCatalogData,
+  LlmProviderAuthSession,
+  LlmProviderInfo,
+  LlmSettingsSnapshot,
+  llmTestParams,
+  LlmTestResult,
+  mergeLlmAuthSession,
+  parseAgentMcpServers,
+  parseAgentMcpTestResult,
+  parseLlmAuthSession,
+  parseLlmModelCatalog,
+  parseLlmProviders,
+  parseLlmTestResult,
+  serializeAgentMcpServer
+} from './LlmProviderSettings';
 import { SitePolicy } from './SitePolicy';
 import { userChannels, userCategories, userFeatures } from './UserFormOptions';
 import { NativePasskeyAuthenticator } from './NativePasskeyAuthenticator';
@@ -1113,6 +1140,16 @@ export interface MpSchedulerItem {
   progressTextI18n?: string;
   progressEnable?: boolean;
   isRunning?: boolean;
+  /** 最近一次运行状态（waiting/running/success/failed）。 */
+  progressStatus?: string;
+  /** 最近一次运行开始时间。 */
+  progressStartedAt?: string;
+  /** 最近一次运行结束时间，用于识别快速完成的刷新任务。 */
+  progressFinishedAt?: string;
+  /** 最近一次运行是否成功；未知或运行中时保持 undefined。 */
+  progressSuccess?: boolean;
+  /** 最近一次运行的错误信息。 */
+  progressError?: string;
 }
 
 export interface MpSimpleSettingItem {
@@ -6640,9 +6677,10 @@ export class MoviePilotRepository {
   }
 
   /** 查询插件列表；网络错误或非 200 时返回 `null`，避免调用方把拉取失败当作空市场覆盖更新状态。 */
-  async fetchPluginsOrNull(state: string = 'installed'): Promise<MpPluginItem[] | null> {
+  async fetchPluginsOrNull(state: string = 'installed', forceRefresh: boolean = false): Promise<MpPluginItem[] | null> {
     const q: Record<string, string> = {};
     q['state'] = state;
+    if (forceRefresh) { q['force'] = 'true'; }
     const remotesPromise: Promise<Set<string>> = state === 'installed'
       ? this.get(['plugin', 'remotes'], { 'token': 'moviepilot' })
         .then((remResp) => {
@@ -6788,6 +6826,87 @@ export class MoviePilotRepository {
       : (resp.status >= 200 && resp.status < 300);
     const msg = strVal(rec, 'message') || (ok ? '插件已重新加载' : '重新加载插件失败，请查看插件日志');
     return { ok: ok, message: msg };
+  }
+
+  /** 查询物理源插件的可信身份与来源候选；仅管理员可调用且不从卡片地址推断绑定状态。 */
+  async fetchPluginSourceOptions(
+    pluginId: string,
+    owner: number,
+    force: boolean = false
+  ): Promise<PluginSourceOptions> {
+    if (!this.canConfigureSystem(owner)) {
+      throw new Error('仅管理员可查看插件仓库绑定');
+    }
+    const cleanId = pluginId.trim();
+    if (!isValidPluginSourceId(cleanId)) {
+      throw new Error('插件或实例 ID 格式不正确');
+    }
+    const query: Record<string, string> = {};
+    if (force) {
+      query['force'] = 'true';
+    }
+    const resp = await this.get(['plugin', 'source', cleanId, 'options'], query);
+    if (!this.canConfigureSystem(owner)) {
+      throw new Error('请求所属会话已切换，请在当前实例重新打开插件菜单');
+    }
+    return parsePluginSourceOptionsResponse(resp.status, resp.body, cleanId);
+  }
+
+  /** 为未绑定插件明确选择在线仓库并安装其当前版本（不降级到旧安装接口）。 */
+  async bindPluginSource(
+    pluginId: string,
+    repoUrl: string,
+    owner: number
+  ): Promise<PluginSourceInstallOutcome> {
+    return this.executePluginSourceInstall(pluginId, repoUrl, null, owner);
+  }
+
+  /** 更换在线仓库并安装其当前版本；revision 必须来自用户确认时的来源快照（>= 1）。 */
+  async changePluginSource(
+    pluginId: string,
+    repoUrl: string,
+    expectedRevision: number,
+    owner: number
+  ): Promise<PluginSourceInstallOutcome> {
+    return this.executePluginSourceInstall(pluginId, repoUrl, expectedRevision, owner);
+  }
+
+  /** 执行首次绑定或 CAS 换源安装事务，固定到调用时的管理员会话。 */
+  private async executePluginSourceInstall(
+    pluginId: string,
+    repoUrl: string,
+    expectedRevision: number | null,
+    owner: number
+  ): Promise<PluginSourceInstallOutcome> {
+    if (!this.canConfigureSystem(owner)) {
+      throw new Error('仅管理员可绑定或更换插件仓库');
+    }
+    const cleanId = pluginId.trim();
+    if (!isValidPluginSourceId(cleanId)) {
+      throw new Error('插件或实例 ID 格式不正确');
+    }
+    const safeRepo = safePluginSourceUrl(repoUrl);
+    if (safeRepo === null) {
+      throw new Error('请选择有效的在线仓库，本地来源不能用于在线绑定');
+    }
+    if (expectedRevision !== null && (!Number.isInteger(expectedRevision) || expectedRevision < 1)) {
+      throw new Error('来源版本无效，请重新读取');
+    }
+    const body: Record<string, Object> = {};
+    body['repo_url'] = safeRepo;
+    if (expectedRevision !== null) {
+      body['expected_revision'] = expectedRevision;
+    } else {
+      body['force'] = true;
+    }
+    const segments: string[] = expectedRevision === null
+      ? ['plugin', 'source', cleanId, 'install']
+      : ['plugin', 'source', cleanId];
+    const resp = await this.postJson(segments, JSON.stringify(body));
+    if (!this.canConfigureSystem(owner)) {
+      throw new Error('请求所属会话已切换，请在当前实例重新打开插件菜单');
+    }
+    return parsePluginSourceInstallResponse(resp.status, resp.body);
   }
 
   /** 读取有限插件日志快照；正数 length 会开启持续 SSE，使用 -1 后在本地截取最新行。 */
@@ -7405,18 +7524,37 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
+  /** 获取可供管理的定时服务；网络错误或非 200 返回空数组以兼容既有调用方。 */
   async fetchSchedulers(): Promise<MpSchedulerItem[]> {
+    return (await this.fetchSchedulersOrNull()) ?? [];
+  }
+
+  /** 获取可供管理的定时服务；非 200 或非数组响应返回 `null`，供轮询调用方及时报错。 */
+  async fetchSchedulersOrNull(): Promise<MpSchedulerItem[] | null> {
     const resp = await this.get(['dashboard', 'schedule']);
-    if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
+    if (resp.status !== 200) { return null; }
+    const parsed = parseJsonSafe(resp.body);
+    if (!Array.isArray(parsed)) { return null; }
     const out: MpSchedulerItem[] = [];
-    for (let i = 0; i < arr.length; i++) {
-      const r = asRec(arr[i]);
+    for (let i = 0; i < parsed.length; i++) {
+      const r = asRec(parsed[i]);
       if (!r) { continue; }
+      const detail = asRec(r['progress_detail']);
       const rawStatus = strVal(r, 'status', '等待');
       const rawStatusI18n = strVal(r, 'status_i18n');
       const statusLower = rawStatus.toLowerCase();
-      const running = statusLower.includes('run') || rawStatus.includes('运行') || rawStatusI18n.includes('运行');
+      const statusI18nLower = rawStatusI18n.toLowerCase();
+      const progressEnable = boolVal(r, 'progress_enable', false);
+      const detailEnable = detail ? boolVal(detail, 'enable', false) : false;
+      const detailStatus = strVal(detail, 'status');
+      const running = statusLower.includes('running') || statusI18nLower.includes('running') ||
+        rawStatus.includes('运行') || rawStatusI18n.includes('运行') ||
+        progressEnable || detailEnable || detailStatus.toLowerCase() === 'running';
+      const rawSuccess = detail ? detail['success'] : undefined;
+      const progressSuccess: boolean | undefined = typeof rawSuccess === 'boolean' ? rawSuccess : undefined;
+      const rawStartedAt = strVal(detail, 'started_at').trim();
+      const rawFinishedAt = strVal(detail, 'finished_at').trim();
+      const rawError = strVal(detail, 'error_i18n').trim() || strVal(detail, 'error').trim();
       out.push({
         id: strVal(r, 'id', String(i)),
         name: strVal(r, 'name'),
@@ -7429,8 +7567,13 @@ export class MoviePilotRepository {
         progress: numVal(r, 'progress', 0),
         progressText: strVal(r, 'progress_text'),
         progressTextI18n: strVal(r, 'progress_text_i18n'),
-        progressEnable: boolVal(r, 'progress_enable', false),
-        isRunning: running
+        progressEnable: progressEnable,
+        isRunning: running,
+        progressStatus: detailStatus.length > 0 ? detailStatus : undefined,
+        progressStartedAt: rawStartedAt.length > 0 ? rawStartedAt : undefined,
+        progressFinishedAt: rawFinishedAt.length > 0 ? rawFinishedAt : undefined,
+        progressSuccess: progressSuccess,
+        progressError: rawError.length > 0 ? rawError : undefined
       });
     }
     return out;
@@ -10420,10 +10563,23 @@ export class MoviePilotRepository {
 
   /** 手动触发定时任务。 */
   async runScheduler(jobId: string): Promise<boolean> {
+    return (await this.runSchedulerResult(jobId)).ok;
+  }
+
+  /** 触发指定调度任务，并校验 HTTP 状态与响应体 `success` 字段。 */
+  async runSchedulerResult(jobId: string): Promise<MpOperationOutcome> {
     const q: Record<string, string> = {};
     q['jobid'] = jobId;
     const resp = await this.get(['system', 'runscheduler'], q);
-    return resp.status >= 200 && resp.status < 300;
+    if (resp.status < 200 || resp.status >= 300) {
+      return { ok: false, message: `无法启动上游插件仓库刷新（HTTP ${resp.status}）` };
+    }
+    const obj = asRec(parseJsonSafe(resp.body));
+    if (obj && obj['success'] === false) {
+      const msg = strVal(obj, 'message').trim();
+      return { ok: false, message: msg.length > 0 ? msg : '无法启动上游插件仓库刷新' };
+    }
+    return { ok: true, message: '' };
   }
 
   /** 在线识别种子/文件名（对标 Web `NameTestView.vue` / iOS：支持指定数据源与临时自定义识别词及完整元信息链路）。 */
@@ -11371,6 +11527,140 @@ export class MoviePilotRepository {
     if (Object.keys(policy.patch(draft, saved, MoviePilotRepository.isResourceSearchEnabled())).length) {
       throw new Error('部分配置未生效');
     }
+  }
+
+  /** 调用 `POST /api/v1/llm/manage`，透传服务端失败说明。 */
+  private async llmManageRequest(
+    owner: number,
+    target: string,
+    action: string,
+    params: Record<string, Object | null> = {}
+  ): Promise<Object | null> {
+    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
+    const body: Record<string, Object | null> = {};
+    body['target'] = target;
+    body['action'] = action;
+    body['params'] = params;
+    const resp = await this.postJson(['llm', 'manage'], JSON.stringify(body));
+    if (!this.canConfigureSystem(owner) || resp.status < 200 || resp.status >= 300) {
+      throw new Error(`操作失败（HTTP ${resp.status}）`);
+    }
+    const envelope = asRec(parseJsonSafe(resp.body));
+    if (!envelope || envelope['success'] !== true) {
+      const message = envelope && typeof envelope['message'] === 'string' ? envelope['message'] as string : '';
+      throw new Error(message || '操作失败');
+    }
+    return envelope['data'] ?? null;
+  }
+
+  /** 查询全部 LLM 提供商目录及当前授权状态。 */
+  async listLlmProviders(owner: number): Promise<LlmProviderInfo[]> {
+    const data = await this.llmManageRequest(owner, '', 'list_providers');
+    return parseLlmProviders(data);
+  }
+
+  /** 按当前草稿查询指定供应商的可用模型目录。 */
+  async listLlmModels(
+    owner: number,
+    providerId: string,
+    draft: Record<string, string>,
+    forceRefresh: boolean
+  ): Promise<LlmModelCatalogData> {
+    const params: Record<string, Object | null> = {};
+    params['force_refresh'] = forceRefresh;
+    params['use_proxy'] = draft['LLM_USE_PROXY'] === 'true';
+    const apiKey = (draft['LLM_API_KEY'] ?? '').trim();
+    const baseUrl = (draft['LLM_BASE_URL'] ?? '').trim();
+    const preset = (draft['LLM_BASE_URL_PRESET'] ?? '').trim();
+    const userAgent = (draft['LLM_USER_AGENT'] ?? '').trim();
+    if (apiKey.length > 0) { params['api_key'] = apiKey; }
+    if (baseUrl.length > 0) { params['base_url'] = baseUrl; }
+    if (preset.length > 0) { params['base_url_preset'] = preset; }
+    if (userAgent.length > 0) { params['user_agent'] = userAgent; }
+    const data = await this.llmManageRequest(owner, providerId, 'list_models', params);
+    return parseLlmModelCatalog(data);
+  }
+
+  /** 启动指定供应商的 OAuth / 设备码授权会话。 */
+  async startLlmAuth(owner: number, providerId: string, methodId: string): Promise<LlmProviderAuthSession> {
+    const params: Record<string, Object | null> = {};
+    params['method'] = methodId;
+    const data = await this.llmManageRequest(owner, providerId, 'start_auth', params);
+    return parseLlmAuthSession(data);
+  }
+
+  /** 查询或轮询授权会话进度；浏览器 OAuth 使用只读 `auth_status`。 */
+  async checkLlmAuth(
+    owner: number,
+    providerId: string,
+    session: LlmProviderAuthSession
+  ): Promise<LlmProviderAuthSession> {
+    const params: Record<string, Object | null> = {};
+    params['session_id'] = session.sessionId;
+    const data = await this.llmManageRequest(owner, providerId, llmAuthPollAction(session), params);
+    return mergeLlmAuthSession(session, parseLlmAuthSession(data));
+  }
+
+  /** 断开指定供应商的已保存 OAuth 授权。 */
+  async disconnectLlmAuth(owner: number, providerId: string): Promise<void> {
+    await this.llmManageRequest(owner, providerId, 'disconnect');
+  }
+
+  /** 使用当前冻结配置快照执行一次最小 LLM 可用性测试。 */
+  async testLlmConnection(owner: number, snapshot: LlmSettingsSnapshot): Promise<LlmTestResult> {
+    const data = await this.llmManageRequest(owner, snapshot.provider, 'test', llmTestParams(snapshot));
+    return parseLlmTestResult(data);
+  }
+
+  /** 读取已配置的外部 MCP 服务器列表。 */
+  async fetchAgentMcpServers(owner: number): Promise<AgentMcpServerConfig[]> {
+    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
+    const resp = await this.get(['message', 'agent', 'mcp', 'servers']);
+    if (!this.canConfigureSystem(owner) || resp.status < 200 || resp.status >= 300) {
+      throw new Error(`读取 MCP 服务器失败（HTTP ${resp.status}）`);
+    }
+    const envelope = asRec(parseJsonSafe(resp.body));
+    if (!envelope || envelope['success'] !== true) {
+      const msg = envelope && typeof envelope['message'] === 'string' ? envelope['message'] as string : '';
+      throw new Error(msg || '读取 MCP 服务器失败');
+    }
+    const dataObj = asRec(envelope['data']);
+    return parseAgentMcpServers(dataObj ? dataObj['servers'] : null);
+  }
+
+  /** 保存外部 MCP 服务器列表。 */
+  async saveAgentMcpServers(owner: number, servers: AgentMcpServerConfig[]): Promise<void> {
+    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
+    const list: Record<string, Object | null>[] = [];
+    for (let i = 0; i < servers.length; i++) { list.push(serializeAgentMcpServer(servers[i])); }
+    const body: Record<string, Object> = {};
+    body['servers'] = list;
+    const resp = await this.postJson(['message', 'agent', 'mcp', 'servers'], JSON.stringify(body));
+    if (!this.canConfigureSystem(owner) || resp.status < 200 || resp.status >= 300) {
+      throw new Error(`MCP 配置保存失败（HTTP ${resp.status}）`);
+    }
+    const envelope = asRec(parseJsonSafe(resp.body));
+    if (!envelope || envelope['success'] !== true) {
+      const msg = envelope && typeof envelope['message'] === 'string' ? envelope['message'] as string : '';
+      throw new Error(msg || 'MCP 配置保存失败');
+    }
+  }
+
+  /** 测试单个 MCP 服务器连接并返回发现的工具清单。 */
+  async testAgentMcpServer(owner: number, server: AgentMcpServerConfig): Promise<AgentMcpTestResult> {
+    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
+    const body: Record<string, Object> = {};
+    body['server'] = serializeAgentMcpServer(server);
+    const resp = await this.postJson(['message', 'agent', 'mcp', 'servers', 'test'], JSON.stringify(body));
+    if (!this.canConfigureSystem(owner) || resp.status < 200 || resp.status >= 300) {
+      throw new Error(`MCP 连接测试失败（HTTP ${resp.status}）`);
+    }
+    const envelope = asRec(parseJsonSafe(resp.body));
+    if (!envelope || envelope['success'] !== true) {
+      const msg = envelope && typeof envelope['message'] === 'string' ? envelope['message'] as string : '';
+      throw new Error(msg || 'MCP 连接测试失败');
+    }
+    return parseAgentMcpTestResult(envelope['data']);
   }
 
   /** 读取系统环境变量配置（`GET /api/v1/system/env`）。 */
