@@ -935,6 +935,10 @@ fun ResourceSearchScreen(
                                         Text(item.siteName, color = colors.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                     var extraBadgeCount = 0
+                                    if (item.netdiskPlatform.isNotBlank() && extraBadgeCount < 3) {
+                                        NativeAdaptiveBadge(netdiskPlatformLabel(item.netdiskPlatform), tint = colors.brand)
+                                        extraBadgeCount++
+                                    }
                                     if (item.resourcePix.isNotBlank() && extraBadgeCount < 3) {
                                         NativeAdaptiveBadge(item.resourcePix, tint = colors.info)
                                         extraBadgeCount++
@@ -955,16 +959,6 @@ fun ResourceSearchScreen(
                                         NativeAdaptiveBadge(item.edition, tint = colors.textSecondary)
                                         extraBadgeCount++
                                     }
-                                    if (item.netdiskPlatform.isNotBlank()) {
-                                        NativeAdaptiveBadge(netdiskPlatformLabel(item.netdiskPlatform), tint = colors.brand)
-                                    }
-                                    if (item.resourcePix.isNotBlank()) NativeAdaptiveBadge(item.resourcePix, tint = colors.info)
-                                    if (item.edition.isNotBlank()) NativeAdaptiveBadge(item.edition, tint = colors.textSecondary)
-                                    if (item.videoEncode.isNotBlank()) NativeAdaptiveBadge(item.videoEncode, tint = colors.textSecondary)
-                                    if (item.seasonEpisode.isNotBlank()) NativeAdaptiveBadge(item.seasonEpisode, tint = colors.brand)
-                                    if (item.downloadvolumefactor == 0.0) NativeAdaptiveBadge("免费", tint = colors.success)
-                                    item.labels.take(3).forEach { lbl -> NativeAdaptiveBadge(lbl, tint = colors.warning) }
-                                    if (group.items.size > 1) NativeAdaptiveBadge("同规格 ${group.items.size} 源", tint = colors.pink)
                                 }
 
                                 Text(

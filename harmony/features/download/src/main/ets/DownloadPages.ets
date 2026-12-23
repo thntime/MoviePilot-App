@@ -1534,10 +1534,9 @@ export struct HarmonyResourceSearchPage {
                       if (row.videoEncode.length > 0) {
                         NativeAdaptiveBadge({ text: row.videoEncode, tintHex: '#64A2FF' })
                       }
-                      if (row.volumeFactor.length > 0) {
-                        NativeAdaptiveBadge({ text: row.volumeFactor, tintHex: '#34C759' })
                       if ((row.netdiskPlatform ?? '').length > 0) {
                         NativeAdaptiveBadge({ text: netdiskPlatformLabel(row.netdiskPlatform ?? ''), tintHex: '#BF5AF2' })
+                      }
                     }.width('100%')
 
                     Text(row.title)
