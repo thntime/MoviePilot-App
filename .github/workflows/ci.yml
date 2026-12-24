@@ -4,7 +4,13 @@ on:
   push:
     # Codex 临时分支由下方的 PR 事件检查合并结果。
     branches-ignore: ['codex/**']
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
     inputs:
       run_ios_ui_tests:
