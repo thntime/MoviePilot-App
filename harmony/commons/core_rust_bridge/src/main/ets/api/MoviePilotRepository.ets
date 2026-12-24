@@ -1,5 +1,6 @@
 import { ScrapingPolicy } from './ScrapingPolicy';
 import { SystemPolicy } from './SystemPolicy';
+import { SystemField } from './SystemField';
 import {
   PluginSourceInstallOutcome,
   PluginSourceOptions,
@@ -2201,6 +2202,7 @@ export interface MpMediaServerDetail {
   parts?: MpMediaServerPart[];
   playUrl: string;
   canPlay: boolean;
+  favorite?: boolean;
 }
 
 function gcdPositive(a: number, b: number): number {
@@ -2478,10 +2480,14 @@ export function formatSpeed(bytesPerSec: number): string {
 export class MoviePilotRepository {
   /** AppStorage 键：后端全局资源搜索开关（默认 `true`，兼容未下发该字段的旧后端）。 */
   static readonly KEY_APP_RESOURCE_SEARCH_ENABLE: string = 'mp_app_resource_search_enable';
+  /** 助手入口与设置共用的客户端开关，独立于服务端模型是否启用。 */
+  static readonly KEY_APP_AGENT_ENABLE: string = 'mp_app_agent_enable';
   /** 多窗口共享的前台标记，最后一个窗口离开时停止采样。 */
   static readonly KEY_DASHBOARD_FOREGROUND: string = 'mp_dashboard_foreground';
   /** 仅共享登录代次，切换身份时清空速率。 */
   static readonly KEY_DASHBOARD_SESSION: string = 'mp_dashboard_session';
+  /** 仅服务端明确返回 Lite 时收起完整版专属功能。 */
+  static readonly KEY_LITE_EDITION: string = 'mp_lite_edition';
   /** 当前实例音乐策略的响应式存储键，默认开启。 */
   static readonly KEY_MUSIC_ENABLE: string = 'mp_music_enable';
   private static instance: MoviePilotRepository | null = null;
@@ -2489,6 +2495,9 @@ export class MoviePilotRepository {
   readonly transport: NativeRcpTransport = new NativeRcpTransport();
   private multiRatingsCache: Map<string, MpMediaRatingBadge[]> = new Map<string, MpMediaRatingBadge[]>();
   private nativePasskeySessionGeneration: number = 0;
+  private globalPolicyRequest: number = 0;
+  private appliedGlobalPolicyRequest: number = 0;
+  private appliedGlobalPolicy: MpAgentGlobalPolicy | null = null;
   private loginAttemptGeneration: number = 0;
   private cachedAgentConversation: AgentConversationController | null = null;
   private agentForegroundOwners: Set<Object> = new Set<Object>();
@@ -2540,6 +2549,9 @@ export class MoviePilotRepository {
     const previous = this.cachedAgentConversation;
     this.cachedAgentConversation = null;
     this.nativePasskeySessionGeneration++;
+    this.appliedGlobalPolicy = null;
+    MoviePilotRepository.setLiteEdition(false);
+    MoviePilotRepository.setAppAgentEnabled(false);
     this.cachedMediaServers = new Map<string, string>();
     try { AppStorage.setOrCreate<number>(MoviePilotRepository.KEY_DASHBOARD_SESSION, this.nativePasskeySessionGeneration); } catch { }
     if (previous) { previous.dispose(); }
@@ -2583,6 +2595,21 @@ export class MoviePilotRepository {
     } catch {
       // ignore in non-ArkUI unit test harness
     }
+  }
+
+  /** 切换实例或读取全局策略时同步版本标记。 */
+  private static setLiteEdition(lite: boolean): void {
+    try { AppStorage.setOrCreate<boolean>(MoviePilotRepository.KEY_LITE_EDITION, lite); } catch { }
+  }
+
+  /** 旧服务和没有 ArkUI 存储的环境按完整版处理。 */
+  static isLiteEdition(): boolean {
+    try { return AppStorage.get<boolean>(MoviePilotRepository.KEY_LITE_EDITION) === true; } catch { return false; }
+  }
+
+  /** 登录或切换身份后暂不展示助手，收到有效策略再兼容未提供开关的旧服务。 */
+  private static setAppAgentEnabled(enabled: boolean): void {
+    try { AppStorage.setOrCreate<boolean>(MoviePilotRepository.KEY_APP_AGENT_ENABLE, enabled); } catch { }
   }
 
   /** 更新实例音乐策略，兼容无 ArkUI 的测试环境。 */
@@ -3232,6 +3259,8 @@ export class MoviePilotRepository {
     return NativeHuksStore.shared().commitAuthSession(session, credentials, remember, valid, (): void => {
       this.configure(session.serverUrl, result.token, result.userName, result.isSuperuser, result.avatar,
         result.permissionState ?? newUnknownPermissionState());
+      // 登录激活时尚未取得新实例策略，禁止在首帧或卡片后台提前请求下载任务。
+      MoviePilotRepository.setAppStorageResourceSearchEnable(false);
       this.userLevel = result.userLevel ?? 1;
       result.sessionGeneration = this.nativePasskeySessionGeneration;
       // 根导航与最终激活共享同步提交点，离页事件只能发生在其前或其后。
@@ -3708,6 +3737,7 @@ export class MoviePilotRepository {
 
   /** 补读用户与全局资料只对发起时的同一会话生效。 */
   async hydrateSession(): Promise<void> {
+    if (this.appliedGlobalPolicy === null) { MoviePilotRepository.setAppStorageResourceSearchEnable(false); }
     const generation = this.nativePasskeySessionGeneration;
     const origin = this.baseUrl;
     const token = this.token;
@@ -4021,6 +4051,67 @@ export class MoviePilotRepository {
 
   async fetchRecentlyAdded(): Promise<MpMediaItem[]> {
     return this.fetchMediaServerLatest();
+  }
+
+  /**
+   * 拉取当前用户收藏的媒体库条目列表（`GET /api/v1/mediaserver/favorites`），含剧集未看集数。
+   */
+  async fetchMediaServerFavorites(count: number = 20, page: number = 1): Promise<MpMediaItem[]> {
+    const q: Record<string, string> = {};
+    q['count'] = String(count);
+    q['page'] = String(page);
+    const resp = await this.get(['mediaserver', 'favorites'], q);
+    if (resp.status !== 200) { return []; }
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const out: MpMediaItem[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const it = this.parseMediaItem(arr[i], 'mediaserver');
+      if (it) {
+        it.inLibrary = true;
+        if (!it.serverItemId && it.id.length > 0) { it.serverItemId = it.id; }
+        out.push(it);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 设置当前用户对指定媒体服务器条目的收藏状态（`POST /api/v1/mediaserver/favorite`）。
+   */
+  async setMediaServerFavorite(
+    server: string,
+    itemId: string,
+    favorite: boolean,
+    meta?: MpMediaServerDetail
+  ): Promise<MpMediaServerPlayedResult> {
+    const origin = this.baseUrl;
+    const token = this.token;
+    try {
+      const payload: Record<string, Object> = {
+        'server': server,
+        'item_id': itemId,
+        'favorite': favorite
+      };
+      if (meta) {
+        if (meta.title.length > 0) { payload['title'] = meta.title; }
+        if (meta.serverType.length > 0) { payload['server_type'] = meta.serverType; }
+        if (meta.itemType.length > 0) { payload['item_type'] = meta.itemType; }
+        if (meta.mediaType.length > 0) { payload['media_type'] = meta.mediaType; }
+        if (meta.year.length > 0) { payload['year'] = meta.year; }
+        if (meta.playUrl.length > 0) { payload['link'] = meta.playUrl; }
+      }
+      const resp = await this.postJson(['mediaserver', 'favorite'], JSON.stringify(payload));
+      if (origin !== this.baseUrl || token !== this.token) {
+        return { success: false, message: '请求所属会话已切换' };
+      }
+      const receipt = asRec(parseJsonSafe(resp.body));
+      if (resp.status < 200 || resp.status >= 300 || !receipt || receipt['success'] !== true || receipt['data'] !== favorite) {
+        return { success: false, message: this.extractErrorDetail(resp.body, '收藏操作失败') };
+      }
+      return { success: true, message: favorite ? '已收藏' : '已取消收藏' };
+    } catch {
+      return { success: false, message: '收藏操作失败，请检查网络后重试' };
+    }
   }
 
   async fetchExplore(
@@ -4913,9 +5004,7 @@ export class MoviePilotRepository {
 
   /** 拉取仪表盘汇总统计；当资源搜索策略关闭或显式禁用时跳过 `dashboard/downloader` 请求。 */
   async fetchDashboardStats(includeDownloader?: boolean, strictWidget: boolean = false): Promise<MpDashboardStats> {
-    const shouldFetchDownloader = includeDownloader === undefined
-      ? MoviePilotRepository.isResourceSearchEnabled()
-      : includeDownloader;
+    const shouldFetchDownloader = includeDownloader !== false && MoviePilotRepository.isResourceSearchEnabled();
     const stats: MpDashboardStats = {
       movieCount: 0, tvCount: 0, episodeCount: 0, userCount: 0, musicCount: 0,
       movieMonthly: 0, tvMonthly: 0, episodeMonthly: 0, musicMonthly: 0,
@@ -4955,10 +5044,11 @@ export class MoviePilotRepository {
       stats.episodeCount = numVal(st, 'episode_count');
       stats.userCount = numVal(st, 'user_count');
       stats.musicCount = numVal(st, 'music_count', numVal(st, 'song_count', 0));
-      stats.movieMonthly = numVal(st, 'movie_monthly', numVal(st, 'movie_add', 0));
-      stats.tvMonthly = numVal(st, 'tv_monthly', numVal(st, 'tv_add', 0));
-      stats.episodeMonthly = numVal(st, 'episode_monthly', numVal(st, 'episode_add', 0));
-      stats.musicMonthly = numVal(st, 'music_monthly', numVal(st, 'music_add', 0));
+      // 月新增只取媒体库统计，旧版字段仅在新版值缺失时回退，零也是有效值。
+      stats.movieMonthly = numVal(st, 'movie_count_month', numVal(st, 'movie_monthly', numVal(st, 'movie_add', 0)));
+      stats.tvMonthly = numVal(st, 'tv_count_month', numVal(st, 'tv_monthly', numVal(st, 'tv_add', 0)));
+      stats.episodeMonthly = numVal(st, 'episode_count_month', numVal(st, 'episode_monthly', numVal(st, 'episode_add', 0)));
+      stats.musicMonthly = numVal(st, 'music_count_month', numVal(st, 'music_monthly', numVal(st, 'music_add', 0)));
     }
     const stor = unwrapObject(parseJsonSafe(results[1].body));
     if (stor) {
@@ -4990,16 +5080,10 @@ export class MoviePilotRepository {
     }
     const tr = unwrapArray(parseJsonSafe(results[4].body));
     const counts: number[] = [];
-    let recentSum = 0;
     for (let i = 0; i < tr.length; i++) {
-      const c = Number(tr[i]) || 0;
-      counts.push(c);
-      recentSum += c;
+      counts.push(Number(tr[i]) || 0);
     }
     stats.transferCounts = counts;
-    if ((stats.episodeMonthly ?? 0) === 0 && recentSum > 0) {
-      stats.episodeMonthly = recentSum;
-    }
     const sched = unwrapArray(parseJsonSafe(results[5].body));
     stats.scheduleCount = sched.length;
 
@@ -5508,7 +5592,7 @@ export class MoviePilotRepository {
         const epRec = asRec(episodesDict[key]);
         if (!epRec) { continue; }
         const epNum = Number.isFinite(Number(key)) ? Math.round(Number(key)) : i;
-        const dlRaw = asArr(epRec['download']);
+        const dlRaw: Object[] = MoviePilotRepository.isResourceSearchEnabled() ? asArr(epRec['download']) : [];
         const downloads: MpSubscribeDownloadFile[] = [];
         for (let d = 0; d < dlRaw.length; d++) {
           const dr = asRec(dlRaw[d]);
@@ -5585,6 +5669,7 @@ export class MoviePilotRepository {
 
   /** 触发单条订阅立即搜索（对齐 Web `POST /api/v1/subscribe/search/{id}`）。 */
   async searchSubscription(subId: number, subName: string): Promise<MpSubscribeMutationResult> {
+    if (!MoviePilotRepository.isResourceSearchEnabled()) { return { ok: false, message: '当前操作不可用', id: subId }; }
     const resp = await this.postJson(['subscribe', 'search', String(subId)], '{}');
     const root = parseJsonSafe(resp.body);
     const rec = asRec(root);
@@ -5688,6 +5773,7 @@ export class MoviePilotRepository {
 
   /** 订阅音乐时按服务端返回的可用范围展示站点，常规列表保持原有目录。 */
   async fetchSites(musicSubscription: boolean = false, manager?: number): Promise<MpSiteItem[]> {
+    if (manager === undefined && !MoviePilotRepository.isResourceSearchEnabled()) { return []; }
     if (manager !== undefined && !this.canManageSites(manager)) { throw new Error('当前会话不可读取站点'); }
     const query: Record<string, string> = {};
     if (musicSubscription) { query['media_type'] = 'music'; }
@@ -5851,7 +5937,9 @@ export class MoviePilotRepository {
     };
   }
 
+  /** 仅对当前允许站点访问的会话读取历史结果。 */
   async fetchCachedResources(): Promise<MpResourceItem[]> {
+    if (!MoviePilotRepository.isResourceSearchEnabled()) { return []; }
     const resp = await this.get(['search', 'last']);
     if (resp.status !== 200) { return []; }
     const arr = unwrapArray(parseJsonSafe(resp.body));
@@ -5866,6 +5954,7 @@ export class MoviePilotRepository {
 
   /** 拉取下载任务；卡片严格模式区分真实空列表与 HTTP 或格式失败。 */
   async fetchDownloads(strictWidget: boolean = false): Promise<MpDownloadTask[]> {
+    if (!MoviePilotRepository.isResourceSearchEnabled()) { return []; }
     const resp = await this.get(['download'], {}, true);
     if (strictWidget) {
       requireWidgetResponse(resp, '下载任务');
@@ -6503,6 +6592,12 @@ export class MoviePilotRepository {
       return unavailable;
     }
     return this.parseWorkflowRecord(inner);
+  }
+
+  /** 不提供已关闭功能的工作流动作，不修改既有工作流的完整定义。 */
+  static allowsWorkflowAction(type: string, search: boolean): boolean {
+    return search || !['AddDownloadAction', 'FetchDownloadsAction', 'FetchRssAction', 'FetchTorrentsAction',
+      'FilterTorrentsAction'].includes(type);
   }
 
   /** 拉取工作流可用动作节点目录（`GET /api/v1/workflow/actions`）。 */
@@ -7436,7 +7531,8 @@ export class MoviePilotRepository {
     }
     for (let i = 0; i < userFeatures.length; i++) {
       const key = userFeatures[i][0];
-      if ((!search && key.startsWith('search.')) || (!music && key === 'subscribe.music')) { continue; }
+      if ((!search && (key.startsWith('search.') || key === 'manage.site' || key === 'manage.downloading')) ||
+        (!music && key === 'subscribe.music')) { continue; }
       const value = payload.featurePermissions?.[key];
       if (orig && (value === undefined || value === boolVal(features, key, true))) { continue; }
       features[key] = value ?? true;
@@ -7529,6 +7625,13 @@ export class MoviePilotRepository {
     return (await this.fetchSchedulersOrNull()) ?? [];
   }
 
+  /** 关闭资源能力后不再提供对应定时任务，保留媒体库同步与元数据更新。 */
+  private allowsScheduledJob(jobId: string): boolean {
+    if (jobId === 'agent_heartbeat') { return this.appliedGlobalPolicy?.enabled === true; }
+    return MoviePilotRepository.isResourceSearchEnabled() || !['cookiecloud', 'sitedata_refresh', 'subscribe_search',
+      'new_subscribe_search', 'subscribe_search_queue', 'subscribe_refresh', 'transfer'].includes(jobId);
+  }
+
   /** 获取可供管理的定时服务；非 200 或非数组响应返回 `null`，供轮询调用方及时报错。 */
   async fetchSchedulersOrNull(): Promise<MpSchedulerItem[] | null> {
     const resp = await this.get(['dashboard', 'schedule']);
@@ -7539,6 +7642,7 @@ export class MoviePilotRepository {
     for (let i = 0; i < parsed.length; i++) {
       const r = asRec(parsed[i]);
       if (!r) { continue; }
+      if (!this.allowsScheduledJob(strVal(r, 'id'))) { continue; }
       const detail = asRec(r['progress_detail']);
       const rawStatus = strVal(r, 'status', '等待');
       const rawStatusI18n = strVal(r, 'status_i18n');
@@ -7590,6 +7694,11 @@ export class MoviePilotRepository {
     return lines.slice(0, Math.max(1, limit)).reverse();
   }
 
+  /** 按后端稳定 ID 排除站点索引、站点字幕、资源过滤和下载器，避免依赖本地化名称。 */
+  static allowsHealthModule(moduleId: string): boolean {
+    return MoviePilotRepository.isResourceSearchEnabled() || !SystemField.isResourceModule(moduleId);
+  }
+
   /** 拉取后端系统健康检查模块清单（`GET /api/v1/system/modulelist`）。 */
   async fetchSystemModuleList(): Promise<MpSystemModuleItem[]> {
     const resp = await this.get(['system', 'modulelist']);
@@ -7601,7 +7710,7 @@ export class MoviePilotRepository {
       const r = asRec(arr[i]);
       if (!r) { continue; }
       const id = strVal(r, 'id').trim();
-      if (id.length === 0) { continue; }
+      if (id.length === 0 || !MoviePilotRepository.allowsHealthModule(id)) { continue; }
       const nameI18n = strVal(r, 'name_i18n').trim();
       const name = strVal(r, 'name').trim();
       out.push({ id: id, name: nameI18n.length > 0 ? nameI18n : (name.length > 0 ? name : id) });
@@ -7611,6 +7720,7 @@ export class MoviePilotRepository {
 
   /** 对单个后端模块执行健康检查（`GET /api/v1/system/moduletest/{id}`），语义对齐 Web/iOS。 */
   async testSystemModule(moduleId: string): Promise<MpSystemModuleTestResult> {
+    if (!MoviePilotRepository.allowsHealthModule(moduleId)) { return { state: 'disabled', message: '' }; }
     try {
       const resp = await this.get(['system', 'moduletest', moduleId]);
       if (resp.status < 200 || resp.status >= 300) {
@@ -7884,6 +7994,82 @@ export class MoviePilotRepository {
       mediaSource: normSrc,
       albums: this.parseMusicAlbumCards(albumsArr, normSrc)
     };
+  }
+
+  /** 以“至少收录一首”查询专辑；不传总曲数，避免部分入库被当成整张缺失。 */
+  private async hasMusicAlbumTracks(album: MpMusicAlbumDetail): Promise<boolean> {
+    const source = normalizeMediaSourceCode(album.mediaSource);
+    const id = stripKnownMediaPrefix(album.mediaId || album.id);
+    if (!source || !id || !album.title.trim()) { return false; }
+    const item: Record<string, Object> = {
+      'music_type': 'album', 'media_source': source, 'media_id': id, 'title': album.title,
+      'album': album.title, 'artist': album.artist, 'artists': album.artist ? [album.artist] : []
+    };
+    const body: Record<string, Object> = { 'items': [item] };
+    const response = await this.postJson(['music', 'library', 'status'], JSON.stringify(body));
+    // 旧服务器没有批量接口时仍需逐曲查到实际条目，不能按专辑名直接播放。
+    if (response.status === 404 || response.status === 405) { return true; }
+    if (response.status !== 200) { return false; }
+    const status = asRec(unwrapArray(parseJsonSafe(response.body))[0]);
+    return status !== null && status['exists'] === true && strVal(status, 'media_id') === id &&
+      normalizeMediaSourceCode(strVal(status, 'media_source')) === source;
+  }
+
+  /** 匹配库内单曲的标题、艺术家和专辑；只有条目 ID 与所属服务都明确时才允许播放。 */
+  private async matchLibraryTrack(
+    album: MpMusicAlbumDetail, track: MpMusicTrackItem, candidates: MpMediaItem[], current: () => boolean
+  ): Promise<MpMediaItem | null> {
+    const title = track.title.trim().toLowerCase();
+    const artist = (track.artist || album.artist).trim().toLowerCase();
+    const name = album.title.trim().toLowerCase();
+    if (!title || !artist || !name) { return null; }
+    const subtitle = artist + ' · ' + name;
+    for (const item of candidates) {
+      const id = (item.serverItemId ?? '').trim();
+      if (!item.inLibrary || !id || !item.serverName.trim() || item.type !== '音乐' ||
+        item.title.trim().toLowerCase() !== title) { continue; }
+      const found = item.subtitle.trim().toLowerCase();
+      if (found === subtitle) { return item; }
+      // 部分音乐服务的搜索摘要只含歌手，须再从条目详情确认专辑，避免同名录音串库。
+      if (found === artist && current()) {
+        const detail = await this.fetchMediaServerDetail(id, item.serverName);
+        if (detail && detail.itemType.toLowerCase() === 'audio' && detail.itemId === id &&
+          detail.subtitle.trim().toLowerCase() === subtitle) { return item; }
+      }
+    }
+    return null;
+  }
+
+  /** 只查库内条目，不提前创建播放会话；按原曲序返回已核实项，切换账号或专辑后停止查询。 */
+  async fetchMusicAlbumMatches(album: MpMusicAlbumDetail, active: () => boolean): Promise<Map<number, MpMediaItem>> {
+    const owner = this.settingsSessionGeneration();
+    const current = (): boolean => active() && owner === this.settingsSessionGeneration() && MoviePilotRepository.isMusicEnabled();
+    const matches = new Map<number, MpMediaItem>();
+    if (!current() || album.tracks.length === 0 || (await this.fetchMediaServerClients()).length === 0 ||
+      !current() || !(await this.hasMusicAlbumTracks(album)) || !current()) { return matches; }
+    // 一次按专辑取回能匹配的歌曲；只对未命中的曲目补查，限制同时请求的数量。
+    const grouped = await this.searchMedia(album.title, 'library', '', [], ['音乐']);
+    const used = new Set<string>();
+    for (let i = 0; i < album.tracks.length && current(); i += 3) {
+      const tracks = album.tracks.slice(i, i + 3);
+      const results = await Promise.all(tracks.map(async (track: MpMusicTrackItem): Promise<MpMediaItem | null> => {
+        try {
+          const hit = await this.matchLibraryTrack(album, track, grouped, current);
+          if (hit || !current() || !track.title.trim()) { return hit; }
+          const items = await this.searchMedia(track.title, 'library', '', [], ['音乐']);
+          return await this.matchLibraryTrack(album, track, items, current);
+        } catch { return null; }
+      }));
+      for (let j = 0; j < results.length; j++) {
+        const item = results[j];
+        if (!item) { continue; }
+        const key = JSON.stringify([item.serverName, item.serverItemId]);
+        if (used.has(key)) { continue; }
+        used.add(key);
+        matches.set(i + j, item);
+      }
+    }
+    return current() ? matches : new Map<number, MpMediaItem>();
   }
 
   /** 查询指定音乐专辑是否已订阅（`POST /api/v1/media/status`）。 */
@@ -9092,7 +9278,8 @@ export class MoviePilotRepository {
       partCount: numVal(r, 'part_count', 0),
       parts: parts,
       playUrl: strVal(r, 'play_url') || strVal(r, 'link'),
-      canPlay: boolVal(r, 'can_play', false)
+      canPlay: boolVal(r, 'can_play', false),
+      favorite: typeof r['favorite'] === 'boolean' ? Boolean(r['favorite']) : undefined
     };
   }
 
@@ -9623,6 +9810,7 @@ export class MoviePilotRepository {
 
   /** 多站点资源搜索（支持关键词 + 多选站点 ID；留空返回最近搜索结果或站点浏览）。 */
   async searchSiteResources(keyword: string, siteIds: number[] = []): Promise<MpResourceItem[]> {
+    if (!MoviePilotRepository.isResourceSearchEnabled()) { return []; }
     const q: Record<string, string> = {};
     const searching = keyword.trim().length > 0;
     if (searching) { q['keyword'] = keyword.trim(); }
@@ -9676,6 +9864,7 @@ export class MoviePilotRepository {
     onProgress?: (snapshot: ResourceSearchStreamProgress<MpResourceItem>) => void,
     onRegisterCancel?: (cancel: () => void) => void
   ): Promise<MpResourceItem[]> {
+    if (!MoviePilotRepository.isResourceSearchEnabled()) { return []; }
     const cleanKeyword = keyword.trim();
     if (cleanKeyword.length === 0) {
       const results = await this.searchSiteResources(keyword, siteIds);
@@ -9839,6 +10028,7 @@ export class MoviePilotRepository {
 
   /** 推送资源种子到指定下载器。 */
   async pushDownload(item: MpResourceItem, downloader: string = '', savePath: string = ''): Promise<boolean> {
+    if (!MoviePilotRepository.isResourceSearchEnabled()) { return false; }
     const bodyObj: Record<string, Object> = {};
     if (item.rawJson && item.rawJson.length > 2) {
       const rawRec = asRec(parseJsonSafe(item.rawJson));
@@ -10016,7 +10206,7 @@ export class MoviePilotRepository {
     const failure: MpOperationOutcome = { ok: false, message: '站点保存失败，请检查配置后重试' };
     if (!this.canManageSites(editor.owner) || draft.error(editor.id === 0)) { return failure; }
     try {
-      const body = editor.payload(draft);
+      const body = editor.payload(draft, MoviePilotRepository.isLiteEdition());
       if (editor.id > 0 && !editor.matches(await this.openSiteEditor(editor.owner, editor.id))) {
         return { ok: false, message: '站点配置已变化，请重新打开' };
       }
@@ -10569,6 +10759,7 @@ export class MoviePilotRepository {
   /** 触发指定调度任务，并校验 HTTP 状态与响应体 `success` 字段。 */
   async runSchedulerResult(jobId: string): Promise<MpOperationOutcome> {
     const q: Record<string, string> = {};
+    if (!this.allowsScheduledJob(jobId)) { return { ok: false, message: '当前任务不可用' }; }
     q['jobid'] = jobId;
     const resp = await this.get(['system', 'runscheduler'], q);
     if (resp.status < 200 || resp.status >= 300) {
@@ -11163,6 +11354,7 @@ export class MoviePilotRepository {
 
   /** 读取智能助手、资源搜索和音乐策略，仅向仍活跃的原会话同步状态。 */
   async fetchGlobalAgentPolicy(): Promise<MpAgentGlobalPolicy | null> {
+    const request = ++this.globalPolicyRequest;
     const requestGeneration = this.nativePasskeySessionGeneration;
     const requestOrigin = this.baseUrl;
     const requestToken = this.token;
@@ -11177,21 +11369,27 @@ export class MoviePilotRepository {
     if (resp.status < 200 || resp.status >= 300) {
       return null;
     }
-    const root = unwrapObject(parseJsonSafe(resp.body));
-    if (!root) {
-      MoviePilotRepository.setAppStorageResourceSearchEnable(true);
-      MoviePilotRepository.setMusicEnabled(true);
-      return { enabled: false, hideEntry: false, defaultPetId: '', resourceSearchEnable: true };
-    }
+    // 首屏、发现页和助手管理器可能同时刷新；较早的请求应复用同一会话最新有效策略。
+    if (request < this.appliedGlobalPolicyRequest) { return this.appliedGlobalPolicy; }
+    const envelope = asRec(parseJsonSafe(resp.body));
+    if (!envelope || (envelope['success'] !== undefined && envelope['success'] !== true)) { return null; }
+    const root = envelope['success'] === true ? asRec(envelope['data']) : envelope;
+    if (!root) { return null; }
+    this.appliedGlobalPolicyRequest = request;
+    const lite = strVal(root, 'APP_EDITION') === 'lite';
+    const appAgentEnabled = !lite && parseDefaultEnabledFeature(root, 'APP_AGENT_ENABLE');
+    MoviePilotRepository.setAppAgentEnabled(appAgentEnabled);
     const resourceSearchEnable = parseResourceSearchEnable(root);
     MoviePilotRepository.setAppStorageResourceSearchEnable(resourceSearchEnable);
+    MoviePilotRepository.setLiteEdition(lite);
     MoviePilotRepository.setMusicEnabled(parseMusicEnable(root));
-    return {
-      enabled: boolVal(root, 'AI_AGENT_ENABLE', false),
+    this.appliedGlobalPolicy = {
+      enabled: appAgentEnabled && boolVal(root, 'AI_AGENT_ENABLE', false),
       hideEntry: boolVal(root, 'AI_AGENT_HIDE_ENTRY', false),
       defaultPetId: strVal(root, 'AI_AGENT_PET').trim(),
       resourceSearchEnable: resourceSearchEnable
     };
+    return this.appliedGlobalPolicy;
   }
 
   /** 读取全局默认助手形象配置 `AI_AGENT_PET`。 */

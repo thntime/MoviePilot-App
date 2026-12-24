@@ -107,7 +107,7 @@ const WORD_CATEGORIES: WordCategoryDef[] = [
     label: '识别词',
     settingKey: 'CustomIdentifiers',
     title: '自定义识别词',
-    description: '添加规则对种子名或文件名进行预处理，以校正媒体识别结果。',
+    description: '添加规则对文件名进行预处理，以校正媒体识别结果。',
     placeholder: '每行输入一组识别规则',
     inlineHint: '支持正则表达式，特殊字符需要 \\ 转义，一行为一组',
     exampleTitle: '支持的配置格式（注意空格）：',
@@ -124,7 +124,7 @@ const WORD_CATEGORIES: WordCategoryDef[] = [
     inlineHint: '支持正则表达式，特殊字符需要 \\ 转义，一行代表一个制作组/字幕组',
     exampleTitle: '配置示例：',
     examples: 'ANi\nLoliHouse\nKitaujiSub\nNekomoe\\s*kissaten',
-    guideNote: '匹配成功后将作为资源制作组字段写入元数据，并可用于优先级规则组过滤。'
+    guideNote: '匹配成功后将作为制作组字段写入元数据，并可用于优先级规则组过滤。'
   },
   {
     id: 'placeholders',
@@ -182,6 +182,7 @@ export struct HarmonyDashboardPage {
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_HEIGHT_VP) windowHeightVp: number = 892;
   @StorageProp(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE) @Watch('onResourceSearchPolicyChanged') resourceSearchEnable: boolean = true;
+  @StorageProp(MoviePilotRepository.KEY_APP_AGENT_ENABLE) appAgentEnabled: boolean = false;
   @StorageProp('mp_open_messages_revision') @Watch('onOpenMessagesRevisionChanged') openMessagesRevision: number = 0;
   private static lastConsumedMessagesRevision: number = 0;
   @Prop userName: string = 'admin';
@@ -354,16 +355,24 @@ export struct HarmonyDashboardPage {
     this.loadMessages(true);
   }
 
-  /** 站点分类随全局资源搜索策略显隐。 */
+  /** 站点和下载分类随全局资源策略显隐。 */
   private messageTabs(): string[] {
-    return this.resourceSearchEnable ? ['全部', '订阅', '整理', '下载', '站点'] : ['全部', '订阅', '整理', '下载'];
+    return this.resourceSearchEnable ? ['全部', '订阅', '整理', '下载', '站点'] : ['全部', '订阅', '整理'];
   }
 
   /** 分类切换在已读取的时间线上即时生效。 */
   private filteredMessages(): MpMessageItem[] {
     const category = this.messageTabs()[this.messageTabIndex];
-    return !category || category === '全部' ? this.messages :
-      this.messages.filter((message: MpMessageItem): boolean => message.category.includes(category));
+    return this.messages.filter((message: MpMessageItem): boolean => {
+      // 旧服务把站点认证结果归入“手动处理”，不能按整类过滤其他需要用户处理的异常。
+      const siteAuth = (message.title === 'MoviePilot用户认证' || message.title === 'MoviePilot用户认证成功') &&
+        message.text.includes('站点');
+      if (!this.resourceSearchEnable && (siteAuth || message.category.includes('站点') || message.category.includes('下载'))) {
+        return false;
+      }
+      if (!this.appAgentEnabled && message.category === '智能体') { return false; }
+      return !category || category === '全部' || message.category.includes(category);
+    });
   }
 
   /** 后端页长决定后续游标，分类和去重只影响展示。 */
@@ -670,13 +679,12 @@ export struct HarmonyDashboardPage {
     );
   }
 
-  private monthlyBadgeText(delta: number | undefined, fallback: string): string {
-    if (delta !== undefined && delta > 0) {
-      return `本月 +${this.formatCount(delta)}`;
-    }
-    return fallback;
+  /** 显示真实的入库月增量；零新增时不把订阅或整理状态当作统计值。 */
+  private monthlyBadgeText(delta: number | undefined): string {
+    return harmonyText(this.locale, this.getUIContext(), '本月 +%@', this.formatCount(delta));
   }
 
+  /** 给媒体库总数及月增数字分组，避免使用缩写造成读数差异。 */
   private formatCount(value: number | undefined): string {
     const num = Math.max(0, Math.round(value ?? 0));
     return num.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
@@ -758,10 +766,12 @@ export struct HarmonyDashboardPage {
               text: this.isSuperuser ? '超级管理员' : '普通成员',
               tintHex: this.accentHex
             })
-            NativeAdaptiveBadge({
-              text: this.userLevel >= 2 ? '已认证' : '未认证',
-              tintHex: this.userLevel >= 2 ? '#34C759' : '#F29B38'
-            })
+            if (this.resourceSearchEnable) {
+              NativeAdaptiveBadge({
+                text: this.userLevel >= 2 ? '已认证' : '未认证',
+                tintHex: this.userLevel >= 2 ? '#34C759' : '#F29B38'
+              })
+            }
             if (this.community.earnedCount > 0) {
               Row({ space: 4 }) {
                 SymbolGlyph($r('sys.symbol.star_circle'))
@@ -1232,7 +1242,7 @@ export struct HarmonyDashboardPage {
   renderDashboardModule(modId: string) {
     if (modId === 'media_stats') {
       Column({ space: 12 }) {
-        Text('媒体库统计').fontSize(18).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).width('100%')
+        Text(harmonyText(this.locale, this.getUIContext(), '媒体库统计')).fontSize(18).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).width('100%')
         Grid() {
           GridItem() {
             CinematicPanel({ panelPadding: 15, cornerRadius: 18 }) {
@@ -1245,8 +1255,8 @@ export struct HarmonyDashboardPage {
                   .width(30).height(30).borderRadius(10)
                   .backgroundColor(HarmonyAppearanceStore.withAlpha('#F29B38', this.isDark ? '26' : '18'))
                 }.width('100%')
-                Text('电影').fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.movieMonthly, '电影库'), tintHex: '#F29B38' })
+                Text(harmonyText(this.locale, this.getUIContext(), '电影')).fontSize(12).fontColor(mpSecondaryText(this.isDark))
+                NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.movieMonthly), tintHex: '#F29B38' })
               }.alignItems(HorizontalAlign.Start)
             }
           }
@@ -1261,8 +1271,8 @@ export struct HarmonyDashboardPage {
                   .width(30).height(30).borderRadius(10)
                   .backgroundColor(HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '26' : '18'))
                 }.width('100%')
-                Text('剧集').fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.tvMonthly, '自动追更'), tintHex: this.accentHex })
+                Text(harmonyText(this.locale, this.getUIContext(), '电视剧')).fontSize(12).fontColor(mpSecondaryText(this.isDark))
+                NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.tvMonthly), tintHex: this.accentHex })
               }.alignItems(HorizontalAlign.Start)
             }
           }
@@ -1277,8 +1287,8 @@ export struct HarmonyDashboardPage {
                   .width(30).height(30).borderRadius(10)
                   .backgroundColor(HarmonyAppearanceStore.withAlpha('#26B8A8', this.isDark ? '26' : '18'))
                 }.width('100%')
-                Text('剧集单集').fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.episodeMonthly, '已刮削'), tintHex: '#26B8A8' })
+                Text(harmonyText(this.locale, this.getUIContext(), '剧集单集')).fontSize(12).fontColor(mpSecondaryText(this.isDark))
+                NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.episodeMonthly), tintHex: '#26B8A8' })
               }.alignItems(HorizontalAlign.Start)
             }
           }
@@ -1294,12 +1304,8 @@ export struct HarmonyDashboardPage {
                     .width(30).height(30).borderRadius(10)
                     .backgroundColor(HarmonyAppearanceStore.withAlpha('#EE6896', this.isDark ? '26' : '18'))
                   }.width('100%')
-                  Text('音乐').fontSize(12).fontColor(mpSecondaryText(this.isDark))
-                  if ((this.stats.musicCount ?? 0) > 0 || (this.stats.musicMonthly ?? 0) > 0) {
-                    NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.musicMonthly, '音乐库'), tintHex: '#EE6896' })
-                  } else {
-                    Text('暂无曲目').fontSize(11).fontColor(mpSecondaryText(this.isDark)).padding({ top: 3, bottom: 3 })
-                  }
+                  Text(harmonyText(this.locale, this.getUIContext(), '音乐')).fontSize(12).fontColor(mpSecondaryText(this.isDark))
+                  NativeAdaptiveBadge({ text: this.monthlyBadgeText(this.stats.musicMonthly), tintHex: '#EE6896' })
                 }.alignItems(HorizontalAlign.Start)
               }
             }
@@ -1766,6 +1772,8 @@ const HEALTH_STATUS_FILTERS: string[] = ['全部', '异常', '正常', '未启�
  */
 @Component
 export struct HarmonyDiagnosticsPage {
+  @StorageProp(MoviePilotRepository.KEY_APP_RESOURCE_SEARCH_ENABLE) @Watch('onHealthPolicyChanged') resourceSearchEnable: boolean = true;
+  private healthGeneration: number = 0;
   @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
@@ -1822,6 +1830,7 @@ export struct HarmonyDiagnosticsPage {
   onBack: () => void = () => {};
   onOpenMedia: (item: MpMediaItem) => void = () => {};
 
+  /** 根据入口启动相应诊断，日志页额外开启轮询。 */
   aboutToAppear(): void {
     this.disposed = false;
     this.loadCurrentSection();
@@ -1830,8 +1839,11 @@ export struct HarmonyDiagnosticsPage {
     }
   }
 
+  /** 退出诊断时令旧批次的检查结果失效。 */
   aboutToDisappear(): void {
     this.disposed = true;
+    this.healthGeneration++;
+    this.isCheckingHealth = false;
     this.stopLogPolling();
   }
 
@@ -1993,7 +2005,7 @@ export struct HarmonyDiagnosticsPage {
     try {
       const res = await Promise.all([
         repo.fetchMediaSearchSources(),
-        repo.fetchFilterRuleGroups()
+        this.resourceSearchEnable ? repo.fetchFilterRuleGroups() : Promise.resolve<MpFilterRuleGroup[]>([])
       ]);
       if (this.disposed) { return; }
       this.mediaSources = res[0];
@@ -2006,8 +2018,34 @@ export struct HarmonyDiagnosticsPage {
     }
   }
 
+  /** 关闭站点能力立即移除相关行，重新开启时获取当前实例的完整清单。 */
+  private onHealthPolicyChanged(): void {
+    if (this.disposed) { return; }
+    if (this.initialSection === 'recognize') {
+      this.testModeIdx = 0;
+      this.ruleTestResult = null;
+      if (this.resourceSearchEnable) { this.loadRecognizeOptions(); }
+    }
+    if (this.initialSection !== 'check') { return; }
+    if (!this.resourceSearchEnable) {
+      this.healthModules = this.healthModules.filter((row: HarmonyHealthModuleRow) => MoviePilotRepository.allowsHealthModule(row.id));
+      this.updateHealthProgress();
+    } else {
+      this.isCheckingHealth = false;
+      this.runHealthCheck();
+    }
+  }
+
+  /** 只用当前可见的模块计算进度，避免运行中隐藏模块后跳项或超出 100%。 */
+  private updateHealthProgress(): void {
+    const count = this.healthModules.length;
+    this.healthProgress = count === 0 ? 1 : (count - this.healthCountByState('pending')) / count;
+  }
+
+  /** 固定本批清单顺序；每次发送前重新检查实例开关，任意旧批次不得回写。 */
   private async runHealthCheck(): Promise<void> {
     if (this.isCheckingHealth) { return; }
+    const generation = ++this.healthGeneration;
     this.isCheckingHealth = true;
     this.loading = true;
     this.healthProgress = 0;
@@ -2017,7 +2055,7 @@ export struct HarmonyDiagnosticsPage {
     const repo = MoviePilotRepository.shared();
     try {
       const list: MpSystemModuleItem[] = await repo.fetchSystemModuleList();
-      if (this.disposed) { return; }
+      if (this.disposed || generation !== this.healthGeneration) { return; }
       this.healthModules = list.map((item: MpSystemModuleItem): HarmonyHealthModuleRow => ({
         id: item.id,
         displayName: item.name,
@@ -2031,16 +2069,18 @@ export struct HarmonyDiagnosticsPage {
         this.isCheckingHealth = false;
         return;
       }
-      for (let i = 0; i < this.healthModules.length; i++) {
-        if (this.disposed) { return; }
-        const targetId = this.healthModules[i].id;
+      for (let i = 0; i < list.length; i++) {
+        if (this.disposed || generation !== this.healthGeneration) { return; }
+        const targetId = list[i].id;
+        if (!MoviePilotRepository.allowsHealthModule(targetId)) { continue; }
         this.updateHealthRow(targetId, 'pending', '', true);
         const result: MpSystemModuleTestResult = await repo.testSystemModule(targetId);
-        if (this.disposed) { return; }
+        if (this.disposed || generation !== this.healthGeneration) { return; }
         this.updateHealthRow(targetId, result.state, result.message, false);
-        this.healthProgress = (i + 1) / this.healthModules.length;
+        this.updateHealthProgress();
       }
     } catch {
+      if (this.disposed || generation !== this.healthGeneration) { return; }
       this.loading = false;
       this.notice = '无法获取系统模块清单，请确认管理员权限与服务状态';
       this.noticeIsError = true;
@@ -2048,14 +2088,18 @@ export struct HarmonyDiagnosticsPage {
     this.isCheckingHealth = false;
   }
 
+  /** 对当前仍允许的模块单独重测，不接受已切换批次的结果。 */
   private async retestSingleModule(moduleId: string): Promise<void> {
-    if (this.isCheckingHealth) { return; }
+    if (this.isCheckingHealth || !MoviePilotRepository.allowsHealthModule(moduleId)) { return; }
+    const generation = this.healthGeneration;
     this.updateHealthRow(moduleId, 'pending', '', true);
     const result = await MoviePilotRepository.shared().testSystemModule(moduleId);
-    if (this.disposed) { return; }
+    if (this.disposed || generation !== this.healthGeneration) { return; }
     this.updateHealthRow(moduleId, result.state, result.message, false);
+    this.updateHealthProgress();
   }
 
+  /** 仅更新列表中仍存在的行，移除的模块不会被迟到的检测结果重新插入。 */
   private updateHealthRow(moduleId: string, state: string, errorMessage: string, isTesting: boolean): void {
     this.healthModules = this.healthModules.map((row: HarmonyHealthModuleRow): HarmonyHealthModuleRow => {
       if (row.id !== moduleId) { return row; }
@@ -2069,6 +2113,7 @@ export struct HarmonyDiagnosticsPage {
     });
   }
 
+  /** 统计当前清单中命中指定检测状态的模块数量。 */
   private healthCountByState(state: string): number {
     let count = 0;
     for (let i = 0; i < this.healthModules.length; i++) {
@@ -2077,6 +2122,7 @@ export struct HarmonyDiagnosticsPage {
     return count;
   }
 
+  /** 按当前选中的状态筛选已通过实例策略过滤的模块。 */
   private filteredHealthModules(): HarmonyHealthModuleRow[] {
     if (this.healthFilterIdx === 1) {
       return this.healthModules.filter((r: HarmonyHealthModuleRow) => r.state === 'failed');
@@ -2697,21 +2743,22 @@ export struct HarmonyDiagnosticsPage {
     Scroll() {
       Column() {
         Column({ space: 14 }) {
-          HarmonyPillTabBar({
-            tabs: ['名称识别', '过滤规则测试'],
-            selectedIndex: this.testModeIdx,
-            scrollable: false,
-            onSelect: (idx: number) => {
-              this.testModeIdx = idx;
-              this.testErrorMessage = '';
-            }
-          })
-
+          if (this.resourceSearchEnable) {
+            HarmonyPillTabBar({
+              tabs: ['名称识别', '过滤规则测试'],
+              selectedIndex: this.testModeIdx,
+              scrollable: false,
+              onSelect: (idx: number) => {
+                this.testModeIdx = idx;
+                this.testErrorMessage = '';
+              }
+            })
+          }
           HarmonyFormSectionHeader({ title: '输入待测信息' })
           CinematicPanel({ panelPadding: 0, cornerRadius: 20 }) {
             Column() {
               HarmonyFormInputRow({
-                label: '标题 / 种子名',
+                label: this.resourceSearchEnable ? '标题 / 种子名' : '标题 / 文件名',
                 value: this.recTitle,
                 placeholder: '如 Dune.Part.Two.2024.2160p',
                 onChange: (v: string) => { this.recTitle = v; }

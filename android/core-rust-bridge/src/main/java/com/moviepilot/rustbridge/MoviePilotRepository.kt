@@ -120,6 +120,9 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     private val _watchStateChanges = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
     /** 手动标记获服务器确认后通知媒体页面重新读取状态。 */
     val watchStateChanges = _watchStateChanges.asSharedFlow()
+    private val _favoriteChanges = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
+    /** 收藏状态变更获服务器确认后通知发现页与详情页同步刷新。 */
+    val favoriteChanges = _favoriteChanges.asSharedFlow()
     val playbackRouteResolver = PlaybackRouteResolver(appContext)
     val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
 
@@ -268,6 +271,10 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     private val _savedServers = MutableStateFlow(secretStore.loadServers())
     val savedServers: StateFlow<List<SavedServerEntry>> = _savedServers.asStateFlow()
 
+    private val _liteEdition = MutableStateFlow(false)
+    /** 当前实例是否明确声明 Lite，旧服务沿用完整入口。 */
+    val liteEdition: StateFlow<Boolean> = _liteEdition.asStateFlow()
+
     private val _musicEnabled = MutableStateFlow(true)
     /** 实例音乐全局开关；切服及登出时重置为兼容默认开启。 */
     val musicEnabled: StateFlow<Boolean> = _musicEnabled.asStateFlow()
@@ -275,6 +282,10 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     private val _resourceSearchEnabled = MutableStateFlow(true)
     /** 后端 `/api/v1/system/global/user` 下发的 `APP_RESOURCE_SEARCH_ENABLE` 状态（默认开启，登出或切服重置为 true）。 */
     val resourceSearchEnabled: StateFlow<Boolean> = _resourceSearchEnabled.asStateFlow()
+
+    private val _appAgentEnabled = MutableStateFlow(true)
+    /** APP 助手策略独立于服务端 AI 总开关，管理员入口也必须遵循。 */
+    val appAgentEnabled: StateFlow<Boolean> = _appAgentEnabled.asStateFlow()
 
     private val siteIconCache = ConcurrentHashMap<Int, String>()
     private val mediaLogoCache = ConcurrentHashMap<String, String>()
@@ -324,6 +335,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         multiRatingsCache.clear()
         resourceRawCache.clear()
         _resourceSearchEnabled.value = true
+        _liteEdition.value = false
+        _appAgentEnabled.value = true
         _musicEnabled.value = true
     }
 
@@ -675,6 +688,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         synchronized(sessionLock) {
             NativeWidgetSessionStore.clearPrivateData(appContext)
             _resourceSearchEnabled.value = true
+            _liteEdition.value = false
+            _appAgentEnabled.value = true
             _musicEnabled.value = true
             setSession(SessionState.Unconnected)
         }
@@ -1179,6 +1194,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         clearSessionCaches()
         resourceCookiePrimed = false
         _resourceSearchEnabled.value = true
+        _liteEdition.value = false
+        _appAgentEnabled.value = true
         _musicEnabled.value = true
         globalImageConfig = secretStore.loadGlobalImageConfig(serverUrl) ?: GlobalImageConfigSnapshot()
         setSession(SessionState.Authenticated(serverUrl, token, identity, permissions), invalidatesLoginAttempt = false)
@@ -2549,6 +2566,87 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             }
         }
         return result.distinctBy { "${it.serverName ?: it.source}:${it.serverItemId ?: it.resolvedId}" }
+    }
+
+    /** 拉取当前用户收藏的媒体库条目列表（`GET /api/v1/mediaserver/favorites`），含实时剧集未看集数。 */
+    suspend fun fetchMediaServerFavorites(count: Int = 20, page: Int = 1): List<MediaCardItem> {
+        val resp = authedRequest(
+            listOf("mediaserver", "favorites"),
+            query = listOf("count" to count.toString(), "page" to page.toString()),
+        ).getOrNull() ?: return emptyList()
+        if (resp.status !in 200..299) return emptyList()
+        val arr = extractArray(resp.body)
+        val result = mutableListOf<MediaCardItem>()
+        arr.forEach { el ->
+            val obj = el.asObj() ?: return@forEach
+            val title = obj.str("title") ?: return@forEach
+            val itemId = obj.str("item_id") ?: obj.str("id")
+            val serverName = obj.str("server").orEmpty()
+            val serverType = obj.str("server_type").orEmpty()
+            val useCookies = obj.bool("use_cookies") == true
+            result += MediaCardItem(
+                title = title,
+                year = obj.str("year") ?: obj.str("subtitle")?.take(4) ?: "",
+                type = canonicalMediaType(obj.str("type")),
+                overview = obj.str("subtitle") ?: "",
+                posterPath = resolveImageUrl(obj.str("image"), maxWidth = 450, useCookies = useCookies),
+                backdropPath = resolveImageUrl(obj.str("image"), maxWidth = 900, useCookies = useCookies),
+                mediaId = itemId,
+                serverItemId = itemId,
+                serverName = serverName,
+                serverType = serverType,
+                source = serverName,
+                inLibrary = true,
+                serverItemType = obj.str("item_type") ?: obj.str("type"),
+                played = obj.bool("played"),
+                unplayedCount = obj.int("unplayed_count")?.takeIf { it >= 0 },
+                rawJson = obj.toString(),
+            )
+        }
+        return result.distinctBy { "${it.serverName ?: it.source}:${it.serverItemId ?: it.resolvedId}" }
+    }
+
+    /** 设置当前用户对指定媒体服务器条目的收藏状态（`POST /api/v1/mediaserver/favorite`）。 */
+    suspend fun setMediaServerFavorite(
+        server: String,
+        itemId: String,
+        favorite: Boolean,
+        title: String? = null,
+        serverType: String? = null,
+        itemType: String? = null,
+        mediaType: String? = null,
+        year: String? = null,
+        link: String? = null,
+        useCookies: Boolean? = null,
+    ): Result<Boolean> {
+        val auth = _session.value as? SessionState.Authenticated
+            ?: return Result.failure(IllegalStateException("未登录"))
+        val payload = buildJsonObject {
+            put("server", server)
+            put("item_id", itemId)
+            put("favorite", favorite)
+            title?.takeIf { it.isNotBlank() }?.let { put("title", it) }
+            serverType?.takeIf { it.isNotBlank() }?.let { put("server_type", it) }
+            itemType?.takeIf { it.isNotBlank() }?.let { put("item_type", it) }
+            mediaType?.takeIf { it.isNotBlank() }?.let { put("media_type", it) }
+            year?.takeIf { it.isNotBlank() }?.let { put("year", it) }
+            link?.takeIf { it.isNotBlank() }?.let { put("link", it) }
+            useCookies?.let { put("use_cookies", it) }
+        }
+        val response = authedRequest(
+            listOf("mediaserver", "favorite"),
+            method = "POST",
+            body = payload.toString(),
+            expectedSession = auth,
+        ).getOrElse { return Result.failure(it) }
+        if (_session.value != auth) return Result.failure(IllegalStateException("请求所属会话已切换"))
+        val receipt = runCatching { json.parseToJsonElement(response.body).asObj() }.getOrNull()
+        val confirmed = receipt?.strictBoolean("data")
+        if (response.status !in 200..299 || receipt?.strictBoolean("success") != true || confirmed == null) {
+            return Result.failure(IllegalStateException(parseApiErrorDetail(response.body) ?: "收藏操作失败"))
+        }
+        _favoriteChanges.tryEmit(server to itemId)
+        return Result.success(confirmed)
     }
 
     /** 统一读取媒体列表并转换为卡片模型。 */
@@ -4859,7 +4957,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         }.getOrDefault(false)
     }
 
-    /** 拉取已启用模块并合并目录类型元数据；主列表失败时向调用方报告，避免误显示为空列表。 */
+    /** 拉取已启用模块并合并目录元数据，按资源策略过滤站点及下载器模块；主列表失败时报告错误。 */
     suspend fun fetchSystemModules(): List<SystemModuleStatusDto> = coroutineScope {
         val listDef = async { authedRequest(listOf("system", "modulelist")).getOrThrow() }
         val catalogDef = async {
@@ -4894,7 +4992,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 moduleType = obj.str("type") ?: obj.str("module_type") ?: catType,
                 subType = obj.str("subtype") ?: obj.str("module_subtype") ?: obj.str("sub_type") ?: catSub,
             )
-        }
+        }.filter { resourceSearchEnabled.value || !isResourceHealthModule(it.id, it.moduleType) }
     }
 
     /** 对单个系统模块执行真实连通/健康自检（`GET /api/v1/system/moduletest/{id}`）。 */
@@ -5613,7 +5711,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         }
         if (!canManageSites(owner)) return false to "当前会话不可编辑站点"
         val response = authedRequest(listOf("site"), method = if (create) "POST" else "PUT",
-            body = editor.payload(draft).toString(), trailingSlash = true, expectedSettingsOwner = owner).getOrNull()
+            body = editor.payload(draft, liteEdition.value).toString(), trailingSlash = true, expectedSettingsOwner = owner).getOrNull()
         if (!canManageSites(owner) || !siteOperationSucceeded(response)) return false to "站点保存失败，请检查配置后重试"
         return true to if (create) "已新增站点" else "已保存站点配置"
     }
@@ -8617,6 +8715,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             parts = parts,
             playUrl = obj.str("play_url")?.takeIf { it.isNotBlank() },
             canPlay = obj.bool("can_play") ?: false,
+            favorite = obj.strictBoolean("favorite"),
         )
 
         if (!enrichMetadata) return detail
@@ -9988,15 +10087,17 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         val resp = authedRequest(listOf("system", "global", "user"), expectedSession = startingAuth, cancellable = true).getOrNull() ?: return null
         if (resp.status !in 200..299) return null
         val obj = extractObject(resp.body)
+        val lite = obj?.str("APP_EDITION") == "lite"
         val policy = if (obj == null) {
             AgentGlobalPolicyDto()
         } else {
             AgentGlobalPolicyDto(
-                enabled = obj.bool("AI_AGENT_ENABLE") == true,
+                enabled = !lite && obj.bool("AI_AGENT_ENABLE") == true,
                 hideEntry = obj.bool("AI_AGENT_HIDE_ENTRY") == true,
                 defaultPetId = obj.str("AI_AGENT_PET")?.trim().orEmpty(),
                 resourceSearchEnabled = parseResourceSearchEnable(obj),
                 musicEnabled = parseDefaultEnabledFeature(obj, "MUSIC_ENABLE"),
+                appAgentEnabled = !lite && parseDefaultEnabledFeature(obj, "APP_AGENT_ENABLE"),
             )
         }
         synchronized(sessionLock) {
@@ -10009,6 +10110,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 currentAuth.token == startingAuth.token
             ) {
                 _resourceSearchEnabled.value = policy.resourceSearchEnabled
+                _liteEdition.value = lite
+                _appAgentEnabled.value = policy.appAgentEnabled
                 _musicEnabled.value = policy.musicEnabled
             }
         }

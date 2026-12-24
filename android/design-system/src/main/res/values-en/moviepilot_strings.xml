@@ -21,6 +21,7 @@
     <string name="mp_02dacf40" formatted="false">Couldn’t complete the operation. Refresh and try again.</string>
     <string name="mp_02e6ffb1" formatted="false">Hardware Preferred</string>
     <string name="mp_02f782c5" formatted="false">Enhanced lighting</string>
+    <string name="mp_036a3ac3" formatted="false">External player</string>
     <string name="mp_03c62efa" formatted="false">Embedded · %1$s</string>
     <string name="mp_0437116b" formatted="false">Delete download task and files?</string>
     <string name="mp_04758171" formatted="false">Business Notifications</string>
@@ -77,6 +78,7 @@
     <string name="mp_0f2745a5" formatted="false">Deleted “%1$s”.</string>
     <string name="mp_0f27fb22" formatted="false">Filter by download client</string>
     <string name="mp_0fa15e0a" formatted="false">Couldn’t load the task’s current settings. Try again.</string>
+    <string name="mp_0fc87e83" formatted="false">Removed from favorites</string>
     <string name="mp_0fecb1ba" formatted="false">Resume listening</string>
     <string name="mp_0fee3e35" formatted="false">Tracking &amp; Community</string>
     <string name="mp_0ffae83f" formatted="false">%1$s · Blu-ray disc</string>
@@ -99,6 +101,7 @@
     <string name="mp_122c3f28" formatted="false">Save Offset to Server</string>
     <string name="mp_12de74a2" formatted="false">Disconnected</string>
     <string name="mp_12e3972d" formatted="false">Play</string>
+    <string name="mp_12f6d34e" formatted="false">Episodes</string>
     <string name="mp_130448bc" formatted="false">Pause</string>
     <string name="mp_1350781c" formatted="false">Sunlit Amber</string>
     <string name="mp_135f634f" formatted="false">Animation</string>
@@ -218,6 +221,7 @@
     <string name="mp_25ffee00" formatted="false">Settings overview</string>
     <string name="mp_2607c920" formatted="false">Plugin recommendation · %1$s</string>
     <string name="mp_264e364b" formatted="false">Scrape metadata</string>
+    <string name="mp_26acae04" formatted="false">Remove favorite</string>
     <string name="mp_26d6bbe5" formatted="false">Retry loading settings</string>
     <string name="mp_26ffe55b" formatted="false">Delete the organized file and keep the source file</string>
     <string name="mp_2705087a" formatted="false">No synopsis found.</string>
@@ -264,6 +268,7 @@
     <string name="mp_2c788eb0" formatted="false">Enter a finite number.</string>
     <string name="mp_2c7abf02" formatted="false">Submitted to server</string>
     <string name="mp_2ca6432c" formatted="false">Poster available</string>
+    <string name="mp_2d2cdabf" formatted="false">Added to favorites</string>
     <string name="mp_2d526151" formatted="false">Download incomplete</string>
     <string name="mp_2d935ae8" formatted="false">The font file or library exceeds its size limit.</string>
     <string name="mp_2e151582" formatted="false">Loading poster</string>
@@ -765,6 +770,7 @@
     <string name="mp_89e77dae" formatted="false">Now playing</string>
     <string name="mp_8a0c8397" formatted="false">Move Up</string>
     <string name="mp_8a391350" formatted="false">Standard layering</string>
+    <string name="mp_8a3f8302" formatted="false">+%1$s this month</string>
     <string name="mp_8a895958" formatted="false">Try another search or pull to refresh.</string>
     <string name="mp_8ac75bab" formatted="false">Stretch</string>
     <string name="mp_8ade4163" formatted="false">Local cache cleared</string>
@@ -802,6 +808,7 @@
     <string name="mp_935cd54e" formatted="false">Delete file</string>
     <string name="mp_936694b4" formatted="false">More playback options</string>
     <string name="mp_93a127ce" formatted="false">Background notifications are off. Tap to open system settings.</string>
+    <string name="mp_93a41f50" formatted="false">My favorites</string>
     <string name="mp_93bbc0cb" formatted="false">This account requires a verification method that is not yet available here.</string>
     <string name="mp_93e4284e" formatted="false">Open in External Player</string>
     <string name="mp_940c8865" formatted="false">Interval</string>
@@ -887,6 +894,7 @@
     <string name="mp_a5ffdc95" formatted="false">Canceled</string>
     <string name="mp_a61b00ed" formatted="false">Update pending</string>
     <string name="mp_a6317c2a" formatted="false">Test notification submitted. Check the notification center.</string>
+    <string name="mp_a661761b" formatted="false">Play all</string>
     <string name="mp_a690898d" formatted="false">This signature uses Home Screen notifications</string>
     <string name="mp_a6df3858" formatted="false">Check for updates</string>
     <string name="mp_a6e4cf57" formatted="false">Show, hide, and reorder built-in and plugin modules</string>
@@ -1080,6 +1088,7 @@
     <string name="mp_c303690c" formatted="false">Remove server %1$s</string>
     <string name="mp_c3206229" formatted="false">Enter destination directory</string>
     <string name="mp_c352e4df" formatted="false">All items</string>
+    <string name="mp_c35bc41a" formatted="false">Follow album</string>
     <string name="mp_c366be11" formatted="false">Check server version and updates</string>
     <string name="mp_c4575785" formatted="false">Retry failed changes</string>
     <string name="mp_c46b84fe" formatted="false">Progress Only</string>
@@ -1092,6 +1101,7 @@
     <string name="mp_c55d54fe" formatted="false">Scrolling</string>
     <string name="mp_c5ca3950" formatted="false">Torrents</string>
     <string name="mp_c6215495" formatted="false">Unbind &amp; Restore Auto-Match</string>
+    <string name="mp_c6460d4e" formatted="false">Failed to update favorite</string>
     <string name="mp_c65efbc1" formatted="false">Comma or newline separated</string>
     <string name="mp_c668c7a2" formatted="false">Year</string>
     <string name="mp_c6750b4c" formatted="false">Changes apply when you tap Save.</string>
@@ -1161,6 +1171,7 @@
     <string name="mp_cloudflare_access_oauth_e04d0fbf" formatted="false">Complete OAuth first if this server uses Cloudflare Access.</string>
     <string name="mp_d013d4bd" formatted="false">Registration is unavailable. Check the OS version, app signing and domain association.</string>
     <string name="mp_d04f51a0" formatted="false">No matches. You can add the entered value.</string>
+    <string name="mp_d07cee78" formatted="false">Favorite</string>
     <string name="mp_d0a726da" formatted="false">Notifications and Personalization</string>
     <string name="mp_d0d89915" formatted="false">Force Software</string>
     <string name="mp_d0ff6b41" formatted="false">Loading icon</string>
@@ -1196,6 +1207,7 @@
     <string name="mp_d59f45e8" formatted="false">Module health &amp; status</string>
     <string name="mp_d5bb6069" formatted="false">Waiting for the connection and page resources to finish loading.</string>
     <string name="mp_d5d8edd1" formatted="false">Language</string>
+    <string name="mp_d60537c0" formatted="false">Following</string>
     <string name="mp_d62baf64" formatted="false">Update ready to install</string>
     <string name="mp_d635ce0d" formatted="false">A new folder will be created in %1$s.</string>
     <string name="mp_d67ab5bc" formatted="false">Delete the original download and keep the library file</string>
@@ -1255,6 +1267,7 @@
     <string name="mp_d_b9a40087" formatted="false">%1$d%% watched</string>
     <string name="mp_d_c7fdff6e" formatted="false">%1$d titles</string>
     <string name="mp_d_ca2bd1f4" formatted="false">● %1$d active</string>
+    <string name="mp_d_d5564e2f" formatted="false">%1$d tracks</string>
     <string name="mp_d_d6077599" formatted="false">Delete (%1$d)</string>
     <string name="mp_d_d_2de37994" formatted="false">Submitted (%1$d), failed (%2$d)</string>
     <string name="mp_d_d_2eb69fde" formatted="false">%1$d/%2$d unlocked</string>

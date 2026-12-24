@@ -634,6 +634,7 @@ struct NativeDiscoverPage: View {
       case .doubanShowing: railsByID["doubanShowing"] != nil
       case .doubanTop250: railsByID["doubanTop250"] != nil
       case .latest: railsByID["latest"] != nil
+      case .favorites: railsByID["favorites"] != nil
       case .mediaLibrary: hasLibrary && !content.providers.isEmpty
       case .categories: !content.categories.isEmpty
       default: railsByID[module.rawValue] != nil
@@ -657,6 +658,8 @@ struct NativeDiscoverPage: View {
         if let rail = railsByID["doubanTop250"] { posterRail(rail) }
       case .latest:
         if let rail = railsByID["latest"] { posterRail(rail) }
+      case .favorites:
+        if let rail = railsByID["favorites"] { posterRail(rail) }
       case .mediaLibrary:
         mediaLibrarySection
       case .categories:
@@ -668,7 +671,7 @@ struct NativeDiscoverPage: View {
     let knownRailIDs: Set<String> = Set(
       [
         "movies", "television", "trending", "doubanMusic", "doubanShowing", "doubanTop250",
-        "latest",
+        "latest", "favorites",
       ] + activeModules.map(\.rawValue)
     )
     let extraRails = populatedRails.filter { !knownRailIDs.contains($0.id) }
@@ -1100,7 +1103,8 @@ struct NativeDiscoverPage: View {
                   onOpenMedia(item.id, zoomSourceID)
                 } label: {
                   railCard(
-                    item, style: rail.style, showExistsBadge: rail.id != "latest",
+                    item, style: rail.style,
+                    showExistsBadge: rail.id != "latest" && rail.id != "favorites",
                     zoomSourceID: zoomSourceID)
                 }
                 .buttonStyle(.plain)
@@ -1127,7 +1131,9 @@ struct NativeDiscoverPage: View {
                   }
                 }
               } else {
-                railCard(item, style: rail.style, showExistsBadge: rail.id != "latest")
+                railCard(
+                  item, style: rail.style,
+                  showExistsBadge: rail.id != "latest" && rail.id != "favorites")
               }
             }
             .accessibilityElement(children: .combine)
@@ -1285,29 +1291,9 @@ struct NativeDiscoverPage: View {
   /// 最新入库独立展示未看集数或明确看完状态，普通推荐仍使用原有库存角标。
   @ViewBuilder
   private func latestWatchBadge(_ item: NativeDiscoverMedia) -> some View {
-    if let state = item.watchState,
-      state.accessibilityLabel != nil
-    {
-      Group {
-        if let count = state.unplayedEpisodeCount, count > 0 {
-          Text(String(count)).font(.system(size: 11, weight: .bold)).monospacedDigit()
-        } else {
-          Image(systemName: "checkmark").font(.system(size: 11, weight: .bold))
-        }
-      }
-      .foregroundStyle(Color(red: 0.46, green: 0.90, blue: 0.64))
-      .padding(.horizontal, 5)
-      .frame(minWidth: 21, minHeight: 21)
-      .background(.black.opacity(0.68), in: Capsule())
-      .overlay {
-        Capsule()
-          .strokeBorder(
-            Color(red: 0.46, green: 0.90, blue: 0.64).opacity(0.45),
-            lineWidth: 0.8
-          )
-      }
-      .padding(6)
-      .accessibilityHidden(true)
+    if let state = item.watchState {
+      NativeMediaWatchStateBadge(state: state)
+        .padding(6)
     }
   }
 
@@ -1651,6 +1637,9 @@ struct NativeDiscoverRailGrid<Destination: View>: View {
                 }
               }
               .accessibilityIdentifier("native-discover-grid-poster-\(item.id)")
+              .accessibilityValue(
+                item.watchState?.accessibilityLabel(language: currentLanguage) ?? ""
+              )
               .onAppear { requestNextPageIfNeeded(afterShowing: index) }
             }
           }
@@ -1696,8 +1685,15 @@ struct NativeDiscoverRailGrid<Destination: View>: View {
           title: item.title,
           year: item.year,
           type: item.identity?.type,
-          enabled: rail.id != "latest" && rail.style != .square
+          enabled: rail.id != "latest" && rail.id != "favorites" && rail.style != .square
+            && item.watchState?.accessibilityLabel == nil
         )
+        .overlay(alignment: .topTrailing) {
+          if let state = item.watchState {
+            NativeMediaWatchStateBadge(state: state)
+              .padding(6)
+          }
+        }
         .nativeMediaZoomSource(id: zoomSourceID, in: detailZoomNamespace, cornerRadius: 13)
       Text(item.title).font(.footnote.weight(.medium)).lineLimit(2)
       if let year = item.year { Text(year).font(.caption).foregroundStyle(.secondary) }

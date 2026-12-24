@@ -903,10 +903,22 @@ data class AgentGlobalPolicyDto(
     val resourceSearchEnabled: Boolean = true,
     /** 音乐全局开关，旧后端缺省时保持开启。 */
     val musicEnabled: Boolean = true,
+    /** APP 助手总开关，旧后端未返回时保持开启。 */
+    val appAgentEnabled: Boolean = true,
 ) {
     /** 仅当后端启用了 Agent 且未隐藏全局悬浮入口时，才允许展示悬浮智能助手与形象开关。 */
-    val canShowFloatingAssistant: Boolean get() = enabled && !hideEntry
+    val canShowFloatingAssistant: Boolean get() = appAgentEnabled && enabled && !hideEntry
+
+    /** APP 关闭助手时管理员也不能配置；开启时保留既有管理权限规则。 */
+    fun canShowAssistantSettings(isAdmin: Boolean): Boolean =
+        appAgentEnabled && (isAdmin || canShowFloatingAssistant)
 }
+
+/** 按稳定模块标识和目录类型识别站点及下载器检查，避免依赖本地化名称。 */
+fun isResourceHealthModule(moduleId: String, moduleType: String = ""): Boolean =
+    moduleId.trim().lowercase() in setOf("indexermodule", "subtitlemodule", "indexer", "subtitle",
+        "qbittorrentmodule", "transmissionmodule", "rtorrentmodule") ||
+        moduleType.trim().lowercase() in setOf("indexer", "site", "downloader")
 
 /** 用户保存在 `user/config/AgentPet` 中的形象选择。 */
 sealed interface AgentPetSelection {
@@ -2138,6 +2150,7 @@ data class MediaServerItemDetailDto(
     val parts: List<MediaServerPartDto> = emptyList(),
     val playUrl: String? = null,
     val canPlay: Boolean = false,
+    val favorite: Boolean? = null,
 )
 
 /** 插件动态注册的推荐榜单数据源（对应 `GET /api/v1/recommend/source`）。 */
@@ -2158,6 +2171,7 @@ data class DiscoverSessionSnapshot(
     val top250: List<MediaCardItem> = emptyList(),
     val continueWatching: List<ContinueWatchingItem> = emptyList(),
     val latestItems: List<MediaCardItem> = emptyList(),
+    val favoriteItems: List<MediaCardItem> = emptyList(),
     val libraries: List<MediaServerLibraryDto> = emptyList(),
     val heroLogos: Map<String, String> = emptyMap(),
     val heroRatings: Map<String, List<MediaRatingBadgeDto>> = emptyList<Pair<String, List<MediaRatingBadgeDto>>>().toMap(),

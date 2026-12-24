@@ -245,6 +245,26 @@ struct NativeV2MainShell: View {
       _ in
       dashboardScheduleCoordinator.setActive(false)
     }
+    .onChange(of: policyStore.isAppAgentEnabled) { enabled in
+      if !enabled {
+        morePath.removeAll { $0 == .assistantSettings || $0 == .agent }
+        minePath.removeAll { $0 == .assistantSettings || $0 == .agent }
+        subscriptionsPath.removeAll { $0 == .assistantSettings || $0 == .agent }
+        discoverPath.removeAll {
+          if case .workspace(let destination) = $0 {
+            return destination == .assistantSettings || destination == .agent
+          }
+          return false
+        }
+        if case .sidebarWorkspace(let destination) = selectedTab,
+          destination == .assistantSettings || destination == .agent
+        {
+          selectedTab = .mine
+        }
+        showsAgentSheet = false
+        showsPetPickerSheet = false
+      }
+    }
     .onChange(of: policyStore.isResourceSearchEnabled) { enabled in
       if !enabled {
         purgeResourceSearchGatedRoutes()
@@ -441,6 +461,10 @@ struct NativeV2MainShell: View {
       Task { await loadDiscovery(forceRefresh: true) }
     }
     .onReceive(NotificationCenter.default.publisher(for: .moviePilotWatchStateDidChange)) { _ in
+      guard canDiscover else { return }
+      Task { await loadDiscovery(forceRefresh: true) }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: .moviePilotFavoritesDidChange)) { _ in
       guard canDiscover else { return }
       Task { await loadDiscovery(forceRefresh: true) }
     }
@@ -1537,7 +1561,9 @@ struct NativeV2MainShell: View {
     case .messages:
       NativeMessagesPage(session: session)
     case .agent:
-      NativeAgentChatPage(session: session)
+      if policyStore.isAppAgentEnabled {
+        NativeAgentChatPage(session: session)
+      }
     case .files:
       NativeFileManagerPage(session: session, currentLanguage: currentLanguage)
     case .filesTarget(let storage, let path):
@@ -1552,6 +1578,7 @@ struct NativeV2MainShell: View {
         snapshot: snapshot,
         currentLanguage: currentLanguage,
         onNavigate: { next in
+          guard policyStore.isAppAgentEnabled || next != .assistantSettings else { return }
           guard policyStore.isMusicEnabled || !Self.isMusicDestination(next) else { return }
           guard policyStore.isResourceSearchEnabled || !Self.isResourceSearchGated(next) else {
             return
@@ -1592,12 +1619,15 @@ struct NativeV2MainShell: View {
     case .playbackSettings:
       NativePlaybackPreferencesPage(session: session)
     case .assistantSettings:
-      NativeAssistantSettingsPage(session: session)
+      if policyStore.isAppAgentEnabled {
+        NativeAssistantSettingsPage(session: session)
+      }
     }
   }
 
   /// 在「更多 → 设置中心」导航栈下打开专项设置子页面。
   private func openSettingsDestination(_ destination: NativeWorkspaceDestination) {
+    guard policyStore.isAppAgentEnabled || destination != .assistantSettings else { return }
     selectedTab = .more
     morePath = [.settingsHub, destination]
   }
@@ -2329,8 +2359,12 @@ struct NativeV2MainShell: View {
 
     var continueWatching: [NativeDiscoverProgress] = []
     var latestItems: [NativeDiscoverMedia] = []
+    var favoriteItems: [NativeDiscoverMedia] = []
     var providers: [NativeDiscoverProvider] = []
     var nextMediaServerItems: [String: MediaServerNavigationTarget] = [:]
+    async let favoritesTask: [NativeMediaServerPlayItem]? =
+      enabledSet.contains(.favorites)
+      ? (try? requestMediaServerFavorites(count: 20, page: 1)) : nil
     if let server = clients?.first?.name, !server.isEmpty {
       latestServerName = server
       async let playingTask = try? requestMediaServerPlaying(server: server)
@@ -2372,10 +2406,25 @@ struct NativeV2MainShell: View {
       latestServerName = nil
     }
 
-    let (doubanMusic, doubanShowing, doubanTop, loadedPluginRails) = await (
-      doubanMusicTask, doubanShowingTask, doubanTopTask, pluginRailsTask
+    let (doubanMusic, doubanShowing, doubanTop, loadedPluginRails, favoriteRows) = await (
+      doubanMusicTask, doubanShowingTask, doubanTopTask, pluginRailsTask, favoritesTask
     )
     guard !Task.isCancelled, discoveryGeneration == generation else { return }
+
+    favoriteItems = (favoriteRows ?? []).compactMap {
+      projectLatestItem($0, server: $0.server ?? latestServerName ?? "", idPrefix: "favorite")
+    }
+    for media in favoriteItems {
+      if let itemID = media.mediaServerItemID, !itemID.isEmpty {
+        nextMediaServerItems[media.id] = .detail(
+          server: media.mediaServerName ?? latestServerName ?? "",
+          itemID: itemID,
+          fallbackTitle: media.title,
+          fallbackItemType: media.mediaServerItemType,
+          fallbackPoster: media.posterReference
+        )
+      }
+    }
 
     var rails: [NativeDiscoverRail] = []
     var identities: [String: NativeMediaIdentity] = [:]
@@ -2436,6 +2485,12 @@ struct NativeV2MainShell: View {
       rails.append(
         NativeDiscoverRail(
           id: "latest", title: "最新入库", items: latestItems, hasMore: latestItems.count >= 20))
+    }
+    if !favoriteItems.isEmpty {
+      rails.append(
+        NativeDiscoverRail(
+          id: "favorites", title: "我的收藏", items: favoriteItems,
+          hasMore: favoriteItems.count >= 20))
     }
     for entry in loadedPluginRails where !entry.rail.items.isEmpty {
       rails.append(entry.rail)
@@ -2854,6 +2909,20 @@ struct NativeV2MainShell: View {
     ).value
   }
 
+  /// 读取当前用户收藏的媒体库条目列表（`GET /api/v1/mediaserver/favorites`）。
+  private func requestMediaServerFavorites(
+    count: Int = 20, page: Int = 1
+  ) async throws -> [NativeMediaServerPlayItem] {
+    let query = [
+      URLQueryItem(name: "count", value: String(count)),
+      URLQueryItem(name: "page", value: String(page)),
+    ]
+    let endpoint = try APIEndpoint(path: ["mediaserver", "favorites"], query: query)
+    return try await session.request(
+      endpoint, as: [NativeMediaServerPlayItem].self, requiring: .init(category: .discovery)
+    ).value
+  }
+
   /// 读取服务端同步范围内的媒体库，供发现页展示库名、数量与封面。
   private func requestMediaServerLibraries(server: String) async throws
     -> [NativeMediaServerLibrary]
@@ -3015,6 +3084,24 @@ struct NativeV2MainShell: View {
       let projected = rows.compactMap { projectLatestItem($0, server: server) }
       return (projected, rows.count >= 20)
     }
+    if railID == "favorites" {
+      let rows = try await requestMediaServerFavorites(count: 20, page: page)
+      let projected = rows.compactMap {
+        projectLatestItem($0, server: $0.server ?? latestServerName ?? "", idPrefix: "favorite")
+      }
+      for media in projected {
+        if let itemID = media.mediaServerItemID, !itemID.isEmpty {
+          mediaServerItems[media.id] = .detail(
+            server: media.mediaServerName ?? latestServerName ?? "",
+            itemID: itemID,
+            fallbackTitle: media.title,
+            fallbackItemType: media.mediaServerItemType,
+            fallbackPoster: media.posterReference
+          )
+        }
+      }
+      return (projected, rows.count >= 20)
+    }
     if railID == "doubanMusic" {
       let rows = try await requestRecommendMusic("music_douban", page: page)
       var identities: [String: NativeMediaIdentity] = [:]
@@ -3085,7 +3172,9 @@ struct NativeV2MainShell: View {
   }
 
   /// 媒体服务器最新入库条目保留真实海报、年份/副标与媒体服务器条目标识，点击进入原生媒体服务器详情页。
-  private func projectLatestItem(_ item: NativeMediaServerPlayItem, server: String)
+  private func projectLatestItem(
+    _ item: NativeMediaServerPlayItem, server: String, idPrefix: String = "latest"
+  )
     -> NativeDiscoverMedia?
   {
     guard policyStore.policy.allowsMediaType(item.type), let title = item.title, !title.isEmpty
@@ -3094,7 +3183,7 @@ struct NativeV2MainShell: View {
     let identifier = rawItemID ?? title
     let resolvedServer = !server.isEmpty ? server : (item.server ?? server)
     return NativeDiscoverMedia(
-      id: "latest|\(resolvedServer)|\(identifier)",
+      id: "\(idPrefix)|\(resolvedServer)|\(identifier)",
       title: title,
       year: item.year?.value ?? item.subtitle,
       posterReference: item.image,
@@ -4559,22 +4648,58 @@ final class NativeMediaLibraryStatusStore {
 /// 媒体库已存在绿色对勾徽标（与 Web `ExistIcon.vue` 视觉语义一致）。
 @MainActor
 struct NativeMediaExistsBadge: View {
+  static let fillColor = Color(red: 0.13, green: 0.77, blue: 0.37).opacity(0.92)
+  static let borderColor = Color(red: 0.52, green: 0.94, blue: 0.67)
+  static let shadowColor = Color.black.opacity(0.32)
+
   var size: CGFloat = 20
 
   var body: some View {
     ZStack {
       Circle()
-        .fill(Color(red: 0.13, green: 0.77, blue: 0.37).opacity(0.92))
+        .fill(Self.fillColor)
         .overlay {
-          Circle().strokeBorder(Color(red: 0.52, green: 0.94, blue: 0.67), lineWidth: 1)
+          Circle().strokeBorder(Self.borderColor, lineWidth: 1)
         }
-        .shadow(color: .black.opacity(0.32), radius: 3, y: 1)
+        .shadow(color: Self.shadowColor, radius: 3, y: 1)
       Image(systemName: "checkmark")
         .font(.system(size: size * 0.52, weight: .bold))
         .foregroundStyle(.white)
     }
     .frame(width: size, height: size)
     .accessibilityLabel("媒体库已存在")
+  }
+}
+
+/// 媒体库观看状态徽标：与已入库徽标共用绿色圆底、亮绿描边、阴影和白前景，仅将对勾替换为未看集数。
+@MainActor
+struct NativeMediaWatchStateBadge: View {
+  let state: MediaServerWatchState
+  var size: CGFloat = 20
+
+  var body: some View {
+    if let count = state.unplayedEpisodeCount, count > 0 {
+      Text(String(count))
+        .font(.system(size: size * 0.55, weight: .bold))
+        .monospacedDigit()
+        .foregroundStyle(.white)
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 4.5)
+        .frame(minWidth: size, minHeight: size)
+        .background {
+          Capsule()
+            .fill(NativeMediaExistsBadge.fillColor)
+            .overlay {
+              Capsule().strokeBorder(NativeMediaExistsBadge.borderColor, lineWidth: 1)
+            }
+            .shadow(color: NativeMediaExistsBadge.shadowColor, radius: 3, y: 1)
+        }
+        .accessibilityHidden(true)
+    } else if state.showsWatchedBadge {
+      NativeMediaExistsBadge(size: size)
+        .accessibilityHidden(true)
+    }
   }
 }
 

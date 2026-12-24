@@ -88,7 +88,7 @@ interface DeleteModeOption {
 
 const HISTORY_DELETE_MODES: DeleteModeOption[] = [
   { label: '仅删除历史记录', desc: '保留源文件与媒体库整理文件', deleteSrc: false, deleteDest: false, danger: false },
-  { label: '删除历史记录及源文件', desc: '同时清理下载目录中的源文件', deleteSrc: true, deleteDest: false, danger: true },
+  { label: '删除历史记录及源文件', desc: '同时清理原目录中的源文件', deleteSrc: true, deleteDest: false, danger: true },
   { label: '删除历史记录及媒体库文件', desc: '同时移除目标媒体库已整理文件', deleteSrc: false, deleteDest: true, danger: true },
   { label: '同时删除源文件与媒体库文件', desc: '彻底删除记录、源文件与媒体库文件', deleteSrc: true, deleteDest: true, danger: true }
 ];
@@ -145,6 +145,7 @@ function recognizeMediaTypeKey(raw: string): string {
  */
 @Component
 export struct HarmonyLibraryPage {
+  @StorageProp(MoviePilotRepository.KEY_LITE_EDITION) isLite: boolean = false;
   @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_LOCALE) locale: string = 'zh-CN';
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
@@ -1946,7 +1947,8 @@ export struct HarmonyLibraryPage {
 
   /** 仅展示当前两端实例可用的整理方式。 */
   private availableTransferModes(): string[][] {
-    return TRANSFER_MODES.filter((mode: string[]) => ['link', 'softlink', 'reflink'].indexOf(mode[0]) < 0
+    return TRANSFER_MODES.filter((mode: string[]) => !this.isLite || !mode[0].startsWith('rclone_'))
+      .filter((mode: string[]) => ['link', 'softlink', 'reflink'].indexOf(mode[0]) < 0
       || storageAllowsLinks(this.storages, this.mtSrcStorage, this.mtTargetStorage));
   }
 

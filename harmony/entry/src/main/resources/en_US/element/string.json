@@ -81,6 +81,10 @@
       "value": "Enhanced lighting"
     },
     {
+      "name": "mp_036a3ac3",
+      "value": "External player"
+    },
+    {
       "name": "mp_03c62efa",
       "value": "Embedded · %s"
     },
@@ -305,6 +309,10 @@
       "value": "Couldn’t load the task’s current settings. Try again."
     },
     {
+      "name": "mp_0fc87e83",
+      "value": "Removed from favorites"
+    },
+    {
       "name": "mp_0fecb1ba",
       "value": "Resume listening"
     },
@@ -391,6 +399,10 @@
     {
       "name": "mp_12e3972d",
       "value": "Play"
+    },
+    {
+      "name": "mp_12f6d34e",
+      "value": "Episodes"
     },
     {
       "name": "mp_130448bc",
@@ -869,6 +881,10 @@
       "value": "Scrape metadata"
     },
     {
+      "name": "mp_26acae04",
+      "value": "Remove favorite"
+    },
+    {
       "name": "mp_26d6bbe5",
       "value": "Retry loading settings"
     },
@@ -1051,6 +1067,10 @@
     {
       "name": "mp_2ca6432c",
       "value": "Poster available"
+    },
+    {
+      "name": "mp_2d2cdabf",
+      "value": "Added to favorites"
     },
     {
       "name": "mp_2d526151",
@@ -3057,6 +3077,10 @@
       "value": "Standard layering"
     },
     {
+      "name": "mp_8a3f8302",
+      "value": "+%s this month"
+    },
+    {
       "name": "mp_8a895958",
       "value": "Try another search or pull to refresh."
     },
@@ -3203,6 +3227,10 @@
     {
       "name": "mp_93a127ce",
       "value": "Background notifications are off. Tap to open system settings."
+    },
+    {
+      "name": "mp_93a41f50",
+      "value": "My favorites"
     },
     {
       "name": "mp_93bbc0cb",
@@ -3543,6 +3571,10 @@
     {
       "name": "mp_a6317c2a",
       "value": "Test notification submitted. Check the notification center."
+    },
+    {
+      "name": "mp_a661761b",
+      "value": "Play all"
     },
     {
       "name": "mp_a690898d",
@@ -4317,6 +4349,10 @@
       "value": "All items"
     },
     {
+      "name": "mp_c35bc41a",
+      "value": "Follow album"
+    },
+    {
       "name": "mp_c366be11",
       "value": "Check server version and updates"
     },
@@ -4363,6 +4399,10 @@
     {
       "name": "mp_c6215495",
       "value": "Unbind & Restore Auto-Match"
+    },
+    {
+      "name": "mp_c6460d4e",
+      "value": "Failed to update favorite"
     },
     {
       "name": "mp_c65efbc1",
@@ -4641,6 +4681,10 @@
       "value": "No matches. You can add the entered value."
     },
     {
+      "name": "mp_d07cee78",
+      "value": "Favorite"
+    },
+    {
       "name": "mp_d0a726da",
       "value": "Notifications and Personalization"
     },
@@ -4779,6 +4823,10 @@
     {
       "name": "mp_d5d8edd1",
       "value": "Language"
+    },
+    {
+      "name": "mp_d60537c0",
+      "value": "Following"
     },
     {
       "name": "mp_d62baf64",
@@ -5015,6 +5063,10 @@
     {
       "name": "mp_d_ca2bd1f4",
       "value": "● %d active"
+    },
+    {
+      "name": "mp_d_d5564e2f",
+      "value": "%d tracks"
     },
     {
       "name": "mp_d_d6077599",
