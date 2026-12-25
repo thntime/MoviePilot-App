@@ -4,6 +4,7 @@ import { connection } from '@kit.NetworkKit';
 import {
   CinematicAmbientGradient,
   HarmonyBottomNavBar,
+  HarmonyBottomNavScrollTracker,
   HarmonySideNavRail,
   HarmonyAppearanceStore,
   HarmonyThemeColors,
@@ -146,6 +147,8 @@ struct Index {
   @State private userLevel: number = 1;
   @State private savedServers: SavedServerEntry[] = [];
   @State private selectedTab: HarmonyMainTab = 'discover';
+  @State private bottomNavCollapsed: boolean = false;
+  private bottomNavScrollTracker: HarmonyBottomNavScrollTracker = new HarmonyBottomNavScrollTracker();
   @State private routeStack: string[] = [];
   private tabRouteStates: Map<HarmonyMainTab, HarmonyTabRouteState> = new Map();
   @State private fileOpenRequest: string = '';
@@ -792,6 +795,21 @@ struct Index {
     return '';
   }
 
+  private resetBottomNavCollapse(): void {
+    this.bottomNavScrollTracker.reset();
+    this.bottomNavCollapsed = false;
+  }
+
+  private handleMainTabScrollOffset(offsetY: number): void {
+    if (this.isWideLayout() || this.routeStack.length > 0) {
+      return;
+    }
+    const next = this.bottomNavScrollTracker.onOffsetY(offsetY);
+    if (next !== this.bottomNavCollapsed) {
+      this.bottomNavCollapsed = next;
+    }
+  }
+
   /** 普通页面入口恢复默认文件位置，不复用上一次深链的账号路径。 */
   private pushRoute(route: string): void {
     const policyRoute = this.permissionRouteName(route);
@@ -799,6 +817,10 @@ struct Index {
     if (denied.length > 0) {
       this.showPermissionToast(denied);
       return;
+    }
+    this.bottomNavCollapsed = false;
+    if (this.bottomNavScrollTracker) {
+      this.bottomNavScrollTracker.reset();
     }
     if (route === 'files') {
       this.fileOpenRequest = JSON.stringify({ storage: 'local', path: '/', revision: ++this.fileOpenSequence });
@@ -816,6 +838,10 @@ struct Index {
   }
 
   private popRoute(): void {
+    this.bottomNavCollapsed = false;
+    if (this.bottomNavScrollTracker) {
+      this.bottomNavScrollTracker.reset();
+    }
     if (this.routeStack.length > 0) {
       if (this.routeZoomKeys.length === this.routeStack.length) {
         const poppedKey = this.routeZoomKeys[this.routeZoomKeys.length - 1];
@@ -924,6 +950,10 @@ struct Index {
         this.showPermissionToast(denied);
         return;
       }
+    }
+    this.bottomNavCollapsed = false;
+    if (this.bottomNavScrollTracker) {
+      this.bottomNavScrollTracker.reset();
     }
     if (tab === this.selectedTab) {
       this.discardCurrentTabRoutes();
@@ -1341,7 +1371,8 @@ struct Index {
               this.activeLibraryServer = srv;
               this.pushRoute('media_library');
             },
-            onPlayMedia: (req: HarmonyPlaybackRequest) => this.playMedia(req)
+            onPlayMedia: (req: HarmonyPlaybackRequest) => this.playMedia(req),
+            onNavScrollOffset: (y: number) => this.handleMainTabScrollOffset(y)
           })
         } else {
           this.permissionBlockedTabBuilder(this.permissionState.status === 'error'
@@ -1372,7 +1403,8 @@ struct Index {
             },
             onPlayStorageFile: (storage: string, filePath: string, title: string) => {
               this.playStorageFileByPath(storage, filePath, title);
-            }
+            },
+            onNavScrollOffset: (y: number) => this.handleMainTabScrollOffset(y)
           })
         } else {
           this.permissionBlockedTabBuilder(this.permissionState.status === 'error'
@@ -1389,7 +1421,8 @@ struct Index {
           userLevel: this.userLevel,
           serverUrl: this.serverUrl,
           onOpenShortcutRoute: (routeId: string) => this.pushRoute(routeId),
-          onOpenMedia: (it: MpMediaItem) => this.openMediaSmart(it)
+          onOpenMedia: (it: MpMediaItem) => this.openMediaSmart(it),
+          onNavScrollOffset: (y: number) => this.handleMainTabScrollOffset(y)
         })
       }
 
@@ -1414,7 +1447,8 @@ struct Index {
               AppStorage.setOrCreate('mp_open_settings_sheet', 'authorizations');
             }
             this.pushRoute(routeId);
-          }
+          },
+          onNavScrollOffset: (y: number) => this.handleMainTabScrollOffset(y)
         })
       }
     }
@@ -1830,12 +1864,14 @@ struct Index {
               }
               HarmonyBottomNavBar({
                 selectedTab: this.selectedTab,
+                collapsed: this.bottomNavCollapsed,
                 userInitial: this.userName.substring(0, 1).toUpperCase(),
                 userAvatar: this.safeNavAvatarUrl(),
                 canDiscover: this.canUsePermissionCategory('discovery'),
                 canSubscribe: this.canUsePermissionCategory('subscribe'),
                 canSearch: this.canUsePermissionCategory('search'),
                 onTabClick: (tab: HarmonyMainTab) => this.switchTab(tab),
+                onExpandClick: () => this.resetBottomNavCollapse(),
                 onSearchClick: () => this.pushRoute('search')
               })
             }
