@@ -123,6 +123,9 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     private val _favoriteChanges = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
     /** 收藏状态变更获服务器确认后通知发现页与详情页同步刷新。 */
     val favoriteChanges = _favoriteChanges.asSharedFlow()
+    private val _deletedMediaServerItems = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 16)
+    /** 媒体服务器条目确认删除后发射 `(server, itemId)`，供媒体库与发现页即时移除卡片。 */
+    val deletedMediaServerItems = _deletedMediaServerItems.asSharedFlow()
     val playbackRouteResolver = PlaybackRouteResolver(appContext)
     val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
 
@@ -2536,6 +2539,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                     serverType = obj.str("server_type")?.takeIf { it.isNotBlank() } ?: srvType,
                     type = obj.str("type") ?: "电视剧",
                     link = obj.str("link"),
+                    played = obj.strictBoolean("played"),
+                    favorite = obj.strictBoolean("favorite"),
                 )
             }
         }
@@ -2593,6 +2598,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                     serverItemType = obj.str("item_type") ?: obj.str("type"),
                     played = obj.bool("played"),
                     unplayedCount = obj.int("unplayed_count")?.takeIf { it >= 0 },
+                    favorite = obj.strictBoolean("favorite"),
                     rawJson = obj.toString(),
                 )
             }
@@ -2601,13 +2607,17 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     }
 
     /** 拉取当前用户收藏的媒体库条目列表（`GET /api/v1/mediaserver/favorites`），含实时剧集未看集数。 */
-    suspend fun fetchMediaServerFavorites(count: Int = 20, page: Int = 1): List<MediaCardItem> {
+    suspend fun fetchMediaServerFavorites(count: Int = 20, page: Int = 1): List<MediaCardItem> =
+        fetchFavoritePage(count, page)?.items.orEmpty()
+
+    /** 按服务端原始条数判断是否还有下一页，读取失败返回 null，便于保留旧列表并重试。 */
+    suspend fun fetchFavoritePage(count: Int = 20, page: Int = 1): ExploreSessionSnapshot? {
         val resp = authedRequest(
             listOf("mediaserver", "favorites"),
             query = listOf("count" to count.toString(), "page" to page.toString()),
-        ).getOrNull() ?: return emptyList()
-        if (resp.status !in 200..299) return emptyList()
-        val arr = extractArray(resp.body)
+        ).getOrNull() ?: return null
+        if (resp.status !in 200..299) return null
+        val arr = extractArrayOrNull(resp.body) ?: return null
         val result = mutableListOf<MediaCardItem>()
         arr.forEach { el ->
             val obj = el.asObj() ?: return@forEach
@@ -2632,10 +2642,14 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 serverItemType = obj.str("item_type") ?: obj.str("type"),
                 played = obj.bool("played"),
                 unplayedCount = obj.int("unplayed_count")?.takeIf { it >= 0 },
+                favorite = obj.strictBoolean("favorite") ?: true,
                 rawJson = obj.toString(),
             )
         }
-        return result.distinctBy { "${it.serverName ?: it.source}:${it.serverItemId ?: it.resolvedId}" }
+        return ExploreSessionSnapshot(
+            items = result.distinctBy { (it.serverName ?: it.source) to (it.serverItemId ?: it.resolvedId) },
+            page = page, hasMore = arr.size >= count,
+        )
     }
 
     /** 设置当前用户对指定媒体服务器条目的收藏状态（`POST /api/v1/mediaserver/favorite`）。 */
@@ -8571,6 +8585,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             unplayedCount = obj["unplayed_count"].asPrim()?.takeUnless { it.isString }?.intOrNull?.takeIf { it >= 0 },
             tmdbId = obj.int("tmdbid") ?: obj.int("tmdb_id") ?: obj.str("tmdb_id")?.toIntOrNull(),
             mediaId = obj.str("media_id"),
+            favorite = obj.strictBoolean("favorite"),
         )
     }
 
@@ -8594,6 +8609,30 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             return Result.failure(IllegalStateException(parseApiErrorDetail(response.body) ?: "服务器未确认修改已播放状态"))
         }
         _watchStateChanges.tryEmit(server to itemId)
+        return Result.success(Unit)
+    }
+
+    /** 同步删除媒体服务器中的指定条目（`POST /api/v1/mediaserver/delete`），服务端确认后广播移除事件。 */
+    suspend fun deleteMediaServerItem(server: String, itemId: String): Result<Unit> {
+        val auth = _session.value as? SessionState.Authenticated
+            ?: return Result.failure(IllegalStateException("未登录"))
+        val payload = buildJsonObject {
+            put("server", server)
+            put("item_id", itemId)
+        }
+        val response = authedRequest(
+            listOf("mediaserver", "delete"),
+            method = "POST",
+            body = payload.toString(),
+            expectedSession = auth,
+        ).getOrElse { return Result.failure(it) }
+        if (_session.value != auth) return Result.failure(IllegalStateException("请求所属会话已切换"))
+        val receipt = runCatching { json.parseToJsonElement(response.body).asObj() }.getOrNull()
+        if (response.status !in 200..299 || receipt?.strictBoolean("success") != true || receipt.strictBoolean("data") != true) {
+            return Result.failure(IllegalStateException(parseApiErrorDetail(response.body) ?: "删除失败"))
+        }
+        _deletedMediaServerItems.tryEmit(server to itemId)
+        _favoriteChanges.tryEmit(server to itemId)
         return Result.success(Unit)
     }
 
@@ -8980,10 +9019,11 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         obj: JsonObject,
         auth: SessionState.Authenticated,
         sameOriginUrl: String,
-        parsedStrmUrl: String?,
+        parsedStrm: ParsedStrmStream?,
         sameOriginHeaders: Map<String, String>,
         serverName: String,
     ): ResolvedPlaybackRoutes {
+        val parsedStrmUrl = parsedStrm?.url
         val candidates = mutableListOf<PlaybackRouteDto>()
         obj["playback_routes"].asArr().orEmpty().forEach { el ->
             val ro = el.asObj() ?: return@forEach
@@ -8997,6 +9037,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             }
             if (kind == "mp_proxy" && !RustCoreBridge.containsUrl(auth.serverUrl, resolvedUrl)) return@forEach
             val hdrs = buildMap<String, String> {
+                if (kind == "strm_direct" && resolvedUrl == parsedStrm?.url) putAll(parsedStrm.headers)
                 ro["headers"].asObj()?.let { ho ->
                     ho.keys.forEach { hk ->
                         val s = ho.str(hk)?.trim().orEmpty()
@@ -9017,6 +9058,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             candidates += PlaybackRouteDto(
                 kind = "strm_direct",
                 url = parsedStrmUrl,
+                headers = parsedStrm.headers,
                 priority = 10,
             )
         }
@@ -9060,8 +9102,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         return ResolvedPlaybackRoutes(
             activeUrl = activeUrl,
             activeRouteKind = if (useStrmDirect) "strm_direct" else "mp_proxy",
-            activeHeaders = if (isSame) sameOriginHeaders else emptyMap(),
-            streamHeaders = emptyMap(),
+            activeHeaders = if (isSame) sameOriginHeaders else parsedStrm?.headers.orEmpty(),
+            streamHeaders = if (useStrmDirect) parsedStrm?.headers.orEmpty() else emptyMap(),
             proxyFallbackUrl = if (useStrmDirect && activeUrl != sameOriginUrl) sameOriginUrl else null,
             fallbackRoutes = if (useStrmDirect && activeUrl != sameOriginUrl) {
                 listOf(PlaybackRouteDto(kind = "mp_proxy", url = sameOriginUrl, priority = 100, requiresSameOriginAuth = true))
@@ -9100,16 +9142,16 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         val obj = extractObject(resp.body) ?: return null
         val rawUrl = obj.str("content_url")?.takeIf { it.isNotBlank() } ?: return null
         val sameOriginUrl = resolveSameOriginUrl(auth.serverUrl, rawUrl)
-        val parsedStrmUrl = obj.str("strm_url")
+        val parsedStrm = obj.str("strm_url")
             ?.takeIf { it.isNotBlank() }
-            ?.let { RustCoreBridge.parseStrm(it)?.url }
+            ?.let { RustCoreBridge.parseStrm(it) }
         val sameOriginHeaders = buildPlaybackHeaders(sameOriginUrl)
         val resolvedServer = obj.str("server") ?: server.orEmpty()
         val resolvedRoutes = resolveManifestRoutes(
             obj = obj,
             auth = auth,
             sameOriginUrl = sameOriginUrl,
-            parsedStrmUrl = parsedStrmUrl,
+            parsedStrm = parsedStrm,
             sameOriginHeaders = sameOriginHeaders,
             serverName = resolvedServer,
         )
@@ -9134,7 +9176,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             mediaType = obj.str("media_type") ?: "video",
             title = obj.str("title").orEmpty(),
             contentUrl = resolvedRoutes.activeUrl,
-            strmUrl = parsedStrmUrl,
+            strmUrl = parsedStrm?.url ?: resolvedRoutes.candidates.firstOrNull { it.kind == "strm_direct" }?.url,
             proxyFallbackUrl = resolvedRoutes.proxyFallbackUrl,
             originUrl = auth.serverUrl,
             subtitles = subs,
@@ -9188,16 +9230,16 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         val obj = extractObject(resp.body) ?: return null
         val rawUrl = obj.str("content_url")?.takeIf { it.isNotBlank() } ?: return null
         val sameOriginUrl = resolveSameOriginUrl(auth.serverUrl, rawUrl)
-        val parsedStrmUrl = obj.str("strm_url")
+        val parsedStrm = obj.str("strm_url")
             ?.takeIf { it.isNotBlank() }
-            ?.let { RustCoreBridge.parseStrm(it)?.url }
+            ?.let { RustCoreBridge.parseStrm(it) }
         val sameOriginHeaders = buildPlaybackHeaders(sameOriginUrl)
         val resolvedServer = obj.str("server").orEmpty()
         val resolvedRoutes = resolveManifestRoutes(
             obj = obj,
             auth = auth,
             sameOriginUrl = sameOriginUrl,
-            parsedStrmUrl = parsedStrmUrl,
+            parsedStrm = parsedStrm,
             sameOriginHeaders = sameOriginHeaders,
             serverName = resolvedServer,
         )
@@ -9212,7 +9254,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             mediaType = "audio",
             title = obj.str("title") ?: title,
             contentUrl = resolvedRoutes.activeUrl,
-            strmUrl = parsedStrmUrl,
+            strmUrl = parsedStrm?.url ?: resolvedRoutes.candidates.firstOrNull { it.kind == "strm_direct" }?.url,
             proxyFallbackUrl = resolvedRoutes.proxyFallbackUrl,
             originUrl = auth.serverUrl,
             lyricsUrl = lyricsUrl,
@@ -9273,7 +9315,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         mediaType: String,
     ): String? = createStorageStreamTicket("local", path, fileName, mediaType)
 
-    /** 下载本地或云盘存储文件至应用受管缓存目录供 ExoPlayer 无缝直放（云盘或旧版后端兼容回退）。 */
+    /** 下载本地或云盘存储文件至应用受管缓存目录供 MPV 本地播放（云盘或旧版后端兼容回退）。 */
     suspend fun downloadStorageFileToCache(
         storage: String,
         path: String,
@@ -9345,6 +9387,8 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                         title = manifest.title,
                         tempFilePath = null,
                         isStrmDirect = isStrmDirect,
+                        fileName = manifest.fileName ?: fileName,
+                        strmUrl = manifest.strmUrl,
                     )
                 }
             }
@@ -9370,6 +9414,9 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             streamHeaders = spec.headers,
             tempFilePath = null,
             isStrmDirect = true,
+            activeRouteKind = "strm_direct",
+            fileName = fileName,
+            strmUrl = spec.url,
         )
     }
 
@@ -9677,12 +9724,17 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
 
     // ==================== AI 智能助手（全量对齐 iOS `/api/v1/message/agent/*`） ====================
 
+    /** 会话归属与恢复缓存使用同一登录账号，未取得资料时回退当前令牌主体。 */
+    private fun agentAccountId(snapshot: AgentConversationSessionSnapshot): String? {
+        val auth = agentConversationAuth(snapshot) ?: return null
+        return auth.identity.id.takeIf { it > 0 }?.toString()
+            ?: RustCoreBridge.decodeJwt(auth.token).subject?.toLongOrNull()?.takeIf { it > 0 }?.toString()
+    }
+
     /** 冷启动补读用户资料前，使用同一实例签发的账号 ID，保留部署子路径大小写。 */
     private fun agentSessionKey(snapshot: AgentConversationSessionSnapshot): String? {
         val auth = agentConversationAuth(snapshot) ?: return null
-        val account = auth.identity.id.takeIf { it > 0 }?.toString()
-            ?: RustCoreBridge.decodeJwt(auth.token).subject?.toLongOrNull()?.takeIf { it > 0 }?.toString()
-            ?: return null
+        val account = agentAccountId(snapshot) ?: return null
         return "last_session_id|${auth.serverUrl}|$account"
     }
 
@@ -9711,6 +9763,9 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             /** 原认证资格在同身份重登时也会失效。 */
             override fun isCurrentScope(): Boolean = isAgentConversationSessionCurrent(snapshot)
 
+            /** 收到详情后按仍有效的登录代次读取账号。 */
+            override fun accountId(): String? = agentAccountId(snapshot)
+
             /** 在认证锁内再次确认归属，离页后返回的正式会话编号也能覆盖临时编号。 */
             override fun rememberSession(sessionId: String?) {
                 synchronized(sessionLock) {
@@ -9737,8 +9792,11 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             }
 
             /** 显式为当前实例准备版本 2 快照，严格核对服务端响应确认头。 */
-            override suspend fun prepareVersion2History(sessionId: String): AgentConversationHistory {
-                val body = buildJsonObject { put("session_id", sessionId) }.toString()
+            override suspend fun prepareVersion2History(sessionId: String, continueFrom: JsonObject?): AgentConversationHistory {
+                val body = buildJsonObject {
+                    put("session_id", sessionId)
+                    continueFrom?.let { put("continue_from", it) }
+                }.toString()
                 return version2HistoryRequest(
                     snapshot, listOf("sessions", "prepare"), "POST", body, emptyList(), emptyList(),
                 )
@@ -9789,7 +9847,11 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             snapshot, path, method, body, query,
             versioned = true,
         )
-        return AgentConversationCodec.history(agentConversationData(response), requestedTurnIds)
+        val detail = AgentConversationCodec.history(agentConversationData(response), requestedTurnIds)
+        val allowed = method == "GET" && response.headers.entries.singleOrNull {
+            it.key.equals("X-MoviePilot-Agent-Continue", ignoreCase = true)
+        }?.value == "1"
+        return detail.copy(allowsChannelContinuation = allowed)
     }
 
     /** 固定认证快照创建 v1 或明确请求版本 2 的 Agent SSE 流。 */

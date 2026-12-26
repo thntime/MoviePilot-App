@@ -16,6 +16,8 @@ internal class AgentConversationHttpFailure(val status: Int) : IllegalStateExcep
 interface AgentConversationService {
     /** 判断构造时认证归属仍然有效，同身份重登也必须使旧服务失效。 */
     fun isCurrentScope(): Boolean
+    /** 仅用于判断会话归属，账号未知时不可续写明确标注归属的记录。 */
+    fun accountId(): String? = null
     /** 记录当前账号最后建立的会话，显式新建时传 null 清除。 */
     fun rememberSession(sessionId: String?)
     /** 返回经过规范 codec 严格解码的完整会话详情。 */
@@ -23,7 +25,7 @@ interface AgentConversationService {
     /** 查询历史协商能力；默认服务实现保持旧协议，避免旧服务端被误判为版本 2。 */
     suspend fun historyVersion2Supported(): Boolean = false
     /** 显式创建或接续版本 2 历史实例；未实现时拒绝使用旧请求。 */
-    suspend fun prepareVersion2History(sessionId: String): AgentConversationHistory = error("不支持版本历史")
+    suspend fun prepareVersion2History(sessionId: String, continueFrom: JsonObject? = null): AgentConversationHistory = error("不支持版本历史")
     /** 读取版本 2 历史及本次请求列出的输入回执。 */
     suspend fun version2History(sessionId: String, requestedTurnIds: List<String>): AgentConversationHistory = error("不支持版本历史")
     /** 保留完整业务回执，HTTP 成功不得替代选择事务校验。 */
@@ -46,7 +48,8 @@ data class AgentConversationPresentation(
     val backgroundStatusPending: Boolean = false,
     val unconfirmedStart: String? = null, val pendingSessions: List<String> = emptyList(),
     val pendingReceipts: Boolean = false,
-    val historyRetryAvailable: Boolean = false,
+    val historyRetryAvailable: Boolean = false, val readOnly: Boolean = false,
+    val canContinueChannel: Boolean = false,
 )
 
 /** 请求只记录归属与网络任务，不保存第二份可写消息投影。 */
@@ -117,6 +120,19 @@ class AgentConversationController(
     private var notice = ""
     private var noticeIsError = false
     private var originalChatId: JsonElement? = null
+    private var readOnly = false
+    private var channelSource: AgentConversationHistoryMetadata? = null
+
+    /** 旧详情省略归属时兼容原行为，显式无主或他人的记录只允许浏览。 */
+    private fun updateAccess(detail: AgentConversationHistory) {
+        val owner = (detail.metadata["user_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val channel = (detail.metadata["channel"] as? JsonPrimitive)?.contentOrNull
+        val external = !channel.isNullOrBlank() && channel != "WebAgent"
+        readOnly = external || ("user_id" in detail.metadata && (owner.isNullOrBlank() || owner != service.accountId()))
+        channelSource = detail.historyMetadata?.takeIf {
+            external && detail.allowsChannelContinuation && !detail.isProcessing && detail.messages.isNotEmpty()
+        }
+    }
     private val live = mutableMapOf<String, AgentConversationLiveRequest>()
     private val choices = mutableMapOf<String, Pair<AgentConversationCallbackTransaction, Job?>>()
     private val interrupted = mutableMapOf<Pair<String, String>, AgentChoiceDelivery>()
@@ -270,6 +286,50 @@ class AgentConversationController(
         }
     }
 
+    /** 只提交来源快照身份，迟到的结果不得覆盖其它会话。 */
+    fun continueChannel() {
+        val source = channelSource ?: return
+        val account = service.accountId()?.takeIf { it.isNotBlank() } ?: return
+        if (!checkScope() || !attached || loading || !readOnly || state.value.busy) return
+        val origin = sessionId
+        val expected = conversation
+        val page = presentationEpoch
+        val seed = "android-" + UUID.randomUUID()
+        val reference = buildJsonObject {
+            put("session_id", origin)
+            put("display_epoch", source.displayEpoch)
+            put("display_revision", source.displayRevision)
+        }
+        loading = true; clearNotice(); changed()
+        historyJob = scope.launch {
+            try {
+                val detail = service.prepareVersion2History(seed, reference)
+                currentCoroutineContext().ensureActive()
+                if (!accepts(expected) || !isPresentationCurrent(page) || channelSource !== source) return@launch
+                val target = detail.sessionId
+                val meta = checkNotNull(detail.historyMetadata)
+                check(target.startsWith("web-agent:$account:") && target != origin && resolveSession(target) == target &&
+                    target !in parked && target !in adapter.otherPendingSessions() && meta.displayEpoch != source.displayEpoch &&
+                    meta.turnReceipts.isEmpty() && !detail.isProcessing && detail.messages.isNotEmpty() &&
+                    detail.metadata["client_session_id"] == JsonPrimitive(seed) && detail.metadata["user_id"] == JsonPrimitive(account) &&
+                    detail.metadata["channel"] == JsonPrimitive("WebAgent") && (detail.metadata["original_chat_id"] ?: JsonNull) == JsonNull)
+                historyJob = null
+                resetConversation(target)
+                newConversation = false
+                restoreHistory(detail, adapter.beginHistoryRead())
+                changed()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                if (accepts(expected) && isPresentationCurrent(page)) {
+                    historyRetryAvailable = true
+                    setNotice("暂时无法接续此对话，请重新读取后重试。", true)
+                }
+            } finally {
+                if (accepts(expected) && currentCoroutineContext().isActive) { loading = false; changed() }
+            }
+        }
+    }
+
     /** 新建只切换本地会话归属，不根据历史列表推断意图或发送 display PUT。 */
     fun newSession(id: String) {
         if (!checkScope() || id.isBlank()) return
@@ -310,6 +370,8 @@ class AgentConversationController(
                 if (!acceptsRequest(request) || seed != sessionId) throw CancellationException()
                 check(resolveSession(detail.sessionId) == detail.sessionId && adapter.acceptPreparation(detail))
                 rememberAlias(seed, sessionId)
+                updateAccess(detail)
+                check(!readOnly)
                 originalChatId = detail.metadata["original_chat_id"]
                 newConversation = false
             }
@@ -335,14 +397,13 @@ class AgentConversationController(
 
     /** 删除及冲突保留本地分支，避免把读取失败伪装成空历史。 */
     private fun historyError(failure: Exception): String = when ((failure as? AgentConversationHttpFailure)?.status) {
-        404 -> "会话已删除或不可访问，已保留本地消息。"
-        409 -> "会话记录发生冲突，已保留本地消息。"
+        404 -> "会话已删除或不可访问。"
         else -> "会话记录加载失败，请重试。"
     }
 
     /** 普通发送强制当前会话与用户回显，接受后才允许页面清空草稿。 */
     fun send(payload: JsonObject, attachments: List<AgentConversationAttachment> = emptyList()): Boolean {
-        if (!checkScope() || !attached || loading || rejectDuringStop()) return false
+        if (!checkScope() || readOnly || !attached || loading || rejectDuringStop()) return false
         val clean = (payload["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
         if (clean == null || clean.isEmpty() && attachments.isEmpty()) return false
         val userId = nextIdentity("user")
@@ -392,7 +453,7 @@ class AgentConversationController(
 
     /** 由用户显式发起复查，现代按钮使用新回调身份，传统命令先核对原轮次。 */
     fun recoverChoice(choiceId: String, messageUiId: String): Boolean {
-        if (!checkScope() || !attached || loading || state.value.busy || live.isNotEmpty() || choices.isNotEmpty()) return false
+        if (!checkScope() || readOnly || !attached || loading || state.value.busy || live.isNotEmpty() || choices.isNotEmpty()) return false
         val delivery = interrupted[sessionId to choiceId] ?: return false
         when (choiceRecovery(choiceId, messageUiId)) {
             null -> return false
@@ -431,7 +492,7 @@ class AgentConversationController(
         choiceId: String, messageUiId: String, callbackData: String,
         originalMessageId: JsonElement? = null, originalChatId: JsonElement? = null,
     ): Boolean {
-        if (!checkScope() || !attached || loading || rejectDuringStop()) return false
+        if (!checkScope() || readOnly || !attached || loading || rejectDuringStop()) return false
         if ((sessionId to choiceId) in interrupted) return false
         val transaction = try { callbacks.begin(choiceId, messageUiId, callbackData,
             originalMessageId, originalChatId ?: this.originalChatId) } catch (_: Exception) { null } ?: return false
@@ -440,6 +501,7 @@ class AgentConversationController(
 
     /** 首次选择和复查共用完整回执校验，离页或换会话后不续发。 */
     private fun submitChoice(transaction: AgentConversationCallbackTransaction): Boolean {
+        if (readOnly) return false
         val choiceId = transaction.choiceId
         val payload = callbacks.requestPayload(transaction) ?: return false
         cancelProcessingCheck()
@@ -496,7 +558,7 @@ class AgentConversationController(
 
     /** 先撤销本地接收再请求后台停止，在途登记按会话保留，不能切走返回绕过。 */
     fun stop() {
-        if (!checkScope() || pendingStops.containsKey(sessionId)) return
+        if (!checkScope() || readOnly || pendingStops.containsKey(sessionId)) return
         historyBehind = false
         val target = sessionId
         val marker = ++identity
@@ -670,6 +732,8 @@ class AgentConversationController(
         adapter.invalidate(id)
         adapter.resumePending(parked.remove(id).orEmpty())
         unconfirmedStart = adapter.messages.firstOrNull()?.uiId
+        readOnly = false
+        channelSource = null
         originalChatId = null; loading = false; clearNotice(); contentRevision++
         // 页面本身若仍可见则保留 owner，但旧上传与录音 epoch 必须失效。
         val wasAttached = attached
@@ -739,11 +803,11 @@ class AgentConversationController(
             service.rememberSession(sessionId)
         }
         presentation.value = AgentConversationPresentation(++revision, sessionId,
-            pendingStops.containsKey(sessionId) || adapter.hasOpenRequests || adapter.isProcessing || processingRecoveryNeeded,
+            !readOnly && (pendingStops.containsKey(sessionId) || adapter.hasOpenRequests || adapter.isProcessing || processingRecoveryNeeded),
             loading, notice, noticeIsError, choices.keys.toSet(), presentationEpoch, attached, disposed,
             conversation, sessionEstablished, backgroundStatusPending, unconfirmedStart,
             (parked.keys + adapter.otherPendingSessions() + interrupted.keys.map { it.first }.filter { it != sessionId }).toList(),
-            adapter.hasPendingTurns, historyRetryAvailable)
+            adapter.hasPendingTurns, historyRetryAvailable, readOnly, channelSource != null)
         scheduleProcessingRecovery()
     }
 
@@ -762,16 +826,12 @@ class AgentConversationController(
             }
         val result = adapter.restoreHistory(history, read, serverOnly, canonical)
         if (result.kind == "ignored" && history.historyMetadata != null && automatic && ++receiptRetries >= 4) {
-            stopReceiptChecks("服务端记录仍滞后，已保留本地消息。")
+            stopReceiptChecks()
         }
         if (result.kind != "ignored") unconfirmedStart = adapter.pendingRows().firstOrNull()?.uiId
         if (result.kind == "recoveryRequired") {
-            when {
-                result.historyFeedback == "epoch_conflict" -> stopReceiptChecks("会话实例已变化，已保留本地消息。")
-                result.historyFeedback == "revision_conflict" -> stopReceiptChecks("相同版本的会话内容不一致，已保留本地消息。")
-                history.historyMetadata != null -> stopReceiptChecks("会话记录身份不匹配，已保留本地消息。")
-                else -> setNotice("会话记录身份不匹配，请重新选择会话。", true)
-            }
+            if (history.historyMetadata != null) stopReceiptChecks()
+            else setNotice("会话记录加载失败，请重试。", true)
         } else if (result.kind != "ignored") {
             // 已提交的运行中快照打断连续失败。空闲但未提交的回执仍沿用原来的次数上限。
             if (history.isProcessing || !adapter.hasPendingTurns) receiptRetries = 0
@@ -787,6 +847,7 @@ class AgentConversationController(
                         rememberAlias(alias, sessionId)
                     }
                 }
+            updateAccess(history)
             originalChatId = history.metadata["original_chat_id"]
             sessionEstablished = true
             // 首次空闲但历史滞后，再等一个轮询间隔。仍未落盘则保留本地正文，下次展示再查。
@@ -796,10 +857,8 @@ class AgentConversationController(
             processingRecoveryNeeded = history.isProcessing || retryOnce
             backgroundStatusPending = retryOnce
             if (adapter.hasPendingTurns && !history.isProcessing) {
-                if (result.historyFeedback == "receipt_unknown") {
-                    stopReceiptChecks("服务端尚未确认本轮输入，请重新读取会话记录。")
-                } else if (++receiptRetries >= 4) {
-                    stopReceiptChecks("本轮回复尚未确认保存，请重新读取会话记录。")
+                if (result.historyFeedback == "receipt_unknown" || ++receiptRetries >= 4) {
+                    stopReceiptChecks()
                 } else processingRecoveryNeeded = true
             }
             if (!history.isProcessing && !behind && !adapter.hasPendingTurns && notice == "当前没有可停止的后台任务，正在同步会话记录。") {
@@ -810,14 +869,15 @@ class AgentConversationController(
         return result.kind == "applied"
     }
 
-    /** 无法继续证明保存状态时结束自动读取，保留用户手动重读和明确放弃入口。 */
-    private fun stopReceiptChecks(message: String) {
-        historyRetryAvailable = true
+    /** 回执检查结束时保留输入，只有实际读取失败才提供重试入口。 */
+    private fun stopReceiptChecks(readError: String? = null) {
+        historyRetryAvailable = readError != null
         processingRecoveryNeeded = false
         backgroundStatusPending = false
         adapter.isProcessing = false
         unconfirmedStart = adapter.pendingRows().firstOrNull()?.uiId
-        setNotice(message, true)
+        if (readError != null) setNotice(readError, true)
+        else if (notice == processingRetryNotice) clearNotice()
     }
 
     /** 本地失败只代表后台未知，保留最后权威 processing 与部分正文。 */
@@ -834,7 +894,7 @@ class AgentConversationController(
     }
 
     /** 活动流、选择、读取与停止都优先，静默历史只能在唯一状态稳定时恢复。 */
-    private fun canCheckProcessing(): Boolean = isCurrentScope() && attached && processingRecoveryNeeded &&
+    private fun canCheckProcessing(): Boolean = isCurrentScope() && !readOnly && attached && processingRecoveryNeeded &&
         !loading && choices.isEmpty() && live.isEmpty() && !adapter.hasOpenRequests && !pendingStops.containsKey(sessionId)
 
     /** 单任务首次立即确认，true 或失败后再等待；所有提交核对完整读取与内容归属。 */
@@ -867,10 +927,10 @@ class AgentConversationController(
                         val status = (failure as? AgentConversationHttpFailure)?.status
                         val permanent = status != null && status in 400..499 && status != 408 && status != 429
                         if (permanent || ++receiptRetries >= 4) {
-                            stopReceiptChecks(historyError(failure))
+                            stopReceiptChecks(if (adapter.hasPendingTurns) null else historyError(failure))
                         } else {
                             backgroundStatusPending = true
-                            if (notice.isEmpty()) setNotice(processingRetryNotice, true)
+                            if (!adapter.hasPendingTurns && notice.isEmpty()) setNotice(processingRetryNotice, true)
                         }
                     }
                     if (epoch != processingCheckEpoch || !accepts(expectedConversation)) return@launch

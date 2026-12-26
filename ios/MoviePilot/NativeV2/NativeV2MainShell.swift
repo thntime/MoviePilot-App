@@ -85,6 +85,7 @@ struct NativeV2MainShell: View {
   @State private var restoredCapsuleSheetTarget: MinimizedPluginSession?
   @State private var deepLinkPluginTarget: DeepLinkPluginTarget?
   @State private var quickSubscribeEditorTarget: NativeQuickSubscribeEditorTarget?
+  @State private var pendingDeleteDiscoverMedia: NativeDiscoverMedia?
   @State private var userTabAvatar: UIImage?
   @State private var userTabAvatarInactive: UIImage?
   @AppStorage("nativeV2.showFloatingAssistant") private var showFloatingAssistant = true
@@ -93,7 +94,6 @@ struct NativeV2MainShell: View {
   @State private var showsModuleSheet = false
   @State private var pendingModuleRefetch = false
   @State private var latestServerName: String?
-  @State private var railNextPage: [String: Int] = [:]
   @State private var loadingRailIDs: Set<String> = []
   @State private var lastTrailingActionAt: Date = .distantPast
   @State private var hasLoadedDiscoveryOnce = false
@@ -301,7 +301,7 @@ struct NativeV2MainShell: View {
               id: rail.id, title: rail.title,
               items: rail.items.filter {
                 policyStore.policy.allowsMediaType($0.mediaServerItemType)
-              }, hasMore: rail.hasMore, style: rail.style)
+              }, hasMore: rail.hasMore, style: rail.style, nextPage: rail.nextPage)
           },
           continueWatching: discovery.continueWatching.filter {
             policyStore.policy.allowsMediaType($0.media.mediaServerItemType)
@@ -473,6 +473,35 @@ struct NativeV2MainShell: View {
     .onReceive(NotificationCenter.default.publisher(for: .moviePilotFavoritesDidChange)) { _ in
       guard canDiscover else { return }
       Task { await loadDiscovery(forceRefresh: true) }
+    }
+    .onReceive(
+      NotificationCenter.default.publisher(for: .moviePilotMediaServerItemDidDelete)
+    ) { _ in
+      guard canDiscover else { return }
+      Task { await loadDiscovery(forceRefresh: true) }
+    }
+    .alert(
+      t("删除媒体"),
+      isPresented: Binding(
+        get: { pendingDeleteDiscoverMedia != nil },
+        set: { if !$0 { pendingDeleteDiscoverMedia = nil } }
+      ),
+      presenting: pendingDeleteDiscoverMedia
+    ) { target in
+      Button(t("取消"), role: .cancel) {
+        pendingDeleteDiscoverMedia = nil
+      }
+      Button(t("确认删除"), role: .destructive) {
+        pendingDeleteDiscoverMedia = nil
+        Task { await deleteMediaServerFromDiscover(target) }
+      }
+    } message: { target in
+      Text(
+        String(
+          format: t(
+            "确定要从媒体服务器删除「%@」吗？此操作会同步删除媒体服务器中的对应条目及媒体文件，且无法恢复。"
+          ), target.title)
+      )
     }
     .onChange(of: snapshot.user.permissions) { _ in
       if !canDiscover {
@@ -1466,6 +1495,15 @@ struct NativeV2MainShell: View {
             discoverPath.append(.media(identity, zoomSourceID: zoomSourceID))
           }
         },
+        onToggleMediaServerFavorite: { media in
+          Task { await toggleMediaServerFavoriteFromDiscover(media) }
+        },
+        onToggleMediaServerPlayed: { media, targetPlayed in
+          Task { await toggleMediaServerPlayedFromDiscover(media, played: targetPlayed) }
+        },
+        onDeleteMediaServerItem: { media in
+          pendingDeleteDiscoverMedia = media
+        },
         onManageModules: { showsModuleSheet = true },
         onLoadMoreRail: { railID in
           Task { await loadMoreDiscoverRail(railID) }
@@ -2407,6 +2445,7 @@ struct NativeV2MainShell: View {
       .map(\.element)
     var continueWatching: [NativeDiscoverProgress] = []
     var latestItems: [NativeDiscoverMedia] = []
+    var hasMoreLatest = false
     var favoriteItems: [NativeDiscoverMedia] = []
     var providers: [NativeDiscoverProvider] = []
     var nextMediaServerItems: [String: MediaServerNavigationTarget] = [:]
@@ -2457,9 +2496,10 @@ struct NativeV2MainShell: View {
       var mergedContinueWatching: [NativeDiscoverProgress] = []
       for (clientName, rows) in playingByServer {
         for row in rows {
-          guard let progress = projectContinueWatching(row, server: clientName) else { continue }
-          let dedupKey = "\(progress.server ?? clientName)|\(progress.itemID ?? progress.id)"
-          if seenPlayingKeys.insert(dedupKey).inserted {
+          guard policyStore.policy.allowsMediaType(row.type),
+            let progress = row.continueWatching(on: clientName)
+          else { continue }
+          if seenPlayingKeys.insert(progress.id).inserted {
             mergedContinueWatching.append(progress)
           }
         }
@@ -2476,6 +2516,7 @@ struct NativeV2MainShell: View {
           )
         }
       }
+      hasMoreLatest = (latestRows?.count ?? 0) >= 20
       latestItems = (latestRows ?? []).compactMap { projectLatestItem($0, server: server) }
       for media in latestItems {
         if let itemID = media.mediaServerItemID, !itemID.isEmpty {
@@ -2585,13 +2626,13 @@ struct NativeV2MainShell: View {
     if !latestItems.isEmpty {
       rails.append(
         NativeDiscoverRail(
-          id: "latest", title: "最新入库", items: latestItems, hasMore: latestItems.count >= 20))
+          id: "latest", title: "最新入库", items: latestItems, hasMore: hasMoreLatest))
     }
     if !favoriteItems.isEmpty {
       rails.append(
         NativeDiscoverRail(
           id: "favorites", title: "我的收藏", items: favoriteItems,
-          hasMore: favoriteItems.count >= 20))
+          hasMore: (favoriteRows?.count ?? 0) >= 20))
     }
     for entry in loadedPluginRails where !entry.rail.items.isEmpty {
       rails.append(entry.rail)
@@ -2600,7 +2641,6 @@ struct NativeV2MainShell: View {
     }
     musicSeeds = nextMusicSeeds
     mediaServerItems = nextMediaServerItems
-    railNextPage = [:]
     loadingRailIDs = []
 
     let exploreCategories: [NativeDiscoverCategory] = [
@@ -3045,7 +3085,7 @@ struct NativeV2MainShell: View {
       let railIndex = discovery.rails.firstIndex(where: { $0.id == railID }),
       discovery.rails[railIndex].hasMore
     else { return }
-    let nextPage = railNextPage[railID] ?? 2
+    let nextPage = discovery.rails[railIndex].nextPage
     let generation = discoveryGeneration
     loadingRailIDs.insert(railID)
     defer { loadingRailIDs.remove(railID) }
@@ -3054,9 +3094,9 @@ struct NativeV2MainShell: View {
       guard !Task.isCancelled, discoveryGeneration == generation,
         let idx = discovery.rails.firstIndex(where: { $0.id == railID })
       else { return }
-      var existing = Set(discovery.rails[idx].items.map(\.id))
-      let additions = result.items.filter { existing.insert($0.id).inserted }
-      for item in additions {
+      let old = discovery.rails[idx]
+      let updated = old.appendingPage(result)
+      for item in updated.items.dropFirst(old.items.count) {
         if let identity = item.identity {
           mediaIdentities[item.id] = identity
         }
@@ -3071,11 +3111,7 @@ struct NativeV2MainShell: View {
         }
       }
       var updatedRails = discovery.rails
-      let old = updatedRails[idx]
-      updatedRails[idx] = NativeDiscoverRail(
-        id: old.id, title: old.title, items: old.items + additions,
-        hasMore: result.hasMore && !additions.isEmpty, style: old.style)
-      railNextPage[railID] = nextPage + 1
+      updatedRails[idx] = updated
       discovery = NativeDiscoverContent(
         featuredItems: discovery.featuredItems,
         rails: updatedRails,
@@ -3087,6 +3123,71 @@ struct NativeV2MainShell: View {
         loadFailed: discovery.loadFailed)
     } catch {
       return
+    }
+  }
+
+  /// 从发现页媒体服务器卡片快捷切换收藏状态。
+  private func toggleMediaServerFavoriteFromDiscover(_ media: NativeDiscoverMedia) async {
+    guard let itemID = media.mediaServerItemID, !itemID.isEmpty else { return }
+    let srv = media.mediaServerName ?? latestServerName ?? ""
+    guard !srv.isEmpty else { return }
+    do {
+      let confirmed = try await NativeMediaServerCardActions.setFavorite(
+        session: session,
+        server: srv,
+        itemID: itemID,
+        favorite: !media.isFavorited,
+        title: media.title,
+        itemType: media.mediaServerItemType,
+        year: media.year,
+        useCookies: media.useCookies
+      )
+      routeHub.postBanner(t(confirmed ? "已收藏" : "已取消收藏"))
+    } catch {
+      routeHub.postBanner(
+        NativeMediaServerCardActions.errorMessage(from: error, fallback: t("收藏操作失败"))
+      )
+    }
+  }
+
+  /// 从发现页媒体服务器卡片快捷修改观看状态并同步到媒体服务器。
+  private func toggleMediaServerPlayedFromDiscover(
+    _ media: NativeDiscoverMedia, played: Bool
+  ) async {
+    guard let itemID = media.mediaServerItemID, !itemID.isEmpty else { return }
+    let srv = media.mediaServerName ?? latestServerName ?? ""
+    guard !srv.isEmpty else { return }
+    do {
+      let confirmed = try await NativeMediaServerCardActions.setPlayed(
+        session: session,
+        server: srv,
+        itemID: itemID,
+        played: played
+      )
+      routeHub.postBanner(t(confirmed ? "已标记为已观看" : "已标记为未观看"))
+    } catch {
+      routeHub.postBanner(
+        NativeMediaServerCardActions.errorMessage(from: error, fallback: t("修改观看状态失败"))
+      )
+    }
+  }
+
+  /// 从发现页媒体服务器卡片确认删除条目并同步到媒体服务器。
+  private func deleteMediaServerFromDiscover(_ media: NativeDiscoverMedia) async {
+    guard let itemID = media.mediaServerItemID, !itemID.isEmpty else { return }
+    let srv = media.mediaServerName ?? latestServerName ?? ""
+    guard !srv.isEmpty else { return }
+    do {
+      try await NativeMediaServerCardActions.deleteItem(
+        session: session,
+        server: srv,
+        itemID: itemID
+      )
+      routeHub.postBanner(t("已从媒体服务器删除"))
+    } catch {
+      routeHub.postBanner(
+        NativeMediaServerCardActions.errorMessage(from: error, fallback: t("删除失败"))
+      )
     }
   }
 
@@ -3245,33 +3346,6 @@ struct NativeV2MainShell: View {
     return (projectPage(rows, fallbackType: fallbackType, identities: &identities), !rows.isEmpty)
   }
 
-  /// 媒体服务器继续观看条目保留后端标题、集数副标、服务器名、条目 ID 和实际播放进度百分比。
-  private func projectContinueWatching(_ item: NativeMediaServerPlayItem, server: String)
-    -> NativeDiscoverProgress?
-  {
-    guard policyStore.policy.allowsMediaType(item.type), let title = item.title, !title.isEmpty
-    else { return nil }
-    let rawItemID = item.itemID?.value ?? item.id?.value
-    let identifier = rawItemID ?? title
-    let resolvedServer = !server.isEmpty ? server : (item.server ?? server)
-    let rawPercent = item.percent ?? 0
-    let normalized = rawPercent > 1 ? rawPercent / 100.0 : rawPercent
-    let media = NativeDiscoverMedia(
-      id: "playing|\(identifier)",
-      title: title,
-      year: item.year?.value,
-      detail: item.subtitle,
-      posterReference: item.image,
-      useCookies: item.useCookies ?? false,
-      mediaServerItemID: rawItemID,
-      mediaServerName: resolvedServer,
-      mediaServerItemType: item.type
-    )
-    return NativeDiscoverProgress(
-      media: media, progress: normalized,
-      itemID: rawItemID, server: resolvedServer)
-  }
-
   /// 媒体服务器最新入库条目保留真实海报、年份/副标与媒体服务器条目标识，点击进入原生媒体服务器详情页。
   private func projectLatestItem(
     _ item: NativeMediaServerPlayItem, server: String, idPrefix: String = "latest"
@@ -3294,7 +3368,8 @@ struct NativeV2MainShell: View {
       mediaServerItemType: item.itemType ?? item.type,
       watchState: MediaServerWatchState(
         itemType: item.itemType ?? item.type, played: item.played, unplayedCount: item.unplayedCount
-      )
+      ),
+      isFavorited: item.favorite ?? (idPrefix == "favorite")
     )
   }
 
@@ -4268,7 +4343,7 @@ private struct NativeDiscoverAPIItem: Decodable, Sendable {
 }
 
 /// 媒体服务器标量兼容字符串与整数 ID，避免不同服务器类型解码失败。
-private struct NativeMediaServerScalar: Decodable, Sendable {
+struct NativeMediaServerScalar: Decodable, Sendable {
   let value: String
 
   /// 仅接受字符串或整数标量，拒绝嵌套结构。
@@ -4289,7 +4364,7 @@ private struct NativeMediaServerClient: Decodable, Sendable {
 }
 
 /// 媒体服务器继续观看与最新入库条目的精简投影。
-private struct NativeMediaServerPlayItem: Decodable, Sendable {
+struct NativeMediaServerPlayItem: Decodable, Sendable {
   let id: NativeMediaServerScalar?
   let itemID: NativeMediaServerScalar?
   let server: String?
@@ -4304,10 +4379,28 @@ private struct NativeMediaServerPlayItem: Decodable, Sendable {
   let itemType: String?
   let played: Bool?
   let unplayedCount: Int?
+  let favorite: Bool?
+
+  /// 多服同号时以配置的实例名区分卡片。接口返回的 0.5 和 1 分别表示 0.5% 和 1%。
+  func continueWatching(on client: String) -> NativeDiscoverProgress? {
+    guard let title, !title.isEmpty else { return nil }
+    let rawID = itemID?.value ?? id?.value
+    let source = client.isEmpty ? (server ?? client) : client
+    let media = NativeDiscoverMedia(
+      id: "playing|\(source.utf8.count):\(source)|\(rawID ?? title)",
+      title: title, year: year?.value, detail: subtitle, posterReference: image,
+      useCookies: useCookies ?? false, mediaServerItemID: rawID,
+      mediaServerName: source, mediaServerItemType: type,
+      watchState: MediaServerWatchState(
+        itemType: itemType ?? type, played: played, unplayedCount: unplayedCount),
+      isFavorited: favorite == true)
+    return NativeDiscoverProgress(
+      media: media, progress: (percent ?? 0) / 100, itemID: rawID, server: source)
+  }
 
   /// 映射 MediaServerPlayItem 的稳定字段。
   private enum CodingKeys: String, CodingKey {
-    case id, server, type, title, subtitle, year, image, percent, played
+    case id, server, type, title, subtitle, year, image, percent, played, favorite
     case itemID = "item_id"
     case useCookies = "use_cookies"
     case itemType = "item_type"
@@ -4904,6 +4997,7 @@ private struct NativeLegacyBottomClearanceModifier: ViewModifier {
   let height: CGFloat
   var onCollapseChange: ((Bool) -> Void)? = nil
 
+  /// 仅为旧版自定义导航预留底部空间。
   @ViewBuilder
   func body(content: Content) -> some View {
     if enabled {
@@ -4928,14 +5022,44 @@ private struct NativeLegacyBottomClearanceModifier: ViewModifier {
   }
 }
 
+/// 旧版底栏仅记录滚动距离，手动展开后仍可再次响应同向滚动。
+struct NativeLegacyTabScroll {
+  private var lastOffset: CGFloat
+  private var accumulated: CGFloat = 0
+
+  /// 切换滚动容器时以新容器的实际位置为起点。
+  init(offset: CGFloat) {
+    lastOffset = offset
+  }
+
+  /// 返回主界面应应用的状态，过滤回弹、程序滚动和微小抖动。
+  mutating func update(offset: CGFloat, maximum: CGFloat, dragging: Bool) -> Bool? {
+    let delta = offset - lastOffset
+    lastOffset = offset
+    if offset <= 12 {
+      accumulated = 0
+      return false
+    }
+    guard offset < maximum, dragging, abs(delta) >= 0.5 else { return nil }
+    if delta * accumulated < 0 { accumulated = 0 }
+    accumulated += delta
+    guard accumulated >= 28 || accumulated <= -18 else { return nil }
+    let collapse = accumulated > 0
+    accumulated = 0
+    return collapse
+  }
+}
+
 /// 仅在 iOS 26 以下自定义悬浮底栏启用：监听所属主标签内可纵向滚动的主 `UIScrollView`，向下浏览折叠左侧胶囊、回滚或回到顶部展开。
 private struct NativeLegacyScrollCollapseObserver: UIViewControllerRepresentable {
   let onCollapseChange: (Bool) -> Void
 
+  /// 为当前标签创建滚动监听器。
   func makeCoordinator() -> Coordinator {
     Coordinator(onCollapseChange: onCollapseChange)
   }
 
+  /// 通过布局回调查找 SwiftUI 持有的滚动容器。
   func makeUIViewController(context: Context) -> ObserverHostController {
     let controller = ObserverHostController()
     controller.onLayout = { [weak coordinator = context.coordinator] vc in
@@ -4944,45 +5068,50 @@ private struct NativeLegacyScrollCollapseObserver: UIViewControllerRepresentable
     return controller
   }
 
+  /// 页面更新时同步回调并检查滚动容器是否已替换。
   func updateUIViewController(_ uiViewController: ObserverHostController, context: Context) {
     context.coordinator.onCollapseChange = onCollapseChange
     context.coordinator.attachIfNeeded(from: uiViewController)
   }
 
+  /// 监听页面显示及布局变化，避免依赖固定的视图层级。
   final class ObserverHostController: UIViewController {
     var onLayout: ((UIViewController) -> Void)?
 
+    /// 标签显示后重新选择可见列表。
     override func viewDidAppear(_ animated: Bool) {
       super.viewDidAppear(animated)
       onLayout?(self)
     }
 
+    /// 内容首次载入后寻找主滚动容器。
     override func viewDidLayoutSubviews() {
       super.viewDidLayoutSubviews()
       onLayout?(self)
     }
   }
 
+  /// 只跟踪当前滚动距离，折叠状态由主界面统一管理。
   @MainActor
   final class Coordinator {
     var onCollapseChange: (Bool) -> Void
     private weak var observedScrollView: UIScrollView?
     private var offsetObservation: NSKeyValueObservation?
-    private var lastOffsetY: CGFloat = 0
-    private var accumulatedDelta: CGFloat = 0
-    private var isCollapsed = false
+    private var scroll = NativeLegacyTabScroll(offset: 0)
 
+    /// 保留主界面的折叠回调。
     init(onCollapseChange: @escaping (Bool) -> Void) {
       self.onCollapseChange = onCollapseChange
     }
 
+    /// 滚动容器切换时重置偏移量并替换监听。
     func attachIfNeeded(from host: UIViewController) {
       guard let rootView = host.parent?.view ?? host.view.superview else { return }
       guard let candidate = Self.findPrimaryVerticalScrollView(in: rootView) else { return }
       guard candidate !== observedScrollView else { return }
       observedScrollView = candidate
-      lastOffsetY = candidate.contentOffset.y + candidate.adjustedContentInset.top
-      accumulatedDelta = 0
+      scroll = NativeLegacyTabScroll(
+        offset: candidate.contentOffset.y + candidate.adjustedContentInset.top)
       offsetObservation = candidate.observe(\.contentOffset, options: [.new]) {
         [weak self] scrollView, _ in
         Task { @MainActor [weak self] in
@@ -4991,47 +5120,24 @@ private struct NativeLegacyScrollCollapseObserver: UIViewControllerRepresentable
       }
     }
 
+    /// 忽略旧容器和底部回弹，累计同向拖动后通知主界面。
     private func handleScrollOffsetChange(_ scrollView: UIScrollView) {
+      guard scrollView === observedScrollView else { return }
       let maxOffsetY = max(
         0,
         scrollView.contentSize.height + scrollView.adjustedContentInset.top
           + scrollView.adjustedContentInset.bottom - scrollView.bounds.height)
       guard maxOffsetY > 40 else { return }
       let offsetY = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
-      let delta = offsetY - lastOffsetY
-      lastOffsetY = offsetY
-
-      if offsetY <= 12 {
-        accumulatedDelta = 0
-        updateCollapsed(false)
-        return
-      }
-      if offsetY >= maxOffsetY {
-        return
-      }
-      guard scrollView.isTracking || scrollView.isDragging else { return }
-      if abs(delta) < 0.5 { return }
-
-      if (delta > 0 && accumulatedDelta < 0) || (delta < 0 && accumulatedDelta > 0) {
-        accumulatedDelta = 0
-      }
-      accumulatedDelta += delta
-
-      if !isCollapsed && accumulatedDelta >= 28 {
-        accumulatedDelta = 0
-        updateCollapsed(true)
-      } else if isCollapsed && accumulatedDelta <= -18 {
-        accumulatedDelta = 0
-        updateCollapsed(false)
+      if let collapsed = scroll.update(
+        offset: offsetY, maximum: maxOffsetY,
+        dragging: scrollView.isTracking || scrollView.isDragging)
+      {
+        onCollapseChange(collapsed)
       }
     }
 
-    private func updateCollapsed(_ next: Bool) {
-      guard isCollapsed != next else { return }
-      isCollapsed = next
-      onCollapseChange(next)
-    }
-
+    /// 从当前标签内选择可滚动区域最大的主列表，忽略横栏和已隐藏的视图。
     private static func findPrimaryVerticalScrollView(in root: UIView) -> UIScrollView? {
       var best: UIScrollView?
       var bestArea: CGFloat = 0
@@ -5146,7 +5252,8 @@ private struct NativeLegacyFloatingTabBar: View {
                         Capsule()
                           .strokeBorder(accent.opacity(isLight ? 0.28 : 0.36), lineWidth: 0.6)
                       }
-                      .matchedGeometryEffect(id: "legacy-floating-tab-pill", in: activePillNamespace)
+                      .matchedGeometryEffect(
+                        id: "legacy-floating-tab-pill", in: activePillNamespace)
                   }
                 }
                 .contentShape(Rectangle())

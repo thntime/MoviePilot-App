@@ -463,7 +463,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                     "agent-message-replacement", "agent-bootstrap-delayed", "agent-v2-existing", "agent-v2-new",
                     "agent-directory-pages",
                     "agent-v2-reopen", "agent-v2-manual", "agent-v2-audio", "agent-v2-documents",
-                    "agent-v2-foreign-first", "agent-v2-rejected", "agent-v2-http-rejected",
+                    "agent-v2-foreign-first", "agent-v2-continue", "agent-v2-rejected", "agent-v2-http-rejected",
                     "agent-callback-success", "agent-callback-rejected", "agent-callback-malformed",
                     "agent-callback-resume", "agent-callback-claimed",
                     "agent-callback-delayed", "agent-callback-traditional", "agent-callback-traditional-null", "agent-steering-ack",
@@ -637,7 +637,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                         nullable_choice=mode == "agent-callback-traditional-null")
                     if mode == "agent-v2-new":
                         profile["agent_sessions"] = []
-                    if mode == "agent-v2-foreign-first":
+                    if mode in {"agent-v2-foreign-first", "agent-v2-continue"}:
                         own = profile["agent_sessions"][0]
                         own.update(user_id="10", channel="WebAgent", title="App 可继续的会话")
                         foreign = agent_history_fixture()[0]
@@ -769,7 +769,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 or re.fullmatch(r"api/v1/subscribe/media/[A-Za-z0-9_-]+", endpoint)
                 or re.fullmatch(r"api/v1/music/album/[A-Za-z0-9_-]+", endpoint)
                 or re.fullmatch(r"api/v1/music/artist/[A-Za-z0-9_-]+(?:/albums)?", endpoint)
-                or re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+", endpoint)
+                or re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_:-]+", endpoint)
             ):
                 self.business_endpoint(name, endpoint)
                 return
@@ -942,7 +942,7 @@ class NativeHandler(BaseHTTPRequestHandler):
             if re.fullmatch(r"api/v1/plugin/[A-Za-z][A-Za-z0-9_]*", endpoint):
                 self.plugin_delete_endpoint(name, endpoint)
                 return
-            if re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+", endpoint):
+            if re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_:-]+", endpoint):
                 self.agent_session_delete_endpoint(name, endpoint)
                 return
             if re.fullmatch(r"api/v1/mediaserver/account-bindings/[^/]+", endpoint):
@@ -1015,6 +1015,7 @@ class NativeHandler(BaseHTTPRequestHandler):
             "api/v1/music/explore",
             "api/v1/mediaserver/clients",
             "api/v1/mediaserver/playing",
+            "api/v1/mediaserver/favorites",
             "api/v1/mediaserver/latest",
             "api/v1/mediaserver/library",
             "api/v1/mediaserver/browse",
@@ -1225,7 +1226,7 @@ class NativeHandler(BaseHTTPRequestHandler):
                 value = value[begin:begin + 30]
             if mode == "agent-bootstrap-delayed" and not self.wait_for_agent_bootstrap(name, release):
                 return
-        elif re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_-]+", endpoint):
+        elif re.fullmatch(r"api/v1/message/agent/sessions/[A-Za-z0-9_:-]+", endpoint):
             sid = endpoint.rsplit("/", 1)[-1]
             with self.server.lock:
                 matched = next((row for row in self.server.profiles[name]["agent_sessions"] if row["session_id"] == sid), None)
@@ -2885,7 +2886,7 @@ class NativeHandler(BaseHTTPRequestHandler):
             row = profile.setdefault("setting_values", {}).get("SiteDetail", {
                 "id": 3, "name": "合成站", "url": "https://syn.example.test", "domain": "syn.example.test",
                 "pri": 1, "is_active": True, "timeout": 0, "cookie": "fixture", "ua": "demo", "apikey": "demo",
-                "token": "fixture", "filter": "custom", "rss": None, "proxy": 1, "render": 0, "public": 1,
+                "filter": "custom", "proxy": 1, "render": 0, "public": 1,
                 "note": {"id": 9007199254740993}, "limit_interval": 60, "limit_count": 3, "limit_seconds": 0,
                 "downloader": "Offline", "extension": 42,
             })
@@ -2896,7 +2897,8 @@ class NativeHandler(BaseHTTPRequestHandler):
             if mode == "settings-read-failed":
                 self.reply(503, {"success": False})
                 return
-            self.reply(200, {"success": True, "message": "", "data": row})
+            # 对齐 v3 的直接详情响应，服务端省略空值。
+            self.reply(200, row)
             return
         if mode == "settings-save-failed":
             self.reply(200, {"success": False, "message": "合成保存失败", "data": None})
@@ -3965,15 +3967,21 @@ export async function get(moduleName) {
         self.wfile.flush()
 
     history_header = "X-MoviePilot-Agent-History"
+    telegram_epoch = "00000000-0000-4000-8000-000000000003"
     history_epoch = "00000000-0000-4000-8000-000000000001"
     history_server = "00000000-0000-4000-8000-000000000003"
 
     def agent_history_prepare(self, name, body):
-        """只有全新会话首发允许准备，将客户端别名替换为服务端规范身份。"""
+        """只允许全新首发或使用准确的渠道快照创建独立会话。"""
         profile = self.server.profiles[name]
         profile["counts"]["POST api/v1/message/agent/sessions/prepare"] += 1
         payload = json.loads(body)
-        if (profile["mode"] != "agent-v2-new" or self.headers.get(self.history_header) != "2"
+        continuing = profile["mode"] == "agent-v2-continue"
+        if continuing and payload.pop("continue_from", None) != {
+                "session_id": "telegram-history", "display_epoch": self.telegram_epoch, "display_revision": "10"}:
+            self.reply(409, {"success": False}, {self.history_header: "2"})
+            return
+        if (profile["mode"] not in {"agent-v2-new", "agent-v2-continue"} or self.headers.get(self.history_header) != "2"
                 or self.headers.get("Authorization") != f"Bearer synthetic-native-{name}"
                 or set(payload) != {"session_id"} or not payload["session_id"].startswith("ios-")):
             self.reply(400, {"success": False})
@@ -3983,7 +3991,14 @@ export async function get(moduleName) {
             row = agent_processing_history("canonical", False)
             row.update(user_id="10", channel="WebAgent")
             row["client_session_id"] = profile["agent_seed"]
-            profile["agent_sessions"] = [row]
+            if continuing:
+                row["session_id"] = "web-agent:10:canonical"
+                row["messages"] = [{"id": "copied", "role": "user", "createdAt": 1,
+                                    "content": "Telegram 中已完成的任务"}]
+                row["message_count"] = 1
+                profile["agent_sessions"].insert(0, row)
+            else:
+                profile["agent_sessions"] = [row]
         self.agent_history_detail(profile, dict(row), {})
 
     def agent_history_detail(self, profile, row, query):
@@ -4031,7 +4046,11 @@ export async function get(moduleName) {
             receipts.append(receipt)
         row["history_meta"] = {"version": 2, "display_epoch": self.history_epoch, "display_revision": version,
                                "turn_receipts": receipts}
-        self.reply(200, {"success": True, "message": "", "data": row}, {self.history_header: "2"})
+        headers = {self.history_header: "2"}
+        if profile["mode"] == "agent-v2-continue" and row["session_id"] == "telegram-history":
+            headers["X-MoviePilot-Agent-Continue"] = "1"
+            row["history_meta"]["display_epoch"] = self.telegram_epoch
+        self.reply(200, {"success": True, "message": "", "data": row}, headers)
 
     def agent_history_stream(self, name, payload):
         """核对协商头、规范身份及实例，按场景在首帧前、正文中或切换会话后断开。"""
@@ -4507,6 +4526,8 @@ export async function get(moduleName) {
     @staticmethod
     def mediaserver_fixture(endpoint, query, mode):
         """在 mediaserver 验收模式下返回多维 Emby 风格媒体库浏览、三层详情与播前选轨夹具。"""
+        if endpoint == "api/v1/mediaserver/favorites":
+            return []
         if mode == "mediaserver-index":
             return NativeHandler.media_library_index_fixture(endpoint, query)
         if endpoint == "api/v1/mediaserver/library" and query.get("server") == ["Emby 主库"]:

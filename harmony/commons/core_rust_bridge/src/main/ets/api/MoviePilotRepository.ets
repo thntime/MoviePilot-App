@@ -109,6 +109,7 @@ export interface MpMediaItem {
   serverItemType?: string;
   played?: boolean;
   unplayedCount?: number;
+  favorite?: boolean;
   subtitle: string;
   percent: number;
   serverName: string;
@@ -2557,11 +2558,17 @@ export class MoviePilotRepository {
     if (previous) { previous.dispose(); }
   }
 
-  /** 从不可变 sub 派生存储归属；无法确认账号时不使用共享桶。 */
-  accountStorageScope(): string {
+  /** 只使用当前登录的账号编号判断会话归属，无法确定时不接续已标明所有者的记录。 */
+  agentAccountID(): string {
     const claims = MoviePilotRepository.jwtClaims(this.token);
     const subject = claims ? strVal(claims, 'sub') : '';
-    if (!/^[1-9][0-9]*$/.test(subject)) { return ''; }
+    return /^[1-9][0-9]*$/.test(subject) ? subject : '';
+  }
+
+  /** 从不可变 sub 派生存储归属；无法确认账号时不使用共享桶。 */
+  accountStorageScope(): string {
+    const subject = this.agentAccountID();
+    if (!subject) { return ''; }
     return encodeURIComponent(JSON.stringify([RustCoreBridge.normalizeServerAddress(this.baseUrl), subject]));
   }
 
@@ -3901,6 +3908,7 @@ export class MoviePilotRepository {
       unplayedCount: typeof r['unplayed_count'] === 'number' &&
         Number.isInteger(r['unplayed_count'] as number) && (r['unplayed_count'] as number) >= 0 ?
         r['unplayed_count'] as number : undefined,
+      favorite: typeof r['favorite'] === 'boolean' ? r['favorite'] as boolean : undefined,
       subtitle: subText,
       percent: Math.round(rawPercent),
       serverName: strVal(r, 'server'),
@@ -4003,28 +4011,26 @@ export class MoviePilotRepository {
     return out;
   }
 
-  /** 拉取继续观看条目，优先展示当前用户已绑定账号所在的媒体服务器并保留图片鉴权需求。 */
-  async fetchContinueWatching(): Promise<MpMediaItem[]> {
+  /** 同一次发现页刷新共用一次服务器和绑定查询，独立调用也保持绑定账号优先。 */
+  async orderedMediaServers(): Promise<string[]> {
+    const owner = this.settingsSessionGeneration();
     const rawServers = await this.fetchMediaServerClients();
-    const boundNames: Set<string> = new Set();
+    if (rawServers.length === 0 || owner !== this.settingsSessionGeneration()) { return []; }
+    const bound = new Set<string>();
     try {
       const bindings = await this.fetchMediaServerAccountBindings();
       for (let i = 0; i < bindings.length; i++) {
-        if (bindings[i].bound) {
-          boundNames.add(bindings[i].server);
-        }
+        if (bindings[i].bound) { bound.add(bindings[i].server); }
       }
-    } catch { /* ignore binding lookup failures */ }
-    const boundServers: string[] = [];
-    const otherServers: string[] = [];
-    for (let i = 0; i < rawServers.length; i++) {
-      if (boundNames.has(rawServers[i])) {
-        boundServers.push(rawServers[i]);
-      } else {
-        otherServers.push(rawServers[i]);
-      }
-    }
-    const servers = boundServers.concat(otherServers);
+    } catch { /* 旧版没有绑定接口时沿用配置顺序。 */ }
+    if (owner !== this.settingsSessionGeneration()) { return []; }
+    return rawServers.filter((name: string) => bound.has(name))
+      .concat(rawServers.filter((name: string) => !bound.has(name)));
+  }
+
+  /** 继续观看复用本次刷新已经排好顺序的服务器，保留媒体条目归属和图片鉴权。 */
+  async fetchContinueWatching(ordered?: string[]): Promise<MpMediaItem[]> {
+    const servers = ordered ?? await this.orderedMediaServers();
     const out: MpMediaItem[] = [];
     for (let s = 0; s < servers.length; s++) {
       const q: Record<string, string> = {};
@@ -4046,27 +4052,8 @@ export class MoviePilotRepository {
   }
 
   /** 拉取媒体服务器最新入库条目，优先展示当前用户已绑定账号所在服务器并保留 `serverItemId` 与 `serverName`。 */
-  async fetchMediaServerLatest(): Promise<MpMediaItem[]> {
-    const rawServers = await this.fetchMediaServerClients();
-    const boundNames: Set<string> = new Set();
-    try {
-      const bindings = await this.fetchMediaServerAccountBindings();
-      for (let i = 0; i < bindings.length; i++) {
-        if (bindings[i].bound) {
-          boundNames.add(bindings[i].server);
-        }
-      }
-    } catch { /* ignore binding lookup failures */ }
-    const boundServers: string[] = [];
-    const otherServers: string[] = [];
-    for (let i = 0; i < rawServers.length; i++) {
-      if (boundNames.has(rawServers[i])) {
-        boundServers.push(rawServers[i]);
-      } else {
-        otherServers.push(rawServers[i]);
-      }
-    }
-    const servers = boundServers.concat(otherServers);
+  async fetchMediaServerLatest(ordered?: string[]): Promise<MpMediaItem[]> {
+    const servers = ordered ?? await this.orderedMediaServers();
     const out: MpMediaItem[] = [];
     for (let s = 0; s < servers.length; s++) {
       const q: Record<string, string> = {};
@@ -4087,8 +4074,9 @@ export class MoviePilotRepository {
     return out;
   }
 
-  async fetchRecentlyAdded(): Promise<MpMediaItem[]> {
-    return this.fetchMediaServerLatest();
+  /** 与继续观看和媒体库共用本轮读取的服务器顺序。 */
+  async fetchRecentlyAdded(ordered?: string[]): Promise<MpMediaItem[]> {
+    return this.fetchMediaServerLatest(ordered);
   }
 
   /**
@@ -4099,13 +4087,15 @@ export class MoviePilotRepository {
     q['count'] = String(count);
     q['page'] = String(page);
     const resp = await this.get(['mediaserver', 'favorites'], q);
-    if (resp.status !== 200) { return []; }
-    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const data = parseJsonSafe(resp.body);
+    if (resp.status !== 200 || !hasArrayPayload(data)) { throw new Error('收藏列表读取失败'); }
+    const arr = unwrapArray(data);
     const out: MpMediaItem[] = [];
     for (let i = 0; i < arr.length; i++) {
       const it = this.parseMediaItem(arr[i], 'mediaserver');
       if (it) {
         it.inLibrary = true;
+        it.favorite = true;
         if (!it.serverItemId && it.id.length > 0) { it.serverItemId = it.id; }
         out.push(it);
       }
@@ -4149,6 +4139,64 @@ export class MoviePilotRepository {
       return { success: true, message: favorite ? '已收藏' : '已取消收藏' };
     } catch {
       return { success: false, message: '收藏操作失败，请检查网络后重试' };
+    }
+  }
+
+  /**
+   * 基于媒体卡片模型快捷设置当前用户收藏状态（`POST /api/v1/mediaserver/favorite`）。
+   */
+  async setMediaServerFavoriteForItem(
+    item: MpMediaItem,
+    server: string,
+    favorite: boolean
+  ): Promise<MpMediaServerPlayedResult> {
+    const itemId = (item.serverItemId && item.serverItemId.length > 0) ? item.serverItemId : item.id;
+    const origin = this.baseUrl;
+    const token = this.token;
+    try {
+      const payload: Record<string, Object> = {
+        'server': server,
+        'item_id': itemId,
+        'favorite': favorite
+      };
+      if (item.title.length > 0) { payload['title'] = item.title; }
+      if (item.serverItemType && item.serverItemType.length > 0) { payload['item_type'] = item.serverItemType; }
+      if (item.type.length > 0) { payload['media_type'] = item.type; }
+      if (item.year.length > 0) { payload['year'] = item.year; }
+      if (item.playUrl.length > 0) { payload['link'] = item.playUrl; }
+      const resp = await this.postJson(['mediaserver', 'favorite'], JSON.stringify(payload));
+      if (origin !== this.baseUrl || token !== this.token) {
+        return { success: false, message: '请求所属会话已切换' };
+      }
+      const receipt = asRec(parseJsonSafe(resp.body));
+      if (resp.status < 200 || resp.status >= 300 || !receipt || receipt['success'] !== true || receipt['data'] !== favorite) {
+        return { success: false, message: this.extractErrorDetail(resp.body, '收藏操作失败') };
+      }
+      return { success: true, message: favorite ? '已收藏' : '已取消收藏' };
+    } catch {
+      return { success: false, message: '收藏操作失败，请检查网络后重试' };
+    }
+  }
+
+  /**
+   * 同步删除媒体服务器中的指定条目（`POST /api/v1/mediaserver/delete`），仅在服务端明确确认时返回成功。
+   */
+  async deleteMediaServerItem(server: string, itemId: string): Promise<MpMediaServerPlayedResult> {
+    const origin = this.baseUrl;
+    const token = this.token;
+    try {
+      const payload: Record<string, Object> = { 'server': server, 'item_id': itemId };
+      const resp = await this.postJson(['mediaserver', 'delete'], JSON.stringify(payload));
+      if (origin !== this.baseUrl || token !== this.token) {
+        return { success: false, message: '请求所属会话已切换' };
+      }
+      const receipt = asRec(parseJsonSafe(resp.body));
+      if (resp.status < 200 || resp.status >= 300 || !receipt || receipt['success'] !== true || receipt['data'] !== true) {
+        return { success: false, message: this.extractErrorDetail(resp.body, '删除失败') };
+      }
+      return { success: true, message: '已从媒体服务器删除' };
+    } catch {
+      return { success: false, message: '删除失败，请检查网络与媒体服务器权限' };
     }
   }
 
@@ -7300,29 +7348,10 @@ export class MoviePilotRepository {
   }
 
   /** 聚合同步范围内的媒体库封面，兼容 image_list 并保留 Cookie 代理标记。 */
-  async fetchMediaServerLibraries(): Promise<MpMediaServerLibrary[]> {
+  async fetchMediaServerLibraries(ordered?: string[]): Promise<MpMediaServerLibrary[]> {
     const owner = this.settingsSessionGeneration();
-    const typeByName = await this.mediaServerClientTypes();
-    const rawServers = Array.from(typeByName.keys());
-    const boundNames: Set<string> = new Set();
-    try {
-      const bindings = await this.fetchMediaServerAccountBindings();
-      for (let i = 0; i < bindings.length; i++) {
-        if (bindings[i].bound) {
-          boundNames.add(bindings[i].server);
-        }
-      }
-    } catch { /* ignore binding lookup failures */ }
-    const boundServers: string[] = [];
-    const otherServers: string[] = [];
-    for (let i = 0; i < rawServers.length; i++) {
-      if (boundNames.has(rawServers[i])) {
-        boundServers.push(rawServers[i]);
-      } else {
-        otherServers.push(rawServers[i]);
-      }
-    }
-    const servers = boundServers.concat(otherServers);
+    const servers = ordered ?? await this.orderedMediaServers();
+    const typeByName = this.cachedMediaServers;
     const out: MpMediaServerLibrary[] = [];
     for (let s = 0; s < servers.length; s++) {
       const q: Record<string, string> = {};
@@ -8312,7 +8341,7 @@ export class MoviePilotRepository {
   }
 
   /**
-   * 构造供 `AVPlayer.setMediaSource` 使用的同源鉴权请求头（`Cookie` + `Authorization`）：
+   * 构造供 `本机媒体代理` 使用的同源鉴权请求头（`Cookie` + `Authorization`）：
    * 仅当目标地址通过 `RustCoreBridge.serverAddressContains` 同源校验时附加凭据，绝不拼接 `?token=`。
    */
   buildPlaybackHeaders(targetUrl: string): Record<string, string> {
@@ -8380,6 +8409,12 @@ export class MoviePilotRepository {
         resolvedRouteUrl = trusted;
       }
       const routeHeaders: Record<string, string> = {};
+      if (kind === 'strm_direct' && parsedStrm && resolvedRouteUrl === parsedStrm.url) {
+        const names = Object.keys(parsedStrm.headers);
+        for (let j = 0; j < names.length; j++) {
+          routeHeaders[names[j]] = parsedStrm.headers[names[j]];
+        }
+      }
       const hdrRec = asRec(rr['headers']);
       if (hdrRec) {
         const hKeys = Object.keys(hdrRec);
@@ -8451,7 +8486,7 @@ export class MoviePilotRepository {
       const useStrmDirect = strmDirectEnabled && strmUrl.length > 0;
       activeUrl = useStrmDirect ? strmUrl : fullUrl;
       activeRouteKind = useStrmDirect ? 'strm_direct' : 'mp_proxy';
-      activeHeaders = useStrmDirect ? this.buildPlaybackHeaders(strmUrl) : sameOriginHeaders;
+      activeHeaders = useStrmDirect && parsedStrm ? parsedStrm.headers : sameOriginHeaders;
       if (useStrmDirect && activeUrl !== fullUrl) {
         proxyFallbackUrl = fullUrl;
         proxyFallbackHeaders = sameOriginHeaders;
@@ -8508,7 +8543,7 @@ export class MoviePilotRepository {
       serverType: rawServerType.length > 0 ? rawServerType : undefined,
       title: strVal(r, 'title'),
       contentUrl: activeUrl,
-      strmUrl: strmUrl.length > 0 ? strmUrl : undefined,
+      strmUrl: strmUrl || candidates.find((route: PlaybackRouteCandidate) => route.kind === 'strm_direct')?.url,
       proxyFallbackUrl: proxyFallbackUrl,
       proxyFallbackHeaders: proxyFallbackHeaders,
       activeRouteKind: activeRouteKind,
@@ -8914,7 +8949,7 @@ export class MoviePilotRepository {
 
   /**
    * 通过 `POST /api/v1/storage/download` 下载本地或远端云盘（WebDAV/SMB/115/阿里云盘/Rclone）音视频至沙盒临时缓存。
-   * 返回落盘绝对路径，供 `AVPlayer.fdSrc` 本地打开并在关闭播放器时自动清理。
+   * 返回落盘绝对路径，供 `本地只读描述符` 本地打开并在关闭播放器时自动清理。
    */
   async downloadStorageFileToCache(
     storage: string,
@@ -11160,19 +11195,25 @@ export class MoviePilotRepository {
     AgentHistoryProtocol.checkVersionTokens(response.body);
   }
 
-  /** 新会话首发前才显式准备，已有会话只查询同名重复参数，不重建缺失行。 */
-  async readAgentHistory(id: string, ids: string[], prepare: boolean = false): Promise<AgentConversationHistory> {
+  /** 仅新会话或显式接续准备新实例，已有会话只查询同名重复参数。 */
+  async readAgentHistory(id: string, ids: string[], prepare: boolean = false,
+    source?: Record<string, string>): Promise<AgentConversationHistory> {
     AgentHistoryProtocol.checkQuery(ids);
     if (!id.trim() || (prepare && ids.length > 0)) throw new Error('会话查询无效');
     const headers: Record<string, string> = { 'X-MoviePilot-Agent-History': '2' };
-    const payload: Record<string, string> = { 'session_id': id };
+    const payload: Record<string, Object> = { 'session_id': id };
+    if (source) payload['continue_from'] = source;
     const response = prepare ? await this.postJson(['message', 'agent', 'sessions', 'prepare'], JSON.stringify(payload), false, headers) :
       await this.getMultiQuery(['message', 'agent', 'sessions', id], ids.map((key: string): string[] => ['client_turn_id', key]), false, headers);
     AgentHistoryRejected.check(response.status);
     this.verifyAgentHistory(response);
     const envelope = this.agentResponseEnvelope(response);
     if (envelope['success'] !== true) throw new Error('无法读取会话记录');
-    return AgentConversationCodec.history(envelope['data'], ids);
+    const history = AgentConversationCodec.history(envelope['data'], ids);
+    const fields: Record<string, string> = response.headers ?? {};
+    const keys = Object.keys(fields).filter((key: string): boolean => key.toLowerCase() === 'x-moviepilot-agent-continue');
+    history.allowsChannelContinuation = !prepare && keys.length === 1 && fields[keys[0]] === '1';
+    return history;
   }
 
   /** 严格读取正式详情信封及完整规范历史，失败不能伪装成合法空消息。 */

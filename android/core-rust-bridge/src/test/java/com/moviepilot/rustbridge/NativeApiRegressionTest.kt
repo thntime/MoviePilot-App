@@ -567,7 +567,7 @@ class NativeApiRegressionTest {
             assertEquals(original["cookie"], payload["cookie"])
             val count = writes.size
             for (bad in listOf("-1", "1.2", "99999999999999")) assertFalse(repo.saveSite(editor, draft.copy(interval = bad)).first)
-            for (row in listOf("{}", """{"id":8,"name":"合成站"}""", detail.replace(":8,", ":7,"), detail.replace("proxy", "invalid-flag"))) {
+            for (row in listOf("{}", """{"id":8,"name":"合成站"}""", detail.replace(":8,", ":7,"), detail.replace("\"proxy\":1", "\"proxy\":2"))) {
                 current = row
                 assertTrue(repo.openSiteEditor(owner, 8).isFailure)
                 assertFalse(repo.saveSite(editor, draft).first)
@@ -578,6 +578,32 @@ class NativeApiRegressionTest {
             api.login(repo, "b")
             assertFalse(repo.saveSite(editor, draft).first)
             assertFalse(repo.deleteSite(8, owner))
+        }
+    }
+
+    /** 空值、受托管理员不可见的凭据和 Lite 渲染字段允许省略。未编辑字段不写入请求。 */
+    @Test fun siteEditorPreservesOmittedFields() = runBlocking {
+        ApiFixture().use { api ->
+            val detail = """{"id":8,"name":"合成站","url":"https://site.example.test","domain":"example.test","pri":2,"is_active":false,"limit_count":4,"extension":42}"""
+            val writes = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                when (exchange.requestMethod) {
+                    "GET" -> exchange.reply(200, detail)
+                    "PUT" -> {
+                        writes.add(exchange.requestBody.readBytes().toString(Charsets.UTF_8))
+                        exchange.reply(200, """{"success":true}""")
+                    }
+                    else -> error("不应新增站点")
+                }
+            }
+            val repo = repository(); api.login(repo, "a")
+            val editor = repo.openSiteEditor(repo.captureGlobalSearchSession(), 8).getOrThrow()
+            val draft = editor.initial
+            assertTrue(!draft.active && !draft.proxy && !draft.render && draft.limited)
+            assertTrue(draft.cookie.isEmpty() && draft.timeout.isEmpty() && draft.interval.isEmpty())
+            assertTrue(repo.saveSite(editor, draft.copy(priority = "3", downloader = "Home")).first)
+            val changes = Json.parseToJsonElement("""{"pri":3,"downloader":"Home"}""").jsonObject
+            assertEquals(Json.parseToJsonElement(detail).jsonObject + changes, Json.parseToJsonElement(writes.single()).jsonObject)
         }
     }
 
@@ -3844,6 +3870,31 @@ class NativeApiRegressionTest {
             }
             repo.searchResources("测试")
             assertNull(repo.lastSearchError)
+        }
+    }
+
+    /** 删除媒体服务器条目必须校验 `POST /mediaserver/delete` 确认回执，并透传服务端拒绝原因。 */
+    @Test fun deleteMediaServerItemRequiresConfirmedReceipt() = runBlocking {
+        ApiFixture().use { api ->
+            val repo = repository()
+            api.login(repo, "deleter")
+            var body = ""
+            api.route = { exchange ->
+                assertTrue(exchange.requestURI.path.endsWith("/mediaserver/delete"))
+                body = exchange.requestBody.reader().readText()
+                exchange.reply(200, """{"success":true,"data":true}""")
+            }
+            assertTrue(repo.deleteMediaServerItem("Home", "item-42").isSuccess)
+            assertTrue(body.contains("\"server\":\"Home\""))
+            assertTrue(body.contains("\"item_id\":\"item-42\""))
+
+            api.route = { it.reply(200, """{"success":true,"data":false}""") }
+            assertTrue(repo.deleteMediaServerItem("Home", "item-42").isFailure)
+
+            api.route = { it.reply(403, """{"detail":"媒体服务器拒绝删除，请检查账号删除权限或服务器设置"}""") }
+            val denied = repo.deleteMediaServerItem("Home", "item-42")
+            assertTrue(denied.isFailure)
+            assertEquals("媒体服务器拒绝删除，请检查账号删除权限或服务器设置", denied.exceptionOrNull()?.message)
         }
     }
 

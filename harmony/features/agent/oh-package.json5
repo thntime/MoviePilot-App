@@ -1,9 +1,10 @@
 {
   "name": "@moviepilot/agent",
-  "version": "2.1.5",
+  "version": "2.1.6",
   "description": "MoviePilot HarmonyOS NEXT agent HAR",
   "main": "Index.ets",
   "dependencies": {
+    "@moviepilot/media_player": "file:../../commons/media_player",
     "@moviepilot/core_rust_bridge": "file:../../commons/core_rust_bridge",
     "@moviepilot/design_system": "file:../../commons/design_system"
   }

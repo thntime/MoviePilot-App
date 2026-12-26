@@ -19,7 +19,7 @@ assert.ok(compiler, '需要 HarmonyOS SDK 附带的 TypeScript 编译器')
 const ts = require(compiler)
 const source = fs.readFileSync(path.join(root,
   'harmony/commons/media_player/src/main/ets/NativeMediaPlayerView.ets'), 'utf8')
-const start = source.indexOf('  private async initVideoPlayer(')
+const start = source.indexOf('  private tryFallbackVideoRoute(')
 const end = source.indexOf('  private attachPipIfSupported()', start)
 assert.ok(start > 0 && end > start)
 const compiled = ts.transpileModule(`class PlayerHarness { ${source.slice(start, end)} } exports.PlayerHarness = PlayerHarness`, {
@@ -28,43 +28,50 @@ const compiled = ts.transpileModule(`class PlayerHarness { ${source.slice(start,
 })
 assert.equal(compiled.diagnostics?.length ?? 0, 0)
 
-/** 仅替换系统 AVPlayer、持久化和界面边界，实际执行起播方法与回调。 */
+/** 仅替换IJK、持久化和界面边界，实际执行起播方法与回调。 */
 async function harness({ resumeMs = 120000, seekFails = false } = {}) {
   const events = new Map()
   const calls = []
   const player = {
-    duration: 600000, width: 1920, height: 1080,
-    on(type, callback) { events.set(type, callback) },
-    setSpeed() {},
-    seek(position) {
-      calls.push(['seek', position])
-      if (seekFails) throw new Error('synthetic failed seek')
+    /** IJK 准备时禁止自动出声，等续播位置确认后再播放。 */
+    load(config, callbacks) {
+      assert.equal(config.autoPlay, false)
+      events.set('stateChange', () => callbacks.onPrepared(600000))
+      events.set('seekDone', callbacks.onSeekComplete)
+      events.set('timeUpdate', pos => callbacks.onProgress(pos, 600000, false))
     },
-    play() { calls.push(['play']); return Promise.resolve() },
+    /** 模拟 IJK 接收或拒绝定位。 */
+    seekTo(position) { calls.push(['seek', position]); return !seekFails },
+    /** 记录真实起播顺序。 */
+    play() { calls.push(['play']) },
   }
   const exports = {}
   vm.runInNewContext(compiled.outputText, {
     exports,
+    isIsoTarget: () => false,
     expandMultipartPlayback: async request => request,
-    media: { createAVPlayer: async () => player },
-    PlaybackPreferencesStore: { getLocalResumeMs: () => 0, getBufferProfile: () => 'standard' },
-    HARMONY_SPEED_ENUMS: [1],
+    /** 起播测试的网络边界。 */
+    RemotePlaybackSource: class {
+      /** 不访问真实媒体。 */
+      async open(req) { return req.url }
+    },
+    PlaybackPreferencesStore: { getLocalResumeMs: () => 0, getBufferProfile: () => 'standard', getDecodeMode: () => 'hw_auto' },
+    HARMONY_SPEED_VALUES: [1],
     buildPlaybackResumeKey: () => 'synthetic-episode',
-    attachSourceToAvPlayer: async () => null,
     closeLocalPlaybackFd() {},
   })
   const host = Object.assign(new exports.PlayerHarness(), {
-    videoLoadGeneration: 0, suppressStopForEngineSwitch: false,
+    videoLoadGeneration: 0, preservePlaybackSession: false, enhancedPlayer: player, transcodeSession: null,
     videoSyncTracker: { reset() {} }, externalSubCueCache: new Map(), subtitleLoadSeq: 0,
     /** 本组只测试起播顺序，面板回归单独执行实际采样。 */
     clearPlaybackInfo() {},
     /** 普通起播没有待取消的转码请求。 */
     invalidateQuality() {}, stopEncoding() {}, recoverQuality() { return false },
-    releaseVideoPlayerResources() {}, resolveVideoEngineForRequest: () => 'native',
+    releaseVideoPlayerResources() {}, dispatchVideoSync() {}, stopVideoProgressTimer() {},
     /** 测试中不操作真实窗口系统栏。 */
     syncImmersiveSystemBars() {},
     clearUpNextTimer() {}, clearResumeBannerTimer() {}, loadDanmakuForRequest: async () => {},
-    applyPlayerScaleType() {}, inspectTracksAndApplyDefaults: async () => {}, attachPipIfSupported() {},
+    inspectTracksAndApplyDefaults: async () => {}, attachPipIfSupported() {},
     showResumeBanner() {}, pipController: { updatePlayState() {} },
     startVideoProgressTimer() {}, resetControlsAutoHideTimer() {}, showTransientHud() {},
     speedIndex: 0,
@@ -113,4 +120,19 @@ test('等待定位时撤回播放意图，完成后不能自行恢复播放', as
   host.isPlaying = false
   emit('seekDone', 120000)
   assert.deepEqual(calls, [['seek', 120000]])
+})
+
+test('直连失败退到代理时保留弹幕开关、剧集身份、分段位置及文件匹配信息', async () => {
+  const { host } = await harness()
+  const identity = { danmakuEnabled: true, seriesName: '本地合成剧集', seasonNumber: 3, episodeNumber: 9,
+    year: 2026, tmdbId: '7788', fileName: 'synthetic.mkv', fileSize: 98654,
+    initialPositionMsOverride: 37000, requestedPartItemId: 'partB' }
+  const request = { ...identity, activeRouteKind: 'strm_direct', url: 'https://direct.test/item',
+    proxyFallbackUrl: 'https://proxy.test/item', proxyFallbackHeaders: { Range: 'bytes=0-' } }
+  let result
+  host.initVideoPlayer = async next => { result = next }
+  assert.equal(host.tryFallbackVideoRoute(request), true)
+  assert.equal(result.url, request.proxyFallbackUrl)
+  assert.equal(result.headers, request.proxyFallbackHeaders)
+  for (const [key, value] of Object.entries(identity)) assert.equal(result[key], value, key)
 })
