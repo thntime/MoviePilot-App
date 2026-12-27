@@ -8246,6 +8246,25 @@ export class MoviePilotRepository {
     }
   }
 
+  /** 读取媒体库专辑下的实际音频条目，保留服务与曲目身份。 */
+  async fetchMediaServerAlbumTracks(server: string, albumId: string): Promise<MpMediaServerEpisode[]> {
+    const response = await this.get(['mediaserver', 'browse'], {
+      'server': server, 'parent_id': albumId, 'item_type': 'Audio',
+      'sort_by': 'name', 'sort_order': 'asc', 'limit': '100'
+    });
+    const body = parseJsonSafe(response.body);
+    if (response.status !== 200 || asRec(body)?.['success'] === false) { throw new Error('曲目加载失败'); }
+    const tracks: MpMediaServerEpisode[] = [];
+    for (const raw of unwrapArray(body)) {
+      const row = asRec(raw);
+      if (row && strVal(row, 'item_type').toLowerCase() === 'audio') {
+        const track = this.parseMediaServerEpisodeCard(row, server);
+        if (track) { tracks.push(track); }
+      }
+    }
+    return tracks;
+  }
+
   /** 完整分页浏览媒体库，首屏与续页均显式传递库类型、排序、搜索和风格。 */
   async fetchMediaServerLibraryPage(
     serverName: string,
@@ -13406,6 +13425,78 @@ export class MoviePilotRepository {
     if (value === null || (Array.isArray(value) && value.length === 0)) { return [{ start: '00:00', end: '23:59' }]; }
     const windows: Object[] = Array.isArray(value) ? value as Object[] : [value];
     return windows.map((item: Object) => this.checkedWindow(item));
+  }
+
+  /** 读取当前实例地址（只读）。 */
+  currentServerUrl(): string {
+    return this.baseUrl;
+  }
+
+  /** 读取当前登录用户名（只读）。 */
+  currentUserName(): string {
+    return this.userName;
+  }
+
+  /** 当前是否存在有效的内存登录态。 */
+  hasActiveSession(): boolean {
+    return this.baseUrl.length > 0 && this.token.length > 0;
+  }
+
+  /** 将当前登录态通过受控回调传递给局域网电视免密授权提交器，避免向 UI 直接暴露令牌。 */
+  async runWithTvPairingCredentials(
+    submit: (serverUrl: string, accessToken: string) => Promise<void>
+  ): Promise<void> {
+    await submit(this.baseUrl, this.token);
+  }
+
+  /** 智慧屏扫码配对：使用手机端下发的实例地址与访问令牌校验身份并提交登录态。 */
+  async loginWithPairedToken(serverUrl: string, accessToken: string): Promise<MpLoginResult> {
+    const cleanUrl = RustCoreBridge.normalizeServerAddress(serverUrl);
+    const cleanToken = accessToken.trim();
+    if (!cleanUrl || !cleanToken) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: '', isSuperuser: false, avatar: '',
+        message: '配对地址或访问令牌为空'
+      };
+    }
+    const attempt = this.beginLoginAttempt(cleanUrl);
+    const meUrl: string = RustCoreBridge.buildV3EndpointUrl(cleanUrl, ['user', 'current']);
+    const resp: NativeHttpResponse = await this.transport.execute(meUrl, 'GET', cleanToken);
+    if (resp.status < 200 || resp.status >= 300) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: '', isSuperuser: false, avatar: '',
+        message: `配对令牌无效或已过期（HTTP ${resp.status}）`
+      };
+    }
+    const obj = asRec(parseJsonSafe(resp.body));
+    const claims = MoviePilotRepository.jwtClaims(cleanToken);
+    const claimName: string = strVal(claims, 'user_name');
+    const claimSu: boolean = boolVal(claims, 'super_user', false);
+    const userName: string = strVal(obj, 'name', claimName || 'MoviePilot');
+    const isSu: boolean = boolVal(obj, 'is_superuser', claimSu);
+    const avatar: string = strVal(obj, 'avatar');
+    const rawLevel = obj && obj['level'] !== undefined && obj['level'] !== null ? Number(obj['level']) : NaN;
+    const level: number = Number.isFinite(rawLevel) && rawLevel >= 0 ? Math.trunc(rawLevel) : 1;
+    const result: MpLoginResult = {
+      serverUrl: cleanUrl,
+      authAttempt: attempt,
+      success: true,
+      requiresOtp: false,
+      token: cleanToken,
+      userName: userName,
+      isSuperuser: isSu,
+      avatar: avatar,
+      userLevel: level,
+      message: '配对成功'
+    };
+    const committed = await this.commitLogin(result, true, true, null, false, (): boolean => true);
+    if (!committed) {
+      return {
+        success: false, requiresOtp: false, token: '', userName: '', isSuperuser: false, avatar: '',
+        message: '保存配对登录态失败'
+      };
+    }
+    return result;
   }
 
   /** 单时段按旧对象格式保存，多时段按展示顺序写入。 */

@@ -49,7 +49,8 @@ import {
   HarmonyAlbumGridSkeleton,
   harmonyText,
   mpPrimaryText,
-  mpSecondaryText
+  mpSecondaryText,
+  HarmonyDynamicLight
 } from '@moviepilot/design_system';
 import {
   HarmonyPlaybackRequest,
@@ -583,16 +584,17 @@ struct PosterCard {
 @Component
 struct QuickSubscribeEditorSheetHost {
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
+  @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
   @Link visible: boolean;
   @Prop item: MpSubscribeItem | null = null;
 
   build() {
-    Blank().width(0).height(0).bindSheet($$this.visible, this.sheetBuilder(), {
+    Blank().width(0).height(0).bindSheet($$this.visible, this.sheetBuilder(), HarmonyDynamicLight.sheetOptions(this.isDark, {
       detents: [SheetSize.LARGE],
-      preferType: SheetType.BOTTOM,
+      preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
       showClose: false,
       backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
-    })
+    }))
   }
 
   @Builder
@@ -971,13 +973,13 @@ export struct HarmonyDiscoverPage {
   }
 
   private categoriesColumnsTemplate(): string {
-    if (this.windowWidthVp >= 1080) {
-      return '1fr 1fr 1fr 1fr 1fr 1fr';
-    }
-    if (this.windowWidthVp >= 680) {
-      return '1fr 1fr 1fr';
-    }
-    return '1fr 1fr';
+    const contentW = HarmonyAdaptiveLayout.contentWidthVp(
+      this.windowWidthVp,
+      0,
+      0,
+      HarmonyAdaptiveLayout.shouldUseSideNavRail(this.windowWidthVp, this.windowHeightVp)
+    );
+    return HarmonyAdaptiveLayout.discoverCategoriesTemplate(contentW);
   }
 
   private categoryEntries(): CategoryEntryDef[] {
@@ -1963,14 +1965,14 @@ export struct HarmonyDiscoverPage {
             .onClick(() => { this.showModulesSheet = true; })
           }
 
-          Blank().width(0).height(0).bindSheet($$this.showModulesSheet, this.modulesSheetBuilder(), {
+          Blank().width(0).height(0).bindSheet($$this.showModulesSheet, this.modulesSheetBuilder(), HarmonyDynamicLight.sheetOptions(this.isDark, {
             detents: [SheetSize.LARGE],
             preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
             blurStyle: BlurStyle.COMPONENT_THIN,
             dragBar: true,
             showClose: false,
             backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
-          })
+          }))
 
           MusicAlbumArtistSheetHost({
             visible: $showMusicAlbumSheet,
@@ -2489,6 +2491,7 @@ export struct HarmonyMediaServerLibraryPage {
                     .fontColor([mpSecondaryText(this.isDark)])
                     .margin({ left: 8 })
                   TextInput({ placeholder: `搜索「${this.activeLib()?.name ?? '媒体库'}」…`, text: this.keyword })
+                    .keyboardAppearance(HarmonyDynamicLight.keyboardAppearance(this.isDark))
                     .layoutWeight(1)
                     .fontColor(mpPrimaryText(this.isDark))
                     .placeholderColor(mpSecondaryText(this.isDark))
@@ -3636,6 +3639,7 @@ export struct HarmonyGlobalSearchPage {
                 .fontColor([mpSecondaryText(this.isDark)])
                 .margin({ left: 8 })
               TextInput({ placeholder: '搜索媒体、媒体库、人物或合集…', text: this.query })
+                .keyboardAppearance(HarmonyDynamicLight.keyboardAppearance(this.isDark))
                 .layoutWeight(1)
                 .fontColor(mpPrimaryText(this.isDark))
                 .placeholderColor(mpSecondaryText(this.isDark))

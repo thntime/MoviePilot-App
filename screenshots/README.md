@@ -1,10 +1,16 @@
-# MoviePilot-App 三端全原生界面实测图册
+# MoviePilot-App 全端全原生界面实测图册
 
-本图册按平台归档直连真实 MoviePilot V3 后端实例运行的验收截图（全部采用压缩 JPG 格式，共 **130 张**）：
+本图册按平台归档直连真实 MoviePilot V3 后端实例运行的验收截图（全部采用压缩 JPG 格式，共 **193 张**）：
 
-- **[iOS / iPadOS（SwiftUI + Liquid Glass · 61 张）](#iosswiftui--liquid-glass--ios-26-实测验收)**：iPhone 17（iOS 26 模拟器 · 默认「极简石墨」主题）黄金基准界面
+- **[iOS（SwiftUI + Liquid Glass · 61 张）](#iosswiftui--liquid-glass--ios-26-实测验收)**：iPhone 17（iOS 26 模拟器 · 默认「极简石墨」主题）黄金基准界面
+- **[iPadOS（SwiftUI + Liquid Glass · 9 张）](#ipadosswiftui--liquid-glass--ipad-pro-13-inch-实测验收)**：iPad Pro 13-inch (M5)（iPadOS 26 模拟器 · 横屏 Liquid Glass 原生侧栏工作台、6 列探索墙、双列订阅、Bento 双列仪表盘与竖屏悬浮胶囊导航）
+- **[tvOS / Apple TV（SwiftUI + Liquid Glass + AetherEngine · 16 张）](#tvos--apple-tvswiftui--liquid-glass--aetherengine--tvos-272-实测验收)**：Apple TV 4K（1080p 模拟器 · 官方真实 Logo、全幅羽化背景、Liquid Glass 交互、剧集分季→单季全集三层详情与你可能喜欢、弹出式订阅浮层、全屏音乐歌词与 AetherEngine 实时播放）
 - **[Android（Jetpack Compose + Material 3 Expressive · 28 张）](#androidjetpack-compose--material-3-expressive--api-35-实测验收)**：Android 15（API 35 硬件加速模拟器）实测界面
-- **[HarmonyOS NEXT（ArkUI + 动态光感 · 41 张）](#harmonyos-nextarkui--动态光感--api-26-实测验收)**：HarmonyOS 7（API 26 `Mate 90 Pro` 模拟器）实测界面
+- **[Android TV（独立 Leanback Compose + MPV · 11 张）](#android-tv独立-leanback-compose--mpv--1080p-实测验收)**：1920×1080 大屏实测界面（与 Apple TV 一致的暗夜光学玻璃美学、首页/详情零模糊全幅高清羽化背景、竖向扫码配对卡片、6 列无边框海报墙、三层剧集分季详情、带海报宽幅订阅操作浮层、7 天玻璃周历 + 2 列横版日历与 5 列 1:1 音乐墙）
+- **[HarmonyOS NEXT 手机（ArkUI + 动态光感 · 41 张）](#harmonyos-nextarkui--动态光感--api-26-实测验收)**：HarmonyOS 7（API 26 `Mate 90 Pro` 模拟器）实测界面
+- **[HarmonyOS NEXT 折叠屏（Mate X6 折合 / 展开 / 悬停观影 · 8 张）](#harmonyos-next-折叠屏mate-x6-折合--展开--悬停观影--api-26-实测验收)**：HarmonyOS 7（API 26 `Mate X6` 折叠屏模拟器 · 折合态 4+1 底栏与展开态左侧导航轨零状态丢失动态切换、半折叠横屏物理折痕避让「悬停观影」分屏播控）
+- **[HarmonyOS NEXT 平板（MatePad Pro 13 宽屏工作台 · 8 张）](#harmonyos-next-平板matepad-pro-13--api-26-实测验收)**：HarmonyOS 7（API 26 `MatePad Pro 13` 13.2" 平板模拟器 · 左侧常驻导航轨、6 列探索墙、4 列仪表盘统计与双列更多工作台）
+- **[HarmonyOS NEXT 智慧屏（独立 `tv_entry` ArkUI + AVPlayer · 11 张）](#harmonyos-next-智慧屏独立-tv_entry-arkui--avplayer--api-26-实测验收)**：HarmonyOS 7（API 26 模拟器横屏大屏实测 · 竖向原生 `QRCode` 免密配对、零模糊全幅高清羽化背景、三层剧集分季详情、带海报宽幅玻璃订阅浮层、7 天玻璃周历与 5 列 1:1 音乐专辑墙）
 
 ---
 
@@ -107,6 +113,26 @@
 | 插件数据页（猫眼票房排行） | | |
 | :---: | :---: | :---: |
 | ![猫眼排行](ios/native-v2-live-plugin-page-maoyan.jpg) | | |
+
+---
+
+## iPadOS（SwiftUI + Liquid Glass · iPad Pro 13-inch 实测验收）
+
+以下 9 张截图采集自 **iPad Pro 13-inch (M5)（iPadOS 26 模拟器）** 直连真实 MoviePilot V3 后端实例运行界面，完整展示横屏 `sidebarAdaptable` Liquid Glass 侧边栏工作台（含发现、订阅、我的、更多、搜索及订阅日历/站点资源/下载/文件管理/整理历史直达）、6 列探索海报墙、双列订阅进度卡片、Bento 双列仪表盘与 3D 社区勋章、6 列更多快捷诊断与竖屏顶部悬浮液态玻璃胶囊导航。
+
+### 横屏侧栏工作台、多列网格、沉浸详情与竖屏适配
+
+| 横屏发现首页（Liquid Glass 侧栏） | 横屏分类探索（6 列海报墙） | 横屏媒体详情（全幅剧照与演职员） |
+| :---: | :---: | :---: |
+| ![iPadOS横屏发现](ipados/01-landscape-discover.jpg) | ![iPadOS横屏探索](ipados/02-landscape-explore.jpg) | ![iPadOS横屏详情](ipados/03-landscape-detail.jpg) |
+
+| 横屏我的订阅（双列进度卡片） | 横屏我的仪表盘（Bento 双列 + 勋章） | 横屏更多总枢纽（6 列快捷工具） |
+| :---: | :---: | :---: |
+| ![iPadOS横屏订阅](ipados/04-landscape-subscriptions.jpg) | ![iPadOS横屏仪表盘](ipados/05-landscape-dashboard.jpg) | ![iPadOS横屏更多](ipados/06-landscape-more.jpg) |
+
+| 横屏系统设置中心 | 竖屏发现首页（顶部悬浮胶囊导航） | 竖屏我的仪表盘（Bento 双列） |
+| :---: | :---: | :---: |
+| ![iPadOS横屏设置](ipados/07-landscape-settings.jpg) | ![iPadOS竖屏发现](ipados/08-portrait-discover.jpg) | ![iPadOS竖屏仪表盘](ipados/09-portrait-dashboard.jpg) |
 
 ---
 
@@ -233,3 +259,131 @@
 | Emby 媒体库详情（相似 / 链接 / 媒体信息） | 订阅文件详情与入库播放 | |
 | :---: | :---: | :---: |
 | ![HarmonyOS媒体库详情](harmony/40-mediaserver-detail.jpg) | ![HarmonyOS订阅文件详情](harmony/41-subscribe-files.jpg) | |
+
+---
+
+## HarmonyOS NEXT 折叠屏（Mate X6 折合 / 展开 / 悬停观影 · API 26 实测验收）
+
+以下 8 张截图采集自 **HarmonyOS 7.0.0（API 26，`Mate X6` 折叠屏模拟器）** 直连真实 MoviePilot V3 后端与 Emby 媒体库的实测界面。通过 `@kit.ArkUI` `display.isFoldable()`、`foldStatusChange`、`foldDisplayModeChange`、`getCurrentFoldCreaseRegion()` 与单一持久化 `Tabs` 宿主，实现折合态（外屏 4+1 分体底栏）与展开态（内屏左侧常驻导航轨 + 多列内容）的**零状态丢失动态形态自适应**，并在半折叠横屏下依据真实物理折痕坐标自动开启**「悬停观影」上下分屏播控**（上半屏纯享画面、折痕区无遮挡留白、下半屏桌面播控台）。
+
+### 折合 / 展开无缝形态切换、展开态核心页面与半折叠悬停观影
+
+| 折合态外屏发现（自动切回 4+1 底栏） | 展开态内屏发现（左侧导航轨 + 全幅剧照） | 展开态分类探索（4 列高清海报墙） |
+| :---: | :---: | :---: |
+| ![鸿蒙折叠屏折合发现](harmony-foldable/01-folded-discover.jpg) | ![鸿蒙折叠屏展开发现](harmony-foldable/02-unfolded-discover.jpg) | ![鸿蒙折叠屏展开探索](harmony-foldable/03-unfolded-explore.jpg) |
+
+| 展开态媒体详情（沉浸主视觉与演职员） | 展开态我的订阅（双列进度卡片） | 展开态我的仪表盘（5 列勋章 + 2×2 统计） |
+| :---: | :---: | :---: |
+| ![鸿蒙折叠屏展开详情](harmony-foldable/04-unfolded-detail.jpg) | ![鸿蒙折叠屏展开订阅](harmony-foldable/05-unfolded-subscribe.jpg) | ![鸿蒙折叠屏展开仪表盘](harmony-foldable/06-unfolded-dashboard.jpg) |
+
+| 展开态更多总枢纽 | 半折叠横屏「悬停观影」（真实物理折痕分屏播控） | |
+| :---: | :---: | :---: |
+| ![鸿蒙折叠屏展开更多](harmony-foldable/07-unfolded-more.jpg) | ![鸿蒙折叠屏悬停观影](harmony-foldable/08-hover-video-player.jpg) | |
+
+---
+
+## HarmonyOS NEXT 平板（MatePad Pro 13 · API 26 实测验收）
+
+以下 8 张截图采集自 **HarmonyOS 7.0.0（API 26，`MatePad Pro 13` 13.2" 2880×1920 平板模拟器）** 直连真实 MoviePilot V3 后端实例运行界面。入口模块正式声明 `deviceTypes: ["phone", "tablet"]` 与 `supportWindowMode: ["fullscreen", "split", "floating"]`，在平板横屏下自动切换为左侧常驻动态光感导航轨、居中宽幅内容栅格（探索 6 列海报墙、仪表盘 4 列媒体统计 + 7 枚勋章单行展示、更多页 6 列快捷诊断 + 双栏分组工作台），并支持分屏与自由多窗自动重排。
+
+### 13.2" 平板宽屏侧栏工作台、多列片库、双栏更多与设置
+
+| 平板发现首页（左侧导航轨 + 全幅 Hero） | 平板发现滚动（媒体库 + 6 列分类入口） | 平板分类探索（6 列多源海报墙） |
+| :---: | :---: | :---: |
+| ![鸿蒙平板发现首页](harmony-tablet/01-discover.jpg) | ![鸿蒙平板发现分类](harmony-tablet/02-discover-categories.jpg) | ![鸿蒙平板分类探索](harmony-tablet/03-explore.jpg) |
+
+| 平板剧集详情（左对齐标题与操作栏 + 分季） | 平板我的订阅（多列进度卡片） | 平板我的仪表盘（4 列统计 + 单行 7 勋章） |
+| :---: | :---: | :---: |
+| ![鸿蒙平板剧集详情](harmony-tablet/04-detail.jpg) | ![鸿蒙平板我的订阅](harmony-tablet/05-subscribe.jpg) | ![鸿蒙平板仪表盘](harmony-tablet/06-dashboard.jpg) |
+
+| 平板更多工作台（6 列快捷工具 + 双栏分组） | 平板系统设置中心 | |
+| :---: | :---: | :---: |
+| ![鸿蒙平板更多工作台](harmony-tablet/07-more.jpg) | ![鸿蒙平板设置中心](harmony-tablet/08-settings.jpg) | |
+
+---
+
+## tvOS / Apple TV（SwiftUI + Liquid Glass + AetherEngine · tvOS 27.2 实测验收）
+
+以下 16 张截图采集自 **Apple TV 4K（3rd generation · 1080p）tvOS 27.2 模拟器** 直连真实 MoviePilot V3 后端与 Emby 媒体库的实测界面，全面采用 **MoviePilot 官方同源 BrandMark Logo**、**Apple TV 光学 Liquid Glass 材质**、**100% 全幅动态羽化背景** 与 **无边框海报墙**；剧集详情完整支持 **分季海报下钻 → 单季详情页（返回剧集面包屑 + 3 列本季全集）→ 单集播放** 与 **「你可能喜欢」关联推荐**，订阅卡片零内嵌按钮（点击弹出遥控器直觉玻璃操作浮层）。
+
+### 连接配对、影院首页、媒体库与三层剧集详情
+
+| 手机扫码配对与局域网发现 | 影院首页（全幅动态背景 + 继续观看） | 媒体库 6 列无边框海报墙 |
+| :---: | :---: | :---: |
+| ![tvOS连接服务](tvos/01-connect.jpg) | ![tvOS影院首页](tvos/02-home.jpg) | ![tvOS媒体库](tvos/03-library.jpg) |
+
+| 剧集详情（分季海报 + 你可能喜欢） | 单季详情页（返回剧集面包屑 + 3 列本季全集） | 家庭成员快速切换 |
+| :---: | :---: | :---: |
+| ![tvOS剧集详情](tvos/14-detail.jpg) | ![tvOS单季详情](tvos/15-detail-season.jpg) | ![tvOS账号切换](tvos/12-profile.jpg) |
+
+### 订阅海报墙、弹出式操作浮层、追剧日历与收藏搜索
+
+| 我的订阅（纯净无按钮海报墙） | 点击弹出 Liquid Glass 操作浮层 | 发现订阅（一键添加订阅） |
+| :---: | :---: | :---: |
+| ![tvOS我的订阅](tvos/04-subscribe.jpg) | ![tvOS订阅操作浮层](tvos/05-subscribe-sheet.jpg) | ![tvOS发现订阅](tvos/06-subscribe-add.jpg) |
+
+| 订阅日历（一体化玻璃周历与排期） | 合集与个人收藏 | 分屏搜索（热门预填 + 实时检索） |
+| :---: | :---: | :---: |
+| ![tvOS订阅日历](tvos/07-calendar.jpg) | ![tvOS合集与收藏](tvos/08-collections.jpg) | ![tvOS分屏搜索](tvos/11-search.jpg) |
+
+### 极简设置、全屏音乐歌词与 AetherEngine 实时播放
+
+| 极简偏好设置（Liquid Glass 分栏） | 音乐专辑浏览（无边框方形封面） | 全屏音乐播放器与羽化歌词 |
+| :---: | :---: | :---: |
+| ![tvOS偏好设置](tvos/13-settings.jpg) | ![tvOS音乐浏览](tvos/09-music.jpg) | ![tvOS全屏音乐播放器](tvos/10-music-player.jpg) |
+
+| AetherEngine 实时播放与章节轨 | | |
+| :---: | :---: | :---: |
+| ![tvOS视频播放](tvos/16-video-player.jpg) | | |
+
+---
+
+## Android TV（独立 Leanback Compose + MPV · 1080p 实测验收）
+
+以下 11 张截图采集自独立 Android TV 模块（`android/tv`，`com.moviepilot.app.tv`）在 1920×1080 横屏模拟器中直连真实 MoviePilot V3 后端与 Emby 媒体库的实测界面。严格对标 Apple TV 光学液态玻璃视觉体系：首页与媒体详情采用零模糊 100% 全出血高清剧照羽化背景、莹白高亮主按钮与轻烟熏玻璃胶囊导航、真正无边框 6 列海报墙、带海报宽幅订阅操作浮层、一体化 7 天玻璃周历 + 2 列横版日历卡片及 5 列舒展 1:1 音乐墙，并专为 Android TV D-Pad 遥控器与 MPV 4K 硬件解码深度适配。
+
+### 扫码配对、影院首页、媒体库与三层剧集详情
+
+| 手机扫码免密配对与局域网发现 | 影院首页（全幅羽化背景 + 继续观看） | 媒体库 6 列无边框海报墙 |
+| :---: | :---: | :---: |
+| ![AndroidTV扫码配对](android-tv/01-connect.jpg) | ![AndroidTV影院首页](android-tv/02-home.jpg) | ![AndroidTV媒体库](android-tv/03-library.jpg) |
+
+| 剧集详情（分季海报 + 收藏） | 单季详情页（返回剧集面包屑 + 3 列本季全集） | 成员与极简电视设置 |
+| :---: | :---: | :---: |
+| ![AndroidTV剧集详情](android-tv/04-detail.jpg) | ![AndroidTV单季详情](android-tv/05-detail-season.jpg) | ![AndroidTV设置](android-tv/11-profile.jpg) |
+
+### 订阅海报墙、弹出式操作浮层、追剧日历、音乐与搜索
+
+| 我的订阅（纯净无按钮海报墙） | 点击弹出居中玻璃操作浮层 | 30 天追剧日历 |
+| :---: | :---: | :---: |
+| ![AndroidTV我的订阅](android-tv/06-subscribe.jpg) | ![AndroidTV订阅操作浮层](android-tv/07-subscribe-sheet.jpg) | ![AndroidTV追剧日历](android-tv/08-calendar.jpg) |
+
+| 客厅音乐中心（1:1 专辑封面墙） | 遥控器聚合搜索（实时结果） | |
+| :---: | :---: | :---: |
+| ![AndroidTV音乐](android-tv/09-music.jpg) | ![AndroidTV搜索](android-tv/10-search.jpg) | |
+
+---
+
+## HarmonyOS NEXT 智慧屏（独立 `tv_entry` ArkUI + AVPlayer · API 26 实测验收）
+
+以下 11 张截图采集自独立鸿蒙智慧屏模块（`harmony/tv_entry`，发布产物严格限定 `deviceTypes: ["tv"]`）在 HarmonyOS 7.0.0（API 26）横屏模拟器直连真实 MoviePilot V3 后端与 Emby 媒体库的实测界面。与 Apple TV / Android TV 共享同一套暗夜光学液态玻璃视觉与零模糊全出血高清剧照羽化背景，支持竖向原生 `QRCode` 扫码免密配对、方向键焦点导航、三层剧集分季详情、带海报宽幅玻璃订阅操作浮层、7 天玻璃周历 + 2 列横版日历、5 列 1:1 音乐专辑墙，以及 `@kit.MediaKit` `AVPlayer` 4K 硬解与全屏歌词。
+
+### 扫码配对、影院首页、媒体库与三层剧集详情
+
+| 鸿蒙原生 QRCode 扫码免密配对 | 影院首页（全幅羽化背景 + 继续观看） | 媒体库 6 列无边框海报墙 |
+| :---: | :---: | :---: |
+| ![鸿蒙智慧屏扫码配对](harmony-tv/01-connect.jpg) | ![鸿蒙智慧屏影院首页](harmony-tv/02-home.jpg) | ![鸿蒙智慧屏媒体库](harmony-tv/03-library.jpg) |
+
+| 剧集详情（分季海报 + 收藏） | 单季详情页（返回剧集面包屑 + 3 列本季全集） | 成员与极简智慧屏设置 |
+| :---: | :---: | :---: |
+| ![鸿蒙智慧屏剧集详情](harmony-tv/04-detail.jpg) | ![鸿蒙智慧屏单季详情](harmony-tv/05-detail-season.jpg) | ![鸿蒙智慧屏设置](harmony-tv/11-profile.jpg) |
+
+### 订阅海报墙、弹出式操作浮层、追剧日历、音乐与搜索
+
+| 我的订阅（纯净无按钮海报墙） | 点击弹出居中玻璃操作浮层 | 30 天追剧日历 |
+| :---: | :---: | :---: |
+| ![鸿蒙智慧屏我的订阅](harmony-tv/06-subscribe.jpg) | ![鸿蒙智慧屏订阅操作浮层](harmony-tv/07-subscribe-sheet.jpg) | ![鸿蒙智慧屏追剧日历](harmony-tv/08-calendar.jpg) |
+
+| 客厅音乐中心（1:1 专辑封面墙） | 遥控器聚合搜索（实时结果） | |
+| :---: | :---: | :---: |
+| ![鸿蒙智慧屏音乐](harmony-tv/09-music.jpg) | ![鸿蒙智慧屏搜索](harmony-tv/10-search.jpg) | |

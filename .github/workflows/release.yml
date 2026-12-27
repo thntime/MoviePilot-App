@@ -6,17 +6,17 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: '需要同版本重建或发布的 Release 标签（如 v2.0.5）'
+        description: '需要同版本重建或发布的 Release 标签（如 v2.2.0）'
         required: true
         type: string
-        default: v2.0.5
+        default: v2.2.0
       rebuild_existing:
-        description: '若该标签 Release 已存在，确认覆盖更新其三端安装包与校验文件'
+        description: '若该标签 Release 已存在，确认覆盖更新其全端安装包与校验文件'
         required: true
         type: boolean
         default: false
       skip_ios:
-        description: '跳过 iOS 打包（macOS 运行器不可用时只发 Android 与鸿蒙）'
+        description: '跳过 Apple（iOS / tvOS）打包（macOS 运行器不可用时只发 Android 与鸿蒙）'
         required: false
         type: boolean
         default: false
@@ -115,11 +115,11 @@ jobs:
         include:
           - variant: standard
             runner: xcode-27
-            lockfile: ios/MoviePilot.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+            lockfile: apple/MoviePilot.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
             suffix: ios-unsigned
           - variant: legacy
             runner: macos-26
-            lockfile: ios/Package.legacy.resolved
+            lockfile: apple/Package.legacy.resolved
             suffix: ios-legacy-unsigned
     timeout-minutes: 30
     steps:
@@ -144,8 +144,8 @@ jobs:
       - name: Cache SwiftPM core build
         uses: actions/cache@v6
         with:
-          path: ios/.build
-          key: swiftpm-core-${{ runner.os }}-${{ hashFiles('ios/Package.swift', 'ios/Sources/**/*.swift', 'ios/Tests/**/*.swift') }}
+          path: apple/.build
+          key: swiftpm-core-${{ runner.os }}-${{ hashFiles('apple/Package.swift', 'apple/Sources/**/*.swift', 'apple/Tests/**/*.swift') }}
           restore-keys: |
             swiftpm-core-${{ runner.os }}-
       - name: Run Swift core tests
@@ -161,6 +161,34 @@ jobs:
         with:
           name: ios-release-assets-${{ matrix.variant }}
           path: artifacts/MoviePilot-${{ needs.prepare.outputs.version }}-${{ matrix.suffix }}.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+  build-tvos:
+    needs: prepare
+    if: ${{ !inputs.skip_ios }}
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Cache Xcode SwiftPM dependencies
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/SourcePackages
+          key: spm-packages-${{ runner.os }}-tvos-${{ hashFiles('apple/MoviePilot.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            spm-packages-${{ runner.os }}-tvos-
+            spm-packages-${{ runner.os }}-standard-
+      - name: Build and verify unsigned Apple TV (tvOS) IPA
+        env:
+          CLONED_SOURCE_PACKAGES_DIR: ${{ runner.temp }}/SourcePackages
+        run: bash tools/ios/build-tvos-ipa.sh "${{ needs.prepare.outputs.version }}" artifacts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tvos-release-assets
+          path: artifacts/MoviePilot-${{ needs.prepare.outputs.version }}-tvos-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
 
@@ -195,7 +223,7 @@ jobs:
           tool: cargo-ndk
       - name: Add Rust Android targets
         run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-      - name: Build and verify Android Release APKs (arm64-v8a & universal)
+      - name: Build and verify Android Release APKs (Phone & Android TV)
         env:
           BUILD_UNIVERSAL: '1'
           SKIP_ANDROID_LINT: '1'
@@ -244,7 +272,7 @@ jobs:
           key: ohpm-${{ runner.os }}-${{ hashFiles('harmony/**/oh-package.json5') }}
           restore-keys: |
             ohpm-${{ runner.os }}-
-      - name: Build and verify HarmonyOS NEXT HAP
+      - name: Build and verify HarmonyOS NEXT HAPs (Phone & HarmonyOS TV)
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 meson ninja-build
           rustup target add aarch64-unknown-linux-ohos
@@ -257,7 +285,8 @@ jobs:
           retention-days: 7
 
   publish-release:
-    needs: [prepare, build-android, build-harmony]
+    needs: [prepare, build-ios, build-tvos, build-android, build-harmony]
+    if: ${{ always() && needs.prepare.result == 'success' && needs.build-android.result == 'success' && needs.build-harmony.result == 'success' && (needs.build-ios.result == 'success' || (inputs.skip_ios && needs.build-ios.result == 'skipped')) && (needs.build-tvos.result == 'success' || (inputs.skip_ios && needs.build-tvos.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -278,7 +307,7 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Verify tri-platform artifacts and generate SHA256SUMS
+      - name: Verify multiplatform artifacts and generate SHA256SUMS
         working-directory: release-assets
         shell: bash
         run: |
@@ -286,14 +315,18 @@ jobs:
           if [[ "${{ inputs.skip_ios }}" != "true" ]]; then
             test -f "MoviePilot-${RELEASE_VERSION}-ios-unsigned.ipa"
             test -f "MoviePilot-${RELEASE_VERSION}-ios-legacy-unsigned.ipa"
+            test -f "MoviePilot-${RELEASE_VERSION}-tvos-unsigned.ipa"
           fi
           test -f "MoviePilot-${ANDROID_VERSION}-android-arm64-v8a.apk"
           test -f "MoviePilot-${ANDROID_VERSION}-android-universal.apk"
+          test -f "MoviePilot-${ANDROID_VERSION}-android-tv-arm64-v8a.apk"
+          test -f "MoviePilot-${ANDROID_VERSION}-android-tv-universal.apk"
           test -f "MoviePilot-${HARMONY_VERSION}-harmony-unsigned.hap"
+          test -f "MoviePilot-${HARMONY_VERSION}-harmony-tv-unsigned.hap"
           if [[ "${{ inputs.skip_ios }}" != "true" ]]; then
-            echo "本次包含 iOS 标准版与兼容版包"
+            echo "本次包含 iOS 标准版、兼容版与 tvOS 包"
           else
-            echo "本次不含 iOS 包（macOS 运行器不可用），只发布 Android 与鸿蒙"
+            echo "本次不含 iOS / tvOS 包（macOS 运行器不可用），只发布 Android 与鸿蒙"
           fi
           sha256sum MoviePilot-* > SHA256SUMS
           sha256sum -c SHA256SUMS

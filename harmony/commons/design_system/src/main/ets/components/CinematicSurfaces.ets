@@ -1,6 +1,7 @@
 import { GeneratedDesignTokens } from '../tokens/GeneratedTokens';
 import { HarmonyAppearanceStore } from '../store/AppearanceStore';
 import { harmonyText, HARMONY_LOCALE_OPTIONS, HarmonyLocaleOption } from '../store/HarmonyAppLanguage';
+import { HarmonyAdaptiveLayout } from './AdaptiveBreakpoints';
 import {
   HarmonyMotionTokens,
   HarmonySurfaceModifier,
@@ -113,7 +114,7 @@ export class PetCardEdge implements AttributeModifier<CommonAttribute> {
   }
 
   measure(area: Area): void {
-    this.row = [this.id, Number(area.globalPosition.x), Number(area.globalPosition.y), Number(area.width)];
+    this.row = [this.id, Number(area.globalPosition.x), Number(area.globalPosition.y), Number(area.width), Number(area.height)];
     this.publish();
   }
 
@@ -558,6 +559,7 @@ export struct HarmonyPageHeader {
 export struct HarmonyPillTabBar {
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
+  @StorageLink(HarmonyAppearanceStore.KEY_DYNAMIC_LIGHT) dynamicLight: boolean = true;
   @Prop tabs: string[] = [];
   @Prop @Watch('onSelectedChanged') selectedIndex: number = 0;
   @Prop scrollable: boolean = false;
@@ -599,8 +601,8 @@ export struct HarmonyPillTabBar {
       .borderRadius(21)
       .backgroundColor(this.selectedIndex === idx ? this.accentHex : HarmonyThemeColors.chipFill(this.isDark))
       .border({
-        width: this.selectedIndex === idx ? 0 : 0.6,
-        color: HarmonyThemeColors.borderSubtle(this.isDark),
+        width: this.selectedIndex === idx ? 0 : 0.65,
+        color: this.selectedIndex === idx ? Color.Transparent : HarmonyThemeColors.borderSubtle(this.isDark),
         radius: 21
       })
       .animation({ duration: HarmonyMotionTokens.DURATION_SHORT, curve: HarmonyMotionTokens.CURVE_STANDARD })
@@ -645,6 +647,7 @@ export struct HarmonyPillTabBar {
 export struct HarmonySegmentedSwitch {
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
+  @StorageLink(HarmonyAppearanceStore.KEY_DYNAMIC_LIGHT) dynamicLight: boolean = true;
   @Prop options: string[] = [];
   @Prop selectedIndex: number = 0;
   onSelect: (index: number) => void = () => {};
@@ -675,8 +678,8 @@ export struct HarmonySegmentedSwitch {
     .width('100%')
     .padding(3)
     .borderRadius(22)
-    .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
-    .border({ width: 0.6, color: HarmonyThemeColors.borderSubtle(this.isDark), radius: 22 })
+    .clip(true)
+    .attributeModifier(new HarmonySurfaceModifier(this.isDark, 'pill', 22, this.accentHex, true, this.dynamicLight))
   }
 }
 
@@ -812,6 +815,7 @@ export struct HarmonyBottomNavBar {
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
   @StorageLink(HarmonyAppearanceStore.KEY_DYNAMIC_LIGHT) dynamicLight: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_SAFE_BOTTOM_VP) safeBottomVp: number = 16;
+  @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_WIDTH_VP) windowWidthVp: number = 412;
   @StorageLink(HarmonyAppearanceStore.KEY_WINDOW_HEIGHT_VP) windowHeightVp: number = 892;
   @Prop selectedTab: HarmonyMainTab = 'discover';
   @Prop @Watch('onCollapsedChanged') collapsed: boolean = false;
@@ -862,10 +866,14 @@ export struct HarmonyBottomNavBar {
   }
 
   private isCompact(): boolean {
-    return this.windowHeightVp > 0 && this.windowHeightVp < 480;
+    return (this.windowHeightVp > 0 && this.windowHeightVp < 480) ||
+      HarmonyAdaptiveLayout.isCompactSquare(this.windowWidthVp, this.windowHeightVp);
   }
 
   private barHeightVp(): number {
+    if (HarmonyAdaptiveLayout.isCompactSquare(this.windowWidthVp, this.windowHeightVp)) {
+      return 50;
+    }
     return this.isCompact() ? 54 : 60;
   }
 
@@ -1068,7 +1076,7 @@ export struct HarmonySideNavRail {
   }
 
   private isCompact(): boolean {
-    return this.windowHeightVp > 0 && this.windowHeightVp < 480;
+    return this.windowHeightVp > 0 && this.windowHeightVp < 520;
   }
 
   build() {
@@ -1135,6 +1143,13 @@ export struct HarmonySideNavRail {
             .backgroundColor(this.selectedTab === tab
               ? HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '30' : '1E')
               : Color.Transparent)
+            .border({
+              width: this.selectedTab === tab ? 0.75 : 0,
+              color: this.selectedTab === tab
+                ? HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '66' : '44')
+                : Color.Transparent,
+              radius: this.isCompact() ? 14 : 18
+            })
             .hoverEffect(HoverEffect.Highlight)
             .focusable(true)
             .accessibilityText(harmonyMainTabAccessibility(tab, this.selectedTab, this.locale, this.getUIContext()))
@@ -1149,7 +1164,7 @@ export struct HarmonySideNavRail {
       .layoutWeight(1)
       .width('100%')
     }
-    .width(84 + this.safeLeftVp)
+    .width(HarmonyAdaptiveLayout.SIDE_RAIL_BASE_WIDTH_VP + this.safeLeftVp)
     .height('100%')
     .padding({ left: this.safeLeftVp, bottom: Math.max(8, this.safeBottomVp) })
     .expandSafeArea(
@@ -1311,8 +1326,8 @@ export struct FloatingAiMascotButton {
   }
 
   private dockBounds(): [number, number] {
-    const railWidth = (this.breakpoint === 'md' || this.breakpoint === 'lg')
-      ? (84 + this.safeLeftVp)
+    const railWidth = HarmonyAdaptiveLayout.shouldUseSideNavRail(this.windowWidthVp, this.windowHeightVp)
+      ? (HarmonyAdaptiveLayout.SIDE_RAIL_BASE_WIDTH_VP + this.safeLeftVp)
       : this.safeLeftVp;
     const availW = Math.max(200, this.windowWidthVp - railWidth - this.safeRightVp);
     const minDx = Math.min(0, -(availW - 56 - this.baseRight - 8));

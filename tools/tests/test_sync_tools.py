@@ -20,7 +20,7 @@ class SyncToolsTests(unittest.TestCase):
 
     def test_generated_token_files_exist_for_all_three_platforms(self):
         for rel in [
-            "ios/NativeDesignSystem/GeneratedTokens.swift",
+            "apple/NativeDesignSystem/GeneratedTokens.swift",
             "android/design-system/src/main/java/com/moviepilot/designsystem/GeneratedTokens.kt",
             "harmony/commons/design_system/src/main/ets/tokens/GeneratedTokens.ets",
         ]:
@@ -39,8 +39,8 @@ class SyncToolsTests(unittest.TestCase):
         for path in (
             "android/design-system/src/main/res/values/moviepilot_strings.xml",
             "harmony/entry/src/main/resources/base/element/string.json",
-            "ios/Sources/MoviePilotCore/Resources/en.lproj/Localizable.strings",
-            "ios/MoviePilotWidgets/Resources/en.lproj/Localizable.strings",
+            "apple/Sources/MoviePilotCore/Resources/en.lproj/Localizable.strings",
+            "apple/MoviePilotWidgets/Resources/en.lproj/Localizable.strings",
         ):
             self.assertTrue((ROOT / path).is_file(), path)
 
@@ -59,7 +59,7 @@ class SyncToolsTests(unittest.TestCase):
         for rel in [
             "shared/plugin-shell/manifest.json",
             "shared/plugin-shell/plugin-shell.html",
-            "ios/MoviePilot/Resources/PluginShell/plugin-shell.html",
+            "apple/MoviePilot/Resources/PluginShell/plugin-shell.html",
             "android/core-plugin-host/src/main/assets/plugin_shell/plugin-shell.html",
             "harmony/entry/src/main/resources/rawfile/plugin_shell/plugin-shell.html",
         ]:
@@ -81,7 +81,7 @@ class SyncToolsTests(unittest.TestCase):
 
         readme = (ROOT / "screenshots/README.md").read_text(encoding="utf-8")
         refs = set(re.findall(r"!\[[^\]]*\]\(([^)]+)\)", readme))
-        for sub in ("ios", "android", "harmony"):
+        for sub in ("ios", "tvos", "android", "android-tv", "harmony", "harmony-tv"):
             on_disk = {
                 f"{sub}/{p.name}"
                 for p in (ROOT / "screenshots" / sub).iterdir()
@@ -127,6 +127,20 @@ class SyncToolsTests(unittest.TestCase):
                 verify_apk_mod.verify_apk(debug_apk, "2.0.5", ["arm64-v8a"], True)
             report_rel = verify_apk_mod.verify_apk(release_apk, "2.0.5", ["arm64-v8a"], True)
             self.assertEqual(report_rel["expectedVersion"], "2.0.5")
+
+            # Android TV 独立 APK 变体：要求 Leanback 与 tv 包名，不要求手机端勋章/品牌库
+            tv_apk = Path(tmp) / "tv-release-signed.apk"
+            with zipfile.ZipFile(tv_apk, "w") as zf:
+                zf.writestr(
+                    "AndroidManifest.xml",
+                    b"manifest\x00com.moviepilot.app.tv\x00android.software.leanback\x002.2.0\x00",
+                )
+                zf.writestr("classes.dex", b"dex\n039\x00")
+                zf.writestr("lib/arm64-v8a/libmoviepilot_core.so", b"\x7fELF")
+                zf.writestr("META-INF/CERT.RSA", b"CERT:CN=MoviePilot,OU=TV,O=MoviePilot,C=CN")
+            report_tv = verify_apk_mod.verify_apk(tv_apk, "2.2.0", ["arm64-v8a"], True, variant="tv")
+            self.assertEqual(report_tv["variant"], "tv")
+            self.assertEqual(report_tv["expectedVersion"], "2.2.0")
 
 
 if __name__ == "__main__":
