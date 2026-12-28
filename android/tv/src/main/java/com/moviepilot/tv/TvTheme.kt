@@ -6,12 +6,13 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -30,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
@@ -47,7 +49,10 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
@@ -87,11 +92,13 @@ object TvPalette {
     val TextMuted = Color(0x78C8D0E4)
 }
 
+/** 遥控器顶栏可访问的独立页面。 */
 enum class TvNavTab(val label: String) {
     Home("首页"),
     Library("媒体库"),
     Subscribe("订阅"),
     Calendar("日历"),
+    Collections("合集"),
     Music("音乐"),
     Search("搜索"),
 }
@@ -207,12 +214,12 @@ fun TvTopNavigationBar(
     modifier: Modifier = Modifier,
 ) {
     val primaryTabs = remember {
-        listOf(TvNavTab.Home, TvNavTab.Library, TvNavTab.Subscribe, TvNavTab.Calendar, TvNavTab.Music)
+        listOf(TvNavTab.Home, TvNavTab.Library, TvNavTab.Subscribe, TvNavTab.Calendar, TvNavTab.Collections, TvNavTab.Music)
     }
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 48.dp, vertical = 20.dp),
+            .padding(horizontal = 48.dp, vertical = 26.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // 左侧官方 BrandMark
@@ -275,9 +282,8 @@ fun TvTopNavigationBar(
                         .clip(CircleShape)
                         .background(bg)
                         .onFocusChanged { isFocused = it.isFocused }
-                        .focusable()
                         .clickable { onSelectTab(tab) }
-                        .padding(horizontal = 18.dp, vertical = 8.dp),
+                        .padding(horizontal = 13.dp, vertical = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -321,7 +327,6 @@ fun TvTopNavigationBar(
                     .clip(CircleShape)
                     .background(if (profFocused) TvPalette.PrimaryFill else Color.Transparent)
                     .onFocusChanged { profFocused = it.isFocused }
-                    .focusable()
                     .clickable(onClick = onOpenProfile)
                     .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -372,7 +377,6 @@ private fun TvCapsuleIconButton(
             .clip(CircleShape)
             .background(bg)
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -403,11 +407,12 @@ fun <T> TvSegmentedBar(
             var focused by remember { mutableStateOf(false) }
             val bg = when {
                 focused -> TvPalette.PrimaryFill
-                isSelected -> Color(0xE8F5F7FA)
+                isSelected -> Color(0xFF344E7C)
                 else -> Color.Transparent
             }
             val fg = when {
-                focused || isSelected -> TvPalette.PrimaryInk
+                focused -> TvPalette.PrimaryInk
+                isSelected -> Color.White
                 else -> TvPalette.TextSecondary
             }
             Box(
@@ -415,7 +420,6 @@ fun <T> TvSegmentedBar(
                     .clip(CircleShape)
                     .background(bg)
                     .onFocusChanged { focused = it.isFocused }
-                    .focusable()
                     .clickable { onSelect(item) }
                     .padding(horizontal = 16.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center,
@@ -434,7 +438,7 @@ fun <T> TvSegmentedBar(
 
 /**
  * 通用 TV 光学玻璃胶囊按钮：
- * - primary = true：Apple TV 标志性莹白高亮按钮（白底黑字，高级克制，不用刺眼蓝）
+ * - primary = true 使用浅蓝底，白色始终保留给焦点状态
  * - secondary：轻透烟熏玻璃胶囊（无粗边框）
  * - destructive：柔和暗酒红玻璃胶囊
  */
@@ -459,7 +463,7 @@ fun TvGlassPillButton(
         !enabled -> Color(0x20FFFFFF)
         focused && destructive -> TvPalette.Danger
         focused -> Color.White
-        primary -> TvPalette.PrimaryFill
+        primary -> Color(0xFFB5CBFF)
         destructive -> TvPalette.DangerGlass
         selected -> Color(0x36FFFFFF)
         else -> TvPalette.GlassFill
@@ -486,7 +490,6 @@ fun TvGlassPillButton(
             .background(bgColor)
             .then(if (borderColor != Color.Transparent) Modifier.border(0.9.dp, borderColor, CircleShape) else Modifier)
             .onFocusChanged { focused = it.isFocused }
-            .focusable(enabled)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -558,7 +561,6 @@ fun TvPosterCard(
                 focused = now
                 if (now) onFocused?.invoke()
             }
-            .focusable()
             .clickable(onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -704,7 +706,6 @@ fun TvLandscapeCard(
                 focused = now
                 if (now) onFocused?.invoke()
             }
-            .focusable()
             .clickable(onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -808,6 +809,7 @@ fun TvActionSheetDialog(
     onDismiss: () -> Unit,
     actions: List<TvSheetAction>,
 ) {
+    val initialFocus = remember { FocusRequester() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -815,8 +817,7 @@ fun TvActionSheetDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xA605060A))
-                .clickable(onClick = onDismiss),
+                .background(Color(0xA605060A)),
             contentAlignment = Alignment.Center,
         ) {
             Surface(
@@ -846,7 +847,7 @@ fun TvActionSheetDialog(
                         )
                     }
                     Column(
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
@@ -865,8 +866,10 @@ fun TvActionSheetDialog(
                             )
                         }
                         Spacer(Modifier.height(6.dp))
-                        actions.forEach { action ->
+                        LaunchedEffect(Unit) { initialFocus.requestFocus() }
+                        actions.forEachIndexed { index, action ->
                             TvSheetRowButton(
+                                modifier = if (index == 0) Modifier.focusRequester(initialFocus) else Modifier,
                                 label = action.label,
                                 icon = action.icon,
                                 destructive = action.destructive,
@@ -877,8 +880,9 @@ fun TvActionSheetDialog(
                             )
                         }
                         TvSheetRowButton(
+                            modifier = if (actions.isEmpty()) Modifier.focusRequester(initialFocus) else Modifier,
                             label = "关闭",
-                            icon = null,
+                            icon = Icons.Rounded.Close,
                             destructive = false,
                             onClick = onDismiss,
                         )
@@ -889,8 +893,10 @@ fun TvActionSheetDialog(
     }
 }
 
+/** 每项只有一个焦点目标，首次进入时聚焦安全操作。 */
 @Composable
 private fun TvSheetRowButton(
+    modifier: Modifier,
     label: String,
     icon: ImageVector?,
     destructive: Boolean,
@@ -909,13 +915,12 @@ private fun TvSheetRowButton(
         else -> TvPalette.TextPrimary
     }
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
             .border(0.8.dp, if (focused) Color.White else TvPalette.Hairline, RoundedCornerShape(14.dp))
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -931,7 +936,7 @@ private fun TvSheetRowButton(
             fontWeight = FontWeight.Medium,
             modifier = Modifier.weight(1f),
         )
-        Icon(
+        if (icon != null) Icon(
             Icons.Rounded.ChevronRight,
             contentDescription = null,
             tint = fg.copy(alpha = 0.65f),
@@ -940,6 +945,7 @@ private fun TvSheetRowButton(
     }
 }
 
+/** 订阅弹窗的遥控器操作及其回调。 */
 data class TvSheetAction(
     val label: String,
     val icon: ImageVector? = null,

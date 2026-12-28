@@ -60,6 +60,12 @@ struct NativeV2RootView: View {
           )
           .nativeProvideVerticalBarEdge()
           .id(snapshot.scope.generation)
+          .task(id: snapshot.scope) {
+            PlaybackProgressReporter.shared.restoreLocalProgress(using: session)
+          }
+          .onReceive(NotificationCenter.default.publisher(for: .playbackNetworkRestored)) { _ in
+            PlaybackProgressReporter.shared.restoreLocalProgress(using: session)
+          }
           .opacity(model.isSwitchingServer ? 0 : 1)
           .allowsHitTesting(!model.isSwitchingServer)
           .accessibilityHidden(model.isSwitchingServer)
@@ -221,6 +227,9 @@ struct NativeV2RootView: View {
     }
     .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
       model.resumeSystemIntegrations()
+      if let session = manager.currentSession {
+        PlaybackProgressReporter.shared.restoreLocalProgress(using: session)
+      }
     }
   }
 
@@ -516,16 +525,18 @@ struct NativeV2RootView: View {
                 Text(prefix)
                   .font(.caption.monospaced().weight(.semibold))
                   .foregroundStyle(appearance.accentColor)
-                  .padding(.horizontal, 11)
-                  .padding(.vertical, 6)
+                  .padding(.horizontal, 12)
+                  .padding(.vertical, 7)
                   .background {
                     Capsule()
-                      .fill(appearance.accentColor.opacity(colorScheme == .light ? 0.11 : 0.16))
+                      .fill(appearance.accentColor.opacity(colorScheme == .light ? 0.13 : 0.18))
                       .overlay {
                         Capsule().strokeBorder(
-                          appearance.accentColor.opacity(0.30), lineWidth: 0.7)
+                          appearance.accentColor.opacity(0.36), lineWidth: 0.75)
                       }
                   }
+                  .frame(minHeight: 44)
+                  .contentShape(Rectangle())
               }
               .buttonStyle(.plain)
             }
@@ -1461,12 +1472,14 @@ struct NativeV2RootView: View {
     .accessibilityIdentifier("native-passkey-login")
   }
 
-  /// 主题强调色渐变胶囊主操作按钮（禁用态转为低饱和通透玻璃胶囊），同时适配深浅色模式并先收起键盘再提交。
+  /// 主题强调色渐变胶囊主操作按钮（禁用态转为低饱和通透玻璃胶囊），按当前强调色亮度自动派生高对比前景色，并先收起键盘再提交。
   private func primary(
     _ key: String, id: String, disabled: Bool, loading: Bool = false, height: CGFloat = 52,
     action: @escaping () -> Void
   ) -> some View {
-    Button {
+    let activeForeground = NativeTheme.onAccentForeground(
+      for: appearance.accentColor, colorScheme: colorScheme)
+    return Button {
       focused = nil
       UIApplication.shared.sendAction(
         #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -1475,12 +1488,12 @@ struct NativeV2RootView: View {
       HStack(spacing: 8) {
         if loading {
           ProgressView()
-            .tint(disabled ? .secondary : .white)
+            .tint(disabled ? .secondary : activeForeground)
         }
         Text(L10n.text(key))
           .font(.body.weight(.semibold))
           .foregroundStyle(
-            disabled ? Color.primary.opacity(0.62) : Color.white
+            disabled ? Color.primary.opacity(0.62) : activeForeground
           )
       }
       .frame(maxWidth: .infinity, minHeight: height)
@@ -1505,14 +1518,14 @@ struct NativeV2RootView: View {
               LinearGradient(
                 colors: [
                   appearance.accentColor,
-                  appearance.accentColor.opacity(colorScheme == .light ? 0.86 : 0.78),
+                  appearance.accentColor.opacity(colorScheme == .light ? 0.88 : 0.82),
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
               )
             )
             .overlay {
-              Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.7)
+              Capsule().strokeBorder(activeForeground.opacity(0.24), lineWidth: 0.7)
             }
         }
       }

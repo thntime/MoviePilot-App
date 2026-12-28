@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -719,6 +720,7 @@ fun AppearanceSettingsScreen(onBack: () -> Unit) {
     val colors = LocalMoviePilotColors.current
     val store = LocalAppearanceStore.current
     val margin = AdaptiveDeviceLayout.horizontalMargin()
+    val bottomOverlayInset = LocalBottomOverlayInset.current
     val paletteCols = if (LocalConfiguration.current.screenWidthDp >= 680) 3 else 2
 
     ExpressiveTintedScaffold(
@@ -736,7 +738,7 @@ fun AppearanceSettingsScreen(onBack: () -> Unit) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
             modifier = Modifier.widthIn(max = 860.dp).fillMaxSize(),
-            contentPadding = PaddingValues(start = margin, end = margin, top = 16.dp, bottom = 56.dp),
+            contentPadding = PaddingValues(start = margin, end = margin, top = 16.dp, bottom = bottomOverlayInset + 24.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             // 1. 外观模式 + AMOLED 纯黑开关
@@ -851,6 +853,9 @@ fun AppearanceSettingsScreen(onBack: () -> Unit) {
                                         }
                                     }
                                 }
+                            }
+                            repeat(paletteCols - row.size) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
@@ -1318,8 +1323,8 @@ fun PluginsCenterScreen(
                         )
                     }
                     if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }, modifier = Modifier.size(22.dp)) {
-                            Icon(Icons.Rounded.Close, contentDescription = "清除", tint = colors.textMuted, modifier = Modifier.size(16.dp))
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "清除", tint = colors.textMuted, modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -1465,7 +1470,7 @@ fun PluginsCenterScreen(
                                             Text(
                                                 text = if (pageIdx == 1 && hasMarketFacetFilters) "可调整作者、标签或仓库条件后重试。" else if (searchQuery.isNotBlank()) "可尝试其他插件名称、作者或标签关键词。" else if (pageIdx == 0) "切换至「插件市场」即可一键安装官方与社区插件。" else "下拉可重新同步插件仓库。",
                                                 color = colors.textSecondary,
-                                                fontSize = 12.5.sp,
+                                                fontSize = 12.sp,
                                             )
                                         }
                                     }
@@ -1563,11 +1568,11 @@ fun PluginsCenterScreen(
                         cornerRadius = 12.dp,
                     )
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(plugin.name, color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(plugin.name, color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             "v${plugin.version} · ${plugin.author.ifBlank { "MoviePilot" }}",
                             color = colors.textSecondary,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             maxLines = 1,
                         )
                     }
@@ -1762,6 +1767,7 @@ fun PluginsCenterScreen(
         val isInstalling = installingIds[target.id] == true
         val validHomeUrl = target.repoUrl.trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
         val ctaBg = if (target.hasUpdate) colors.warning else colors.accent
+        val ctaFg = if (target.hasUpdate) ctaBg.contrastingForeground() else colors.primaryButtonFg
         NativeGlassSheet(onDismissRequest = { marketInstallSheetPlugin = null }) {
             Column(
                 modifier = Modifier
@@ -1786,12 +1792,12 @@ fun PluginsCenterScreen(
                         Text(
                             "v${target.version} · 作者 ${target.author.ifBlank { "MoviePilot" }}",
                             color = colors.textSecondary,
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                         )
                     }
                 }
                 if (target.desc.isNotBlank()) {
-                    Text(target.desc, color = colors.textSecondary, fontSize = 13.5.sp)
+                    Text(target.desc, color = colors.textSecondary, fontSize = 14.sp)
                 }
                 if (target.labels.isNotEmpty()) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1822,16 +1828,16 @@ fun PluginsCenterScreen(
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ctaBg,
-                        contentColor = Color.White,
+                        contentColor = ctaFg,
                         disabledContainerColor = ctaBg.copy(alpha = 0.55f),
-                        disabledContentColor = Color.White.copy(alpha = 0.85f),
+                        disabledContentColor = ctaFg.copy(alpha = 0.85f),
                     ),
                     shape = CircleShape,
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) {
                     if (isInstalling) {
                         CircularProgressIndicator(
-                            color = Color.White,
+                            color = ctaFg,
                             strokeWidth = 2.dp,
                             modifier = Modifier.size(18.dp),
                         )
@@ -2055,7 +2061,7 @@ private fun PluginCardItem(
                         Text(
                             text = plugin.name,
                             color = if (isInactive) colors.textSecondary else colors.textPrimary,
-                            fontSize = 15.5.sp,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -2097,7 +2103,7 @@ private fun PluginCardItem(
                             Text(
                                 text = plugin.desc,
                                 color = colors.textSecondary,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 lineHeight = 18.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
@@ -2123,7 +2129,7 @@ private fun PluginCardItem(
                                         Text(
                                             text = lbl,
                                             color = if (colors.isDark) Color.White.copy(alpha = 0.90f) else colors.textPrimary.copy(alpha = 0.84f),
-                                            fontSize = 10.5.sp,
+                                            fontSize = 10.sp,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                         )
@@ -2199,7 +2205,7 @@ private fun PluginCardItem(
                             Text(
                                 text = formatPluginInstallCount(plugin.installCount),
                                 color = colors.textSecondary,
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                             )
@@ -2219,7 +2225,7 @@ private fun PluginCardItem(
                             Text(
                                 text = String.format("%.1f", plugin.averageRating),
                                 color = colors.textPrimary,
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )
@@ -2259,10 +2265,7 @@ private fun PluginCardItem(
                         }
                     }
                     if (plugin.installed) {
-                        IconButton(
-                            onClick = onMoreClick,
-                            modifier = Modifier.size(32.dp),
-                        ) {
+                        IconButton(onClick = onMoreClick) {
                             Icon(
                                 Icons.Rounded.MoreVert,
                                 contentDescription = "插件更多操作",
@@ -2460,7 +2463,8 @@ private fun PluginDetailContent(
                 .fillMaxSize()
                 .background(colors.sheetSurface)
                 .statusBarsPadding()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .imePadding(),
         ) {
             IsolatedVuePluginWebView(
                 pluginId = plugin.id,
@@ -2631,12 +2635,12 @@ private fun PluginDetailContent(
                                     Text(
                                         "v${plugin.version} · 作者 ${plugin.author.ifBlank { "MoviePilot" }}",
                                         color = colors.textSecondary,
-                                        fontSize = 12.5.sp,
+                                        fontSize = 12.sp,
                                     )
                                 }
                             }
                             if (plugin.desc.isNotBlank()) {
-                                Text(plugin.desc, color = colors.textSecondary, fontSize = 13.5.sp)
+                                Text(plugin.desc, color = colors.textSecondary, fontSize = 14.sp)
                             }
                             if (plugin.labels.isNotEmpty()) {
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2658,9 +2662,9 @@ private fun PluginDetailContent(
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = colors.accent,
-                                    contentColor = Color.White,
+                                    contentColor = colors.primaryButtonFg,
                                     disabledContainerColor = colors.accent.copy(alpha = 0.55f),
-                                    disabledContentColor = Color.White.copy(alpha = 0.85f),
+                                    disabledContentColor = colors.primaryButtonFg.copy(alpha = 0.85f),
                                 ),
                                 shape = CircleShape,
                                 modifier = Modifier.fillMaxWidth().height(48.dp),
@@ -2696,7 +2700,8 @@ private fun PluginDetailContent(
                     onRequestExit = onBack,
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .imePadding(),
                 )
             } else {
                 HorizontalPager(
@@ -2717,7 +2722,7 @@ private fun PluginDetailContent(
                                 pluginId = plugin.id,
                                 session = vueSession,
                                 surface = VuePluginSurface.DataPage,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize().imePadding(),
                             )
                         } else {
                             NativePluginDataPageView(
@@ -2744,11 +2749,11 @@ private fun PluginDetailContent(
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text("暂未获取到插件配置表单", color = colors.textPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
+                                        Text("暂未获取到插件配置表单", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                                         Text(
                                             "为防止空数据覆盖服务端真实配置，系统不会生成虚拟表单。您可点击刷新重试或切换网页视图查看。",
                                             color = colors.textSecondary,
-                                            fontSize = 12.5.sp,
+                                            fontSize = 12.sp,
                                         )
                                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             NativeAdaptivePill(
@@ -3002,8 +3007,8 @@ private fun PluginLogsSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("${plugin.name} · 运行日志", color = colors.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("plugins/${plugin.id.lowercase()}.log", color = colors.textMuted, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace)
+                    Text("${plugin.name} · 运行日志", color = colors.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("plugins/${plugin.id.lowercase()}.log", color = colors.textMuted, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 }
             }
 
@@ -3019,7 +3024,7 @@ private fun PluginLogsSheet(
                 ) {
                     Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                         CinematicPanel(padding = 20.dp, showsShadow = false) {
-                            Text("当前插件暂无输出日志记录。", color = colors.textSecondary, fontSize = 13.5.sp)
+                            Text("当前插件暂无输出日志记录。", color = colors.textSecondary, fontSize = 14.sp)
                         }
                     }
                 }
@@ -3043,7 +3048,7 @@ private fun PluginLogsSheet(
                             Text(
                                 text = ln,
                                 color = lineColor,
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 lineHeight = 16.sp,
                                 fontFamily = FontFamily.Monospace,
                             )

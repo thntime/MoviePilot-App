@@ -12,6 +12,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::ptr::NonNull;
 
+#[path = "disc_menu.rs"]
+mod menu;
+pub use menu::{disc_menu_key, local_disc_menu, remote_disc_menu};
+
 const MAX_TITLES: u32 = 1024;
 const MAX_CHAPTERS: usize = 4096;
 const MAX_SUBTITLES: usize = 12;
@@ -86,6 +90,7 @@ struct RemoteReader {
     read: Box<dyn Fn(u64, usize) -> Vec<u8> + Send>,
     size: u64,
     windows: VecDeque<(u64, Vec<u8>)>,
+    deadline: Option<std::time::Instant>,
 }
 
 impl RemoteReader {
@@ -104,6 +109,12 @@ impl RemoteReader {
             if let Some(index) = cached {
                 self.windows.make_contiguous()[..=index].rotate_right(1);
             } else {
+                if self
+                    .deadline
+                    .is_some_and(|limit| std::time::Instant::now() >= limit)
+                {
+                    return false;
+                }
                 let chunk = if output.len() <= 4096 {
                     65536
                 } else {
@@ -155,7 +166,7 @@ pub(super) struct DiscStream {
     handle: NonNull<c_void>,
     _callback_fd: Option<Box<RawFd>>,
     file: Option<OwnedFd>,
-    _remote: Option<Box<RemoteReader>>,
+    remote_reader: Option<Box<RemoteReader>>,
 }
 
 // 光盘对象由一个 Rust 值独占，HTTP 读取通过同一个 Mutex 串行。
@@ -184,7 +195,35 @@ impl DiscStream {
             handle,
             _callback_fd: Some(callback_fd),
             file: Some(file),
-            _remote: None,
+            remote_reader: None,
+        })
+    }
+
+    /// 独立打开远程镜像，普通流和菜单共用保护状态与扇区范围检查。
+    fn remote(
+        size: u64,
+        deadline: Option<std::time::Instant>,
+        read: impl Fn(u64, usize) -> Vec<u8> + Send + 'static,
+    ) -> Result<Self, &'static str> {
+        let mut source = Box::new(RemoteReader {
+            size,
+            read: Box::new(read),
+            windows: VecDeque::new(),
+            deadline,
+        });
+        let mut error = 0;
+        let ptr = (&mut *source as *mut RemoteReader).cast();
+        // SAFETY: 堆上回调对象的所有权随成功打开的光盘转移；失败时 C 层已完成关闭。
+        let handle = unsafe { mp_bluray_open_remote(ptr, remote_blocks, &mut error) };
+        Ok(Self {
+            handle: NonNull::new(handle).ok_or(if error == 2 {
+                "protected"
+            } else {
+                "unreadable"
+            })?,
+            _callback_fd: None,
+            file: None,
+            remote_reader: Some(source),
         })
     }
 
@@ -400,31 +439,42 @@ pub fn handle_bluray_json(
     })
 }
 
-/// 在后台为网络镜像选择正片，只将授权本机地址、章节和时长交给播放器。
+/// 兼容默认播放正片的调用方。
 pub fn remote_bluray_json(
     size: u64,
     read: impl Fn(u64, usize) -> Vec<u8> + Send + 'static,
 ) -> String {
+    remote_bluray_title_json(size, None, read)
+}
+
+/// 校验镜像中的播放列表编号。指定的标题消失时不能静默播放另一个标题。
+fn selected_title(
+    titles: &[Playlist],
+    main: u32,
+    selected: Option<u32>,
+) -> Result<&Playlist, &'static str> {
+    let id = selected.unwrap_or(main);
+    titles
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or(if selected.is_some() {
+            "invalid_title"
+        } else {
+            "no_titles"
+        })
+}
+
+/// 为已授权的远程镜像打开原生流，选择前验证标题归属，只返回当前标题的章节和其余标题摘要。
+pub fn remote_bluray_title_json(
+    size: u64,
+    playlist: Option<u32>,
+    read: impl Fn(u64, usize) -> Vec<u8> + Send + 'static,
+) -> String {
+    if playlist.is_some_and(|id| id > 99_999) {
+        return r#"{"status":"failed","code":"invalid_title"}"#.to_owned();
+    }
     let open = || -> Result<String, &'static str> {
-        let mut source = Box::new(RemoteReader {
-            size,
-            read: Box::new(read),
-            windows: VecDeque::new(),
-        });
-        let mut error = 0;
-        let ptr = (&mut *source as *mut RemoteReader).cast();
-        // SAFETY: 堆上回调对象的所有权随成功打开的光盘转移；失败时 C 层已完成关闭。
-        let handle = unsafe { mp_bluray_open_remote(ptr, remote_blocks, &mut error) };
-        let mut disc = DiscStream {
-            handle: NonNull::new(handle).ok_or(if error == 2 {
-                "protected"
-            } else {
-                "unreadable"
-            })?,
-            _callback_fd: None,
-            file: None,
-            _remote: Some(source),
-        };
+        let mut disc = DiscStream::remote(size, None, read)?;
         let DiscReply::Listed {
             playlists,
             main_playlist_id,
@@ -433,16 +483,19 @@ pub fn remote_bluray_json(
         else {
             return Err("no_titles");
         };
-        let main = playlists
+        let selected = selected_title(&playlists, main_playlist_id, playlist)?;
+        let length = disc.select(selected.id)?;
+        let titles: Vec<_> = playlists
             .iter()
-            .find(|p| p.id == main_playlist_id)
-            .ok_or("no_titles")?;
-        let length = disc.select(main.id)?;
+            .map(|item| serde_json::json!({"id": item.id, "durationMs": item.duration_ms}))
+            .collect();
         let runtime = playback_runtime().as_ref().map_err(|_| "unavailable")?;
         let stream = runtime
             .block_on(stream::open_bluray(disc, length))
             .map_err(|_| "unavailable")?;
-        Ok(serde_json::json!({"stream":stream,"playlist":main}).to_string())
+        Ok(serde_json::json!({
+            "stream": stream, "playlist": selected, "mainPlaylistID": main_playlist_id, "playlists": titles,
+        }).to_string())
     };
     open().unwrap_or_else(|code| serde_json::json!({"status":"failed","code":code}).to_string())
 }
@@ -465,6 +518,7 @@ mod tests {
                 vec![(offset >> 32) as u8; length]
             }),
             windows: VecDeque::new(),
+            deadline: None,
         };
         let mut bytes = [0; 2048];
         for offset in [0, 1_u64 << 33, 2048, (1_u64 << 33) + 2048] {

@@ -8,18 +8,74 @@ final class TVMediaAPI {
   private let address: ServerAddress
   private let accessToken: String
   private let session: URLSession
+  private let accountID: Int
 
-  init(address: ServerAddress, accessToken: String) {
+  /// 固定请求的实例与用户身份。
+  init(address: ServerAddress, accessToken: String, accountID: Int = 0) {
+    self.accountID = accountID
     self.address = address
     self.accessToken = accessToken
     self.session = TVNetworkSession.shared
   }
 
+  /// 只使用已经登录的电视账号。
   static func current() -> TVMediaAPI? {
     guard let addr = TVSessionManager.shared.activeServerAddress,
       let token = TVSessionManager.shared.activeToken, !token.isEmpty
     else { return nil }
-    return TVMediaAPI(address: addr, accessToken: token)
+    return TVMediaAPI(
+      address: addr, accessToken: token,
+      accountID: TVSessionManager.shared.activeAccount?.userID ?? 0)
+  }
+
+  /// 仅以获取清单时的身份提交，不在换成员后重新取全局令牌。
+  var localProgress: LocalPlaybackOutbox? {
+    guard !accessToken.isEmpty, let url = try? buildURL(["mediaserver", "progress"]) else {
+      return nil
+    }
+    var request = URLRequest(url: url)
+    request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+    return LocalPlaybackOutbox(
+      address: address, accountID: accountID, request: request, session: session)
+  }
+
+  /// 启动、切换成员或网络恢复后补报当前账号的待确认进度。
+  static func restoreLocalProgress() async {
+    _ = PlaybackRouteResolver.shared
+    if await current()?.localProgress?.flush() == true {
+      NotificationCenter.default.post(name: .moviePilotPlaybackDidStop, object: nil)
+    }
+  }
+
+  /// 在播放器关闭前同步暂存进度，异步保留原会话和序号提交。
+  func reportLocalProgress(
+    event: String, itemID: String, sessionID: String?, sourceID: String?,
+    positionMs: Int, durationMs: Int, seq: Int
+  ) {
+    guard let queue = localProgress, let sequence = UInt64(exactly: seq),
+      queue.stage(
+        itemID: itemID, sourceID: sourceID, sessionID: sessionID, seq: sequence,
+        positionMs: Int64(positionMs), durationMs: Int64(durationMs),
+        state: TVPlaybackProgressState.state(for: event))
+    else { return }
+    Task {
+      if await queue.flush(itemID: itemID), event == "stopped" {
+        NotificationCenter.default.post(name: .moviePilotPlaybackDidStop, object: nil)
+      }
+    }
+  }
+
+  /// 音轨和字幕偏好按登录实例、用户隔离，沿用现有 TLS 和 Cookie 策略。
+  func makeTrackMemory() -> PlaybackTrackMemory? {
+    guard let account = TVSessionManager.shared.activeAccount, account.userID > 0,
+      let url = try? buildURL(["user", "config", PlaybackTrackPreference.key])
+    else { return nil }
+    var request = URLRequest(
+      url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+    request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+    return PlaybackTrackMemory(
+      scope: PlaybackQueueScope.storageKey(address: address, accountID: account.userID),
+      request: request, session: session)
   }
 
   // MARK: - 通用同源请求与响应解包
@@ -30,7 +86,10 @@ final class TVMediaAPI {
     let data: T?
   }
 
-  private func buildURL(_ pathSegments: [String], query: [URLQueryItem] = [], trailingSlash: Bool = false) throws -> URL {
+  /// 独立编码查询参数中的加号，避免服务端将其还原为空格。
+  func buildURL(_ pathSegments: [String], query: [URLQueryItem] = [], trailingSlash: Bool = false)
+    throws -> URL
+  {
     var url = address.url
     url.appendPathComponent("api/v1")
     for seg in pathSegments {
@@ -43,6 +102,8 @@ final class TVMediaAPI {
     }
     if !query.isEmpty, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
       comps.queryItems = query
+      comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(
+        of: "+", with: "%2B")
       if let u = comps.url { url = u }
     }
     return url
@@ -123,7 +184,8 @@ final class TVMediaAPI {
     }
     let useProxy = !APIImageSettings.isDoubanImageURL(source)
     var comps = URLComponents(
-      url: address.url.appendingPathComponent(useProxy ? "api/v1/system/img/1" : "api/v1/system/img/0"),
+      url: address.url.appendingPathComponent(
+        useProxy ? "api/v1/system/img/1" : "api/v1/system/img/0"),
       resolvingAgainstBaseURL: false
     )
     comps?.queryItems = [
@@ -135,10 +197,12 @@ final class TVMediaAPI {
 
   // MARK: - 媒体服务器
 
+  /// 获取当前账号有权访问的媒体服务器。
   func fetchMediaServerClients() async throws -> [TVMediaServerClient] {
     try await requestDecoded([TVMediaServerClient].self, path: ["mediaserver", "clients"])
   }
 
+  /// 读取指定服务器的媒体库。
   func fetchLibraries(server: String) async throws -> [TVMediaLibrary] {
     try await requestDecoded(
       [TVMediaLibrary].self,
@@ -147,6 +211,7 @@ final class TVMediaAPI {
     )
   }
 
+  /// 获取最近入库的媒体卡片。
   func fetchLatest(server: String) async throws -> [TVMediaCard] {
     let dtos = try await requestDecoded(
       [TVMediaServerHomeItemDTO].self,
@@ -156,6 +221,7 @@ final class TVMediaAPI {
     return dtos.map { $0.toCard(fallbackServer: server) }
   }
 
+  /// 获取账号的继续观看队列。
   func fetchPlaying(server: String) async throws -> [TVMediaCard] {
     let dtos = try await requestDecoded(
       [TVMediaServerHomeItemDTO].self,
@@ -165,6 +231,7 @@ final class TVMediaAPI {
     return dtos.map { $0.toCard(fallbackServer: server) }
   }
 
+  /// 读取当前成员的收藏列表。
   func fetchFavorites(server: String) async throws -> [TVMediaCard] {
     let dtos = try await requestDecoded(
       [TVMediaServerHomeItemDTO].self,
@@ -174,7 +241,8 @@ final class TVMediaAPI {
     return dtos.map { $0.toCard(fallbackServer: server) }
   }
 
-  func browseMediaServer(
+  /// 与 V3 媒体库分页接口使用相同的排序、方向及已看筛选字段。
+  static func browseQuery(
     server: String,
     libraryID: String? = nil,
     parentID: String? = nil,
@@ -186,11 +254,11 @@ final class TVMediaAPI {
     played: MediaServerPlayedFilter = .all,
     startIndex: Int = 0,
     limit: Int = 42
-  ) async throws -> (items: [TVMediaCard], total: Int, hasMore: Bool) {
+  ) -> [URLQueryItem] {
     var query: [URLQueryItem] = [
       URLQueryItem(name: "server", value: server),
-      URLQueryItem(name: "sort", value: sort.rawValue),
-      URLQueryItem(name: "order", value: order ?? sort.defaultOrder),
+      URLQueryItem(name: "sort_by", value: sort.rawValue),
+      URLQueryItem(name: "sort_order", value: order ?? sort.defaultOrder),
       URLQueryItem(name: "start_index", value: String(startIndex)),
       URLQueryItem(name: "limit", value: String(limit)),
     ]
@@ -210,16 +278,39 @@ final class TVMediaAPI {
       query.append(URLQueryItem(name: "year", value: String(year)))
     }
     if played != .all {
-      query.append(URLQueryItem(name: "played", value: played.rawValue))
+      query.append(URLQueryItem(name: "played_filter", value: played.rawValue))
     }
 
+    return query
+  }
+
+  /// 使用指定库和筛选条件请求一页卡片。
+  func browseMediaServer(
+    server: String,
+    libraryID: String? = nil,
+    parentID: String? = nil,
+    itemType: String? = nil,
+    sort: MediaServerBrowseSort = .dateCreated,
+    order: String? = nil,
+    genre: String? = nil,
+    year: Int? = nil,
+    played: MediaServerPlayedFilter = .all,
+    startIndex: Int = 0,
+    limit: Int = 42
+  ) async throws -> (items: [TVMediaCard], total: Int, hasMore: Bool) {
+    let query = Self.browseQuery(
+      server: server, libraryID: libraryID, parentID: parentID, itemType: itemType,
+      sort: sort, order: order, genre: genre, year: year, played: played,
+      startIndex: startIndex, limit: limit)
     let payload = try await requestDecoded(
       TVMediaServerBrowsePayloadDTO.self,
       path: ["mediaserver", "browse"],
       query: query
     )
     let cards = payload.items.map { item in
-      let cleanSub = (item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) == item.yearText) ? nil : item.subtitle
+      let cleanSub =
+        (item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) == item.yearText)
+        ? nil : item.subtitle
       return TVMediaCard(
         id: "ms:\(item.server ?? server):\(item.itemId)",
         title: item.title,
@@ -246,7 +337,9 @@ final class TVMediaAPI {
     return (cards, total, hasMore)
   }
 
-  func fetchFilterOptions(server: String, libraryID: String? = nil) async throws -> MediaServerFilterOptionsDTO {
+  func fetchFilterOptions(server: String, libraryID: String? = nil) async throws
+    -> MediaServerFilterOptionsDTO
+  {
     var query = [URLQueryItem(name: "server", value: server)]
     if let libraryID, !libraryID.isEmpty {
       query.append(URLQueryItem(name: "library_id", value: libraryID))
@@ -255,7 +348,9 @@ final class TVMediaAPI {
       MediaServerFilterOptionsDTO.self, path: ["mediaserver", "filters"], query: query)
   }
 
-  func fetchMediaServerDetail(server: String?, itemID: String) async throws -> MediaServerItemDetailDTO {
+  func fetchMediaServerDetail(server: String?, itemID: String) async throws
+    -> MediaServerItemDetailDTO
+  {
     var query = [URLQueryItem(name: "itemid", value: itemID)]
     if let server, !server.isEmpty {
       query.append(URLQueryItem(name: "server", value: server))
@@ -293,25 +388,39 @@ final class TVMediaAPI {
   }
 
   /// Emby 的分集接口只支持剧集；专辑通过父条目标识浏览 Audio 子项。
-  func fetchAlbumTracks(server: String, albumID: String) async throws -> [MediaServerBrowseItemDTO] {
-    let query = [URLQueryItem(name: "server", value: server), URLQueryItem(name: "parent_id", value: albumID),
+  func fetchAlbumTracks(server: String, albumID: String) async throws -> [MediaServerBrowseItemDTO]
+  {
+    let query = [
+      URLQueryItem(name: "server", value: server), URLQueryItem(name: "parent_id", value: albumID),
       URLQueryItem(name: "item_type", value: "Audio"), URLQueryItem(name: "sort_by", value: "name"),
-      URLQueryItem(name: "sort_order", value: "asc"), URLQueryItem(name: "limit", value: "100")]
-    let page = try await requestDecoded(TVMediaServerBrowsePayloadDTO.self, path: ["mediaserver", "browse"], query: query)
+      URLQueryItem(name: "sort_order", value: "asc"), URLQueryItem(name: "limit", value: "100"),
+    ]
+    let page = try await requestDecoded(
+      TVMediaServerBrowsePayloadDTO.self, path: ["mediaserver", "browse"], query: query)
     return page.items.filter { MediaServerItemKind(rawItemType: $0.itemType) == .audio }
   }
 
-  func searchMediaServer(title: String, server: String? = nil) async throws -> [TVMediaCard] {
-    var query = [URLQueryItem(name: "title", value: title)]
+  /// 检索媒体服务器中已入库内容（关键词去空白并截断至 120 字符防止后端 422）。
+  func searchMediaServer(
+    title: String, server: String? = nil, types: [String] = []
+  ) async throws -> [TVMediaCard] {
+    let normalized = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+    guard !normalized.isEmpty else { return [] }
+    var query = [URLQueryItem(name: "keyword", value: normalized)]
     if let server, !server.isEmpty {
       query.append(URLQueryItem(name: "server", value: server))
+    }
+    for type in types {
+      query.append(URLQueryItem(name: "type", value: type))
     }
     let dtos = try await requestDecoded(
       [TVMediaServerHomeItemDTO].self, path: ["mediaserver", "search"], query: query)
     return dtos.map { $0.toCard(fallbackServer: server) }
   }
 
-  func setFavorite(server: String, itemID: String, favorite: Bool, title: String? = nil) async throws -> Bool {
+  func setFavorite(server: String, itemID: String, favorite: Bool, title: String? = nil)
+    async throws -> Bool
+  {
     var payload: [String: Any] = ["server": server, "item_id": itemID, "favorite": favorite]
     if let title { payload["title"] = title }
     let body = try JSONSerialization.data(withJSONObject: payload)
@@ -347,21 +456,96 @@ final class TVMediaAPI {
     return dtos.compactMap { $0.toCard() }
   }
 
+  /// 按影视标题检索可进入详情的发现卡片。
   func searchDiscoverMedia(title: String) async throws -> [TVMediaCard] {
+    let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !normalized.isEmpty else { return [] }
     let dtos = try await requestDecoded(
       [TVDiscoverMediaDTO].self,
       path: ["media", "search"],
-      query: [URLQueryItem(name: "title", value: title)]
+      query: [URLQueryItem(name: "title", value: normalized)]
     )
     return dtos.compactMap { $0.toCard() }
   }
 
-  func fetchDiscoverDetail(mediaSource: String, mediaID: String, mediaType: String) async throws -> TVDiscoverDetailDTO {
-    let idKey = "\(mediaSource):\(mediaID)"
+  /// 搜索音乐专辑与艺人结果（调用 `/api/v1/media/search?type=music`）。
+  func searchDiscoverMusic(title: String) async throws -> [TVMediaCard] {
+    let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !normalized.isEmpty else { return [] }
+    /// 音乐检索接口的轻量卡片字段。
+    struct MusicSearchDTO: Decodable {
+      let id: TVFlexibleString?
+      let title: String?
+      let name: String?
+      let artist: String?
+      let artists: [String]?
+      let year: TVFlexibleString?
+      let voteAverage: Double?
+      let coverUrl: String?
+      let posterPath: String?
+      let image: String?
+      let mediaSource: String?
+      let mediaID: TVFlexibleString?
+      /// 音乐条目的原生标识和封面字段映射。
+      enum CodingKeys: String, CodingKey {
+        case id, title, name, artist, artists, year, image
+        case voteAverage = "vote_average"
+        case coverUrl = "cover_url"
+        case posterPath = "poster_path"
+        case mediaSource = "media_source"
+        case mediaID = "media_id"
+      }
+    }
+    let dtos = try await requestDecoded(
+      [MusicSearchDTO].self,
+      path: ["media", "search"],
+      query: [
+        URLQueryItem(name: "title", value: normalized),
+        URLQueryItem(name: "type", value: "music"),
+      ]
+    )
+    return dtos.compactMap { item in
+      let displayTitle = item.title ?? item.name ?? ""
+      guard !displayTitle.isEmpty else { return nil }
+      guard let lookupID = item.mediaID?.value ?? item.id?.value, !lookupID.isEmpty,
+        let source = item.mediaSource, !source.isEmpty
+      else { return nil }
+      let artistText = item.artist ?? item.artists?.joined(separator: " / ")
+      let artwork = item.coverUrl ?? item.posterPath ?? item.image
+      return TVMediaCard(
+        id: "disc-music:\(source):\(lookupID)",
+        title: displayTitle,
+        subtitle: artistText ?? "音乐",
+        overview: nil,
+        year: item.year?.value,
+        rating: item.voteAverage,
+        posterURL: artwork,
+        backdropURL: artwork,
+        itemType: "音乐",
+        progressPercent: nil,
+        isPlayed: false,
+        isFavorite: false,
+        isInLibrary: false,
+        source: .discover(mediaSource: source, mediaID: lookupID, mediaType: "音乐"),
+        tmdbID: nil,
+        seasonNumber: nil,
+        episodeNumber: nil,
+        seriesName: nil
+      )
+    }
+  }
+
+  /// 用原生媒体 ID 和独立的来源参数加载详情，兼容插件来源。
+  func fetchDiscoverDetail(mediaSource: String, mediaID: String, mediaType: String) async throws
+    -> TVDiscoverDetailDTO
+  {
     return try await requestDecoded(
       TVDiscoverDetailDTO.self,
-      path: ["media", idKey],
-      query: [URLQueryItem(name: "type_name", value: mediaType)]
+      path: ["media", mediaID],
+      query: [
+        URLQueryItem(name: "media_source", value: mediaSource),
+        URLQueryItem(name: "type_name", value: mediaType),
+      ]
     )
   }
 
@@ -445,12 +629,16 @@ final class TVMediaAPI {
     try await requestDecoded([TVSubscribeItem].self, path: ["subscribe"], trailingSlash: true)
   }
 
-  func checkSubscribeStatus(mediaSource: String, mediaID: String, mediaType: String) async throws -> TVMediaStatusDTO? {
-    let payload: [[String: Any]] = [[
-      "media_source": mediaSource,
-      "media_id": mediaID,
-      "mtype": mediaType,
-    ]]
+  func checkSubscribeStatus(mediaSource: String, mediaID: String, mediaType: String) async throws
+    -> TVMediaStatusDTO?
+  {
+    let payload: [[String: Any]] = [
+      [
+        "media_source": mediaSource,
+        "media_id": mediaID,
+        "mtype": mediaType,
+      ]
+    ]
     let body = try JSONSerialization.data(withJSONObject: payload)
     let list = try await requestDecoded(
       [TVMediaStatusDTO].self, method: "POST", path: ["media", "status"], body: body)
@@ -528,6 +716,7 @@ final class TVMediaAPI {
       let image: String?
       let mediaSource: String?
       let mediaID: TVFlexibleString?
+      /// 音乐条目的原生标识和封面字段映射。
       enum CodingKeys: String, CodingKey {
         case id, title, name, artist, artists, year, cover, poster, image
         case coverUrl = "cover_url"
@@ -544,7 +733,9 @@ final class TVMediaAPI {
       query = [URLQueryItem(name: "page", value: "1")]
     case "hot":
       path = ["music", "explore"]
-      query = [URLQueryItem(name: "type", value: "album"), URLQueryItem(name: "sort", value: "hot")]
+      query = [
+        URLQueryItem(name: "type", value: "album"), URLQueryItem(name: "sort", value: "hot"),
+      ]
     default:
       path = ["recommend", "music_douban"]
       query = [URLQueryItem(name: "page", value: "1")]
@@ -587,6 +778,7 @@ final class TVMediaAPI {
 
   // MARK: - 播放流清单与进度上报
 
+  /// 将当前条目的选版 ID 传给播放会话。
   func fetchStreamInfo(
     itemID: String,
     server: String?,
@@ -596,6 +788,10 @@ final class TVMediaAPI {
     if let server, !server.isEmpty { query.append(URLQueryItem(name: "server", value: server)) }
     if let mediaSourceID, !mediaSourceID.isEmpty {
       query.append(URLQueryItem(name: "media_source_id", value: mediaSourceID))
+    }
+    if server == LocalPlaybackOutbox.server || server == nil {
+      await localProgress?.flush(itemID: itemID)
+      try Task.checkCancellation()
     }
     async let cookie: Void? = try? refreshPlaybackCookie()
     let url = try buildURL(["mediaserver", "stream-info"], query: query)
@@ -620,11 +816,13 @@ final class TVMediaAPI {
   /// 同源代理与字幕依赖资源 Cookie，已保存账号冷启动时也要主动换取。
   private func refreshPlaybackCookie() async throws {
     let url = try buildURL(["media", "source"])
-    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+    var request = URLRequest(
+      url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
     request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
     let (_, response) = try await session.data(for: request)
     guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-      TVSessionManager.shared.activeToken == accessToken else { return }
+      TVSessionManager.shared.activeToken == accessToken
+    else { return }
     TVSessionManager.shared.updateResourceCookie(from: http, url: url)
   }
 
@@ -633,6 +831,7 @@ final class TVMediaAPI {
     try await fetchStreamInfo(itemID: itemID, server: server)
   }
 
+  /// 第三方媒体服务器延用原有会话和上报字段。
   func reportPlaybackProgress(
     event: String,
     itemID: String,

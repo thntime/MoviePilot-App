@@ -26,11 +26,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -58,7 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import com.moviepilot.designsystem.LocalMoviePilotColors
 import java.util.Locale
 import kotlinx.serialization.json.JsonObject
@@ -164,7 +166,7 @@ private fun RenderStyledNode(
                         enabled = isEnabled,
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                     ) {
-                        Text(label, color = tint, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text(label, color = tint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                 } else {
                     Button(
@@ -182,7 +184,7 @@ private fun RenderStyledNode(
                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(5.dp))
                         }
-                        Text(label, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
                 }
             }
@@ -203,10 +205,29 @@ private fun RenderStyledNode(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (resolved != null) {
-                        AsyncImage(
+                        SubcomposeAsyncImage(
                             model = resolved,
                             contentDescription = props.safeStr("alt"),
                             contentScale = if (cover) ContentScale.Crop else ContentScale.Fit,
+                            loading = {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(
+                                        color = colors.textMuted,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            },
+                            error = {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Rounded.BrokenImage,
+                                        contentDescription = "图片加载失败",
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+                            },
                             modifier = Modifier.fillMaxSize(),
                         )
                     } else {
@@ -449,7 +470,7 @@ private fun StyledDetailsDisclosure(
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(summaryText, color = colors.accent, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+            Text(summaryText, color = colors.accent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
             Spacer(Modifier.width(3.dp))
             Icon(
                 imageVector = Icons.Rounded.KeyboardArrowDown,

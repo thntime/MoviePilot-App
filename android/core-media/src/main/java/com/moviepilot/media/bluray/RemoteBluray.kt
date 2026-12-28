@@ -31,6 +31,8 @@ internal class HttpIsoReader(private val client: OkHttpClient, private val url: 
     /** UDF 元数据与视频数据交替读取，避免单个窗口不断被另一类数据挤出。 */
     private data class Window(val offset: Long, val bytes: ByteArray)
     private val windows = ArrayDeque<Window>()
+    /** 仅菜单初始化期间限制跨多个区间的总等待时间，正常播放不设总时限。 */
+    var openingDeadlineNs: Long? = null
 
     /** 读取初始描述符，确认真实长度及 Range 语义。 */
     fun probe(): Boolean = fetch(0, 65536) && hasUdfVolume(windows.first().bytes)
@@ -41,7 +43,12 @@ internal class HttpIsoReader(private val client: OkHttpClient, private val url: 
         val request = Request.Builder().url(url).header("Range", "bytes=$offset-$end")
             .header("Accept-Encoding", "identity").build()
         return try {
-            client.newCall(request).execute().use { response ->
+            val call = client.newCall(request)
+            openingDeadlineNs?.let { deadline ->
+                if (deadline - System.nanoTime() <= 0) return false
+                call.timeout().deadlineNanoTime(deadline)
+            }
+            call.execute().use { response ->
                 if (response.code != 206) return false
                 val range = response.header("Content-Range").orEmpty()
                 val size = range.substringAfterLast('/').toLongOrNull() ?: return false
@@ -90,12 +97,13 @@ internal class HttpIsoReader(private val client: OkHttpClient, private val url: 
 /** 仅在内播入口把镜像替换成正片，保持原有媒体身份、播放进度与外部字幕。 */
 suspend fun MediaPlaybackRequest.resolveRemoteDisc(): MediaPlaybackRequest? {
     if (isAudio || isBlurayDisc || blurayMainPlayback != null || url.toHttpUrlOrNull() == null) return this
+    if (discPlaylist != null && discPlaylist !in 0..99999) return null
     val routes = buildList {
         add(url to streamHeaders)
         fallbackRoutes.forEach { add(it.url to it.headers) }
         proxyFallbackUrl?.let { add(it to emptyMap()) }
     }.distinctBy { it.first }.filter { it.first.toHttpUrlOrNull() != null }
-    val isIso = isoHint || discExtension(fileName) == "iso" || routes.any { discExtension(it.first) == "iso" }
+    val isIso = discPlaylist != null || isoHint || discExtension(fileName) == "iso" || routes.any { discExtension(it.first) == "iso" }
     val probe = probeDisc || discExtension(fileName) == "strm" || activeRouteKind == "strm_direct"
     if (!isIso && (!probe || discExtension(url) in setOf("mp4", "mkv", "m3u8", "ts", "m2ts", "webm"))) return this
     var discDetected = isIso
@@ -115,18 +123,38 @@ suspend fun MediaPlaybackRequest.resolveRemoteDisc(): MediaPlaybackRequest? {
                 if (reader.sizeBytes == 0L) continue
                 discDetected = true
                 val vfs = IsoBlurayVfs.open(reader) ?: continue
-                acquired = BlurayMainPlayback.open(vfs) ?: continue
+                acquired = BlurayMainPlayback.open(vfs, discPlaylist)?.also {
+                    it.menuSource = RemoteDiscSource(client, route, reader.sizeBytes)
+                } ?: continue
                 break
             }
         }
         val disc = acquired ?: return if (discDetected) null else this
-        return copy(
-            url = disc.url, blurayMainPlayback = disc, isBlurayDisc = true, blurayMainFeature = true,
-            originalResumeId = localResumeId,
-            streamHeaders = emptyMap(), fallbackRoutes = emptyList(), proxyFallbackUrl = null,
-            chapters = disc.chapters.ifEmpty { chapters },
-        ).also { acquired = null }
+        return withDiscTitle(disc).also { acquired = null }
     } finally {
         acquired?.close()
     }
+}
+
+/** 绑定完整标题。特典不可沿用正片章节、外部字幕或续播，但保留切回正片所需的媒体身份。 */
+internal fun MediaPlaybackRequest.withDiscTitle(disc: BlurayMainPlayback): MediaPlaybackRequest {
+    val main = disc.playlist == disc.mainPlaylist
+    return copy(
+        url = disc.url,
+        blurayMainPlayback = disc,
+        isBlurayDisc = true,
+        blurayMainFeature = main,
+        originalResumeId = localResumeId,
+        streamHeaders = emptyMap(),
+        fallbackRoutes = emptyList(),
+        proxyFallbackUrl = null,
+        externalPlayUrl = null,
+        chapters = disc.chapters.ifEmpty { if (main) chapters else emptyList() },
+        subtitles = if (main) subtitles else emptyList(),
+        preferredSubtitleId = preferredSubtitleId.takeIf { main },
+        resumePositionMs = if (main) resumePositionMs else 0L,
+        initialPositionMsOverride = if (main) initialPositionMsOverride else 0L,
+        playSessionId = playSessionId.takeIf { main },
+        danmakuEnabled = main && danmakuEnabled,
+    )
 }

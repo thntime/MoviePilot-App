@@ -23,6 +23,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -30,97 +31,100 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Material 3 Expressive 排版体系（醒目加粗展示标题 + 清晰层级与数字可读性）。 */
+/** Material 3 Expressive 排版体系（对齐 shared/design-tokens/typography.json 统一字号阶梯，确保 Android 与鸿蒙层级一致）。 */
 val MoviePilotTypography = Typography(
     displayLarge = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.ExtraBold,
-        fontSize = 42.sp,
-        lineHeight = 46.sp,
-        letterSpacing = (-0.8).sp,
+        fontSize = GeneratedDesignTokens.Typography.DISPLAY_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.DISPLAY_LINE_HEIGHT_SP.sp,
+        letterSpacing = (-0.6).sp,
     ),
     headlineLarge = TextStyle(
         fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.ExtraBold,
-        fontSize = 32.sp,
-        lineHeight = 38.sp,
-        letterSpacing = (-0.4).sp,
+        fontWeight = FontWeight.Bold,
+        fontSize = GeneratedDesignTokens.Typography.PAGETITLE_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.PAGETITLE_LINE_HEIGHT_SP.sp,
+        letterSpacing = (-0.3).sp,
     ),
     headlineMedium = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.Bold,
-        fontSize = 26.sp,
-        lineHeight = 32.sp,
-        letterSpacing = (-0.2).sp,
+        fontSize = GeneratedDesignTokens.Typography.SUBPAGETITLE_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.SUBPAGETITLE_LINE_HEIGHT_SP.sp,
+        letterSpacing = (-0.15).sp,
     ),
     headlineSmall = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.Bold,
-        fontSize = 21.sp,
-        lineHeight = 28.sp,
+        fontSize = GeneratedDesignTokens.Typography.SHEETTITLE_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.SHEETTITLE_LINE_HEIGHT_SP.sp,
     ),
     titleLarge = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.Bold,
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
-        letterSpacing = (-0.15).sp,
+        fontSize = GeneratedDesignTokens.Typography.SHEETTITLE_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.SHEETTITLE_LINE_HEIGHT_SP.sp,
+        letterSpacing = (-0.1).sp,
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
-        letterSpacing = 0.1.sp,
+        fontWeight = FontWeight.Bold,
+        fontSize = GeneratedDesignTokens.Typography.SECTIONTITLE_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.SECTIONTITLE_LINE_HEIGHT_SP.sp,
+        letterSpacing = 0.sp,
     ),
     titleSmall = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = 0.1.sp,
+        fontSize = GeneratedDesignTokens.Typography.CARDTITLE_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.CARDTITLE_LINE_HEIGHT_SP.sp,
+        letterSpacing = 0.sp,
     ),
     bodyLarge = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.Normal,
-        fontSize = 16.sp,
-        lineHeight = 24.sp,
-        letterSpacing = 0.15.sp,
+        fontSize = GeneratedDesignTokens.Typography.CARDTITLE_SP.sp,
+        lineHeight = 22.sp,
+        letterSpacing = 0.1.sp,
     ),
     bodyMedium = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        letterSpacing = 0.2.sp,
+        fontSize = GeneratedDesignTokens.Typography.BODY_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.BODY_LINE_HEIGHT_SP.sp,
+        letterSpacing = 0.15.sp,
     ),
     bodySmall = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.Normal,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.35.sp,
+        fontSize = GeneratedDesignTokens.Typography.CAPTION_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.CAPTION_LINE_HEIGHT_SP.sp,
+        letterSpacing = 0.25.sp,
     ),
     labelLarge = TextStyle(
         fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Bold,
-        fontSize = 13.sp,
-        lineHeight = 18.sp,
-        letterSpacing = 0.2.sp,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = GeneratedDesignTokens.Typography.SUBHEAD_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.SUBHEAD_LINE_HEIGHT_SP.sp,
+        letterSpacing = 0.15.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
     ),
     labelMedium = TextStyle(
         fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.4.sp,
+        fontWeight = FontWeight.Medium,
+        fontSize = GeneratedDesignTokens.Typography.CAPTION_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.CAPTION_LINE_HEIGHT_SP.sp,
+        letterSpacing = 0.2.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
     ),
     labelSmall = TextStyle(
         fontFamily = FontFamily.Default,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.4.sp,
+        fontSize = GeneratedDesignTokens.Typography.BADGE_SP.sp,
+        lineHeight = GeneratedDesignTokens.Typography.BADGE_LINE_HEIGHT_SP.sp,
+        letterSpacing = 0.2.sp,
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
     ),
 )
 
@@ -243,11 +247,11 @@ object ExpressivePalettes {
             onSecondaryContainer = Color(0xFF142B59),
             outline = Color(0xFFBFC9DC),
             divider = Color(0xFFDCE3F1),
-            playerTint = Color(0xFFE6EEFA),
-            playerAccent = Color(0xFF2858A8),
-            playerOnAccent = Color(0xFFFFFFFF),
-            playerDock = Color(0xFFD6E2F6),
-            playerButtonBg = Color(0xFFCBD9F2),
+            playerTint = Color(0xFF162E54),
+            playerAccent = Color(0xFFB8D4FF),
+            playerOnAccent = Color(0xFF0A1D3D),
+            playerDock = Color(0xFF0E203E),
+            playerButtonBg = Color(0xFF234275),
         ),
     )
 
@@ -722,6 +726,26 @@ class PlaybackPreferencesStore(context: Context?) {
     var bufferProfile by mutableStateOf(prefs?.getString(KEY_BUFFER_PROFILE, "standard") ?: "standard")
         private set
 
+    /** 请求系统将视频帧率与当前显示设备的可用刷新率匹配。 */
+    var matchFrameRate by mutableStateOf(prefs?.getBoolean(KEY_MATCH_FRAME_RATE, true) ?: true)
+        private set
+
+    /** HDMI 直通默认关闭，避免将未解码的位流交给普通扬声器。 */
+    var hdmiPassthrough by mutableStateOf(prefs?.getBoolean(KEY_HDMI_PASSTHROUGH, false) ?: false)
+        private set
+
+    /** 更新随片源帧率切换的偏好。 */
+    fun updateMatchFrameRate(enabled: Boolean) {
+        matchFrameRate = enabled
+        prefs?.edit()?.putBoolean(KEY_MATCH_FRAME_RATE, enabled)?.apply()
+    }
+
+    /** 只保存本机 HDMI 直通的选择，实际使用受连接和音频处理状态约束。 */
+    fun updateHdmiPassthrough(enabled: Boolean) {
+        hdmiPassthrough = enabled
+        prefs?.edit()?.putBoolean(KEY_HDMI_PASSTHROUGH, enabled)?.apply()
+    }
+
     /** 夜间模式 / 人声动态范围压缩增强。 */
     var audioNightMode by mutableStateOf(prefs?.getBoolean(KEY_AUDIO_NIGHT_MODE, false) ?: false)
         private set
@@ -1107,6 +1131,8 @@ class PlaybackPreferencesStore(context: Context?) {
         const val PREFS_NAME = "mp_playback_prefs_v1"
         const val KEY_DECODE_MODE = "decode_mode"
         const val KEY_BUFFER_PROFILE = "buffer_profile"
+        const val KEY_MATCH_FRAME_RATE = "match_frame_rate"
+        const val KEY_HDMI_PASSTHROUGH = "hdmi_passthrough"
         const val KEY_AUDIO_NIGHT_MODE = "audio_night_mode"
         const val KEY_IGNORE_ASS_STYLE = "ignore_ass_style"
         const val KEY_SUBTITLE_SCALE = "subtitle_scale"
@@ -1197,8 +1223,32 @@ fun resolveMoviePilotColors(
     } else {
         tone.playerTint
     }
-    val playerAccent = if (dynamicScheme != null) dynamicScheme.onTertiaryContainer else tone.playerAccent
+    val playerAccent = if (dynamicScheme != null) {
+        if (isDark) dynamicScheme.onTertiaryContainer else dynamicScheme.tertiaryContainer
+    } else {
+        tone.playerAccent
+    }
     val playerOnAccent = playerAccent.contrastingForeground()
+    val defaultDarkMuted = when (preset.id) {
+        ExpressivePalettes.WarmTerracotta.id -> Color(0xFFB3A697)
+        ExpressivePalettes.BerryVelvet.id -> Color(0xFFB69DAA)
+        else -> Color(0xFF98A3BA)
+    }
+    val resolvedTextMuted = if (isDark) {
+        ensureMinContrast(
+            foreground = dynamicScheme?.outline ?: defaultDarkMuted,
+            background = surfHigh,
+            fallback = defaultDarkMuted,
+            minRatio = 4.5f,
+        )
+    } else {
+        ensureMinContrast(
+            foreground = Color(0xFF535C72),
+            background = surfHigh,
+            fallback = Color(0xFF475066),
+            minRatio = 4.5f,
+        )
+    }
 
     return MoviePilotColors(
         isDark = isDark,
@@ -1206,7 +1256,7 @@ fun resolveMoviePilotColors(
         palette = listOf(baseBg, surfLow, surfMid, baseBg),
         textPrimary = dynamicScheme?.onSurface ?: if (isDark) Color(0xFFF0F2F8) else Color(0xFF121622),
         textSecondary = dynamicScheme?.onSurfaceVariant ?: if (isDark) Color(0xFFB3BCCF) else Color(0xFF4B556B),
-        textMuted = if (isDark) (dynamicScheme?.outline ?: Color(0xFF818BA3)) else Color(0xFF5B647A),
+        textMuted = resolvedTextMuted,
         success = s.success.resolve(isDark),
         warning = s.warning.resolve(isDark),
         danger = dynamicScheme?.error ?: s.danger.resolve(isDark),
@@ -1244,6 +1294,23 @@ fun resolveMoviePilotColors(
         playerButtonBg = tone.playerButtonBg,
     )
 }
+
+/** 计算前景色与背景色的 WCAG 2.1 对比度比值（范围 1.0..21.0）。 */
+fun contrastRatioBetween(foreground: Color, background: Color): Float {
+    val l1 = foreground.luminance()
+    val l2 = background.luminance()
+    val lighter = maxOf(l1, l2)
+    val darker = minOf(l1, l2)
+    return (lighter + 0.05f) / (darker + 0.05f)
+}
+
+/** 校验前景色在指定底色上是否满足最低对比度要求，不满足时平滑回退到安全高对比色。 */
+internal fun ensureMinContrast(
+    foreground: Color,
+    background: Color,
+    fallback: Color,
+    minRatio: Float = 4.5f,
+): Color = if (contrastRatioBetween(foreground, background) >= minRatio) foreground else fallback
 
 private fun Color.compositeOver(background: Color): Color {
     val a = alpha.coerceIn(0f, 1f)

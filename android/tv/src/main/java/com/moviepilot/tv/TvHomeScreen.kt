@@ -103,8 +103,8 @@ fun TvHomeScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 58.dp, bottom = 56.dp),
-        verticalArrangement = Arrangement.spacedBy(26.dp),
+        contentPadding = PaddingValues(top = 20.dp, bottom = 56.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
         // 顶部沉浸 Hero 焦点展区（留足上部呼吸空间让高清剧照尽情展现）
         val hero = heroMedia
@@ -197,7 +197,7 @@ fun TvHomeScreen(
             item(key = "shelf_continue") {
                 TvShelfSection(title = "继续观看", trailing = "按播放进度同步") {
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 52.dp),
+                        contentPadding = PaddingValues(horizontal = 52.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         items(continueWatching, key = { "${it.server}_${it.id}" }) { cw ->
@@ -222,7 +222,7 @@ fun TvHomeScreen(
             item(key = "shelf_latest") {
                 TvShelfSection(title = "最近入库") {
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 52.dp),
+                        contentPadding = PaddingValues(horizontal = 52.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         items(latestItems, key = { "${it.serverItemId}_${it.title}_${it.year}" }) { item ->
@@ -256,7 +256,7 @@ fun TvHomeScreen(
             item(key = "shelf_favorites") {
                 TvShelfSection(title = "我的收藏") {
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 52.dp),
+                        contentPadding = PaddingValues(horizontal = 52.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         items(favoriteItems, key = { "fav_${it.serverItemId}_${it.title}" }) { item ->
@@ -289,7 +289,7 @@ fun TvHomeScreen(
             item(key = "shelf_subscriptions") {
                 TvShelfSection(title = "正在追剧") {
                     LazyRow(
-                        contentPadding = PaddingValues(horizontal = 52.dp),
+                        contentPadding = PaddingValues(horizontal = 52.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
                     ) {
                         items(subscriptions.take(18), key = { "sub_${it.id}" }) { sub ->

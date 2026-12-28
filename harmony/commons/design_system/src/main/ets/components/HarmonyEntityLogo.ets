@@ -1,4 +1,5 @@
 import { image } from '@kit.ImageKit';
+import { GeneratedDesignTokens } from '../tokens/GeneratedTokens';
 import { HarmonyAppearanceStore } from '../store/AppearanceStore';
 import { HarmonyMotionTokens, HarmonyThemeColors } from './HarmonyDynamicLight';
 
@@ -198,11 +199,26 @@ export struct HarmonyEntityLogo {
 
   build() {
     if (this.dataUri.startsWith('data:image/')) {
-      Image(this.dataUri)
+      if (this.isDark && (this.kind ?? '').trim().toLowerCase() === 'site') {
+        Stack({ alignContent: Alignment.Center }) {
+          Image(this.dataUri)
+            .width(Math.max(12, this.logoSize - 4))
+            .height(Math.max(12, this.logoSize - 4))
+            .borderRadius(Math.max(2, this.cornerRadius - 1))
+            .objectFit(ImageFit.Contain)
+        }
         .width(this.logoSize)
         .height(this.logoSize)
+        .padding(2)
         .borderRadius(this.cornerRadius)
-        .objectFit(ImageFit.Contain)
+        .backgroundColor('#24FFFFFF')
+      } else {
+        Image(this.dataUri)
+          .width(this.logoSize)
+          .height(this.logoSize)
+          .borderRadius(this.cornerRadius)
+          .objectFit(ImageFit.Contain)
+      }
     } else if (this.brandedStorageMonogram() !== null) {
       Stack({ alignContent: Alignment.Center }) {
         Text(this.brandedStorageMonogram()![0])
@@ -262,13 +278,21 @@ export struct HarmonyEntityLogoPill {
         })
       }
       Text(this.title)
-        .fontSize(13)
+        .fontSize(GeneratedDesignTokens.FILTER_CHIP_FONT_FP)
+        .lineHeight(GeneratedDesignTokens.FILTER_CHIP_LINE_HEIGHT_FP)
         .fontWeight(this.selected ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.selected ? Color.White : HarmonyThemeColors.primaryText(this.isDark))
         .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
-    .padding({ left: 11, right: 13, top: 7, bottom: 7 })
-    .borderRadius(16)
+    .constraintSize({ minHeight: GeneratedDesignTokens.FILTER_CHIP_MIN_HEIGHT_VP })
+    .padding({
+      left: 10,
+      right: GeneratedDesignTokens.FILTER_CHIP_PAD_H_VP,
+      top: GeneratedDesignTokens.FILTER_CHIP_PAD_V_VP,
+      bottom: GeneratedDesignTokens.FILTER_CHIP_PAD_V_VP
+    })
+    .borderRadius(GeneratedDesignTokens.FILTER_CHIP_RADIUS_VP)
     .backgroundColor(this.selected ? this.accentHex : HarmonyThemeColors.chipFill(this.isDark))
     .border({
       width: this.selected ? 0 : 0.6,
@@ -278,6 +302,15 @@ export struct HarmonyEntityLogoPill {
     .animation({ duration: HarmonyMotionTokens.DURATION_INSTANT, curve: HarmonyMotionTokens.CURVE_STANDARD })
     .hoverEffect(HoverEffect.Highlight)
     .focusable(true)
+    .stateStyles({
+      normal: {
+        .outline({ width: 0, color: Color.Transparent })
+      },
+      focused: {
+        .outline({ width: 2, color: this.accentHex, radius: 16 })
+      }
+    })
+    .accessibilitySelected(this.selected)
     .accessibilityText(`${this.title}${this.selected ? '，已选中' : ''}`)
     .onClick(() => this.onTap())
   }
@@ -365,7 +398,7 @@ export struct HarmonyMultiRatingsRow {
               .backgroundColor('#02A9FF')
             } else if (b.source === 'community') {
               Text('★')
-                .fontSize(this.compact ? 12 : 12.5)
+                .fontSize(this.compact ? 11 : 12)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#FFE27A')
             } else {
@@ -378,10 +411,11 @@ export struct HarmonyMultiRatingsRow {
             }
 
             Text(b.label)
-              .fontSize(this.compact ? 11.5 : 12.5)
+              .fontSize(this.compact ? 11 : 12)
               .fontWeight(FontWeight.Bold)
               .fontColor(this.resolvedTextColor())
               .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .alignItems(VerticalAlign.Center)
         }, (b: HarmonyRatingBadgeItem) => `${b.source}_${b.label}`)

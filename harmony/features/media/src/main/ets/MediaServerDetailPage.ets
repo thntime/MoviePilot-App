@@ -47,6 +47,7 @@ import {
   HarmonyDynamicLight
 } from '@moviepilot/design_system';
 import {
+  markSeasonTail, editionSignature, playbackEditionLabel, recommendedEdition, supportsHdr,
   HarmonyPlaybackRequest,
   HarmonyQueueItem,
   formatMediaDurationMs,
@@ -374,7 +375,8 @@ export struct HarmonyMediaServerDetailPage {
       if (typeof fetched.favorite === 'boolean') {
         this.isFavorited = fetched.favorite;
       }
-      this.prePlayState.applyDetail(fetched.itemId, fetched.mediaSources, PlaybackPreferencesStore.getPreferZhSub());
+      this.prePlayState.applyDetail(fetched.itemId, fetched.mediaSources, PlaybackPreferencesStore.getPreferZhSub(),
+        recommendedEdition(fetched.mediaSources, '', supportsHdr()));
       this.syncPrePlayUiState();
       this.loading = false;
 
@@ -592,7 +594,8 @@ export struct HarmonyMediaServerDetailPage {
           epItemId,
           epDetail.mediaSources,
           activate,
-          PlaybackPreferencesStore.getPreferZhSub()
+          PlaybackPreferencesStore.getPreferZhSub(),
+          recommendedEdition(epDetail.mediaSources, '', supportsHdr())
         );
         this.syncPrePlayUiState();
         return epDetail.mediaSources;
@@ -690,6 +693,8 @@ export struct HarmonyMediaServerDetailPage {
 
   /** 从所选分集、版本或分段起播，分卷由播放器统一展开。 */
   private async playTargetItem(overrideItemId?: string, overrideTitle?: string, overrideSubtitle?: string, partItemId?: string): Promise<void> {
+    const epoch = ++this.playRequestSeq;
+    const account = MoviePilotRepository.shared().settingsSessionGeneration();
     const srv = this.targetServer();
     const isAlbum = this.isMusicAlbum(this.detail);
     const isTv = this.isSeriesOrSeason(this.detail);
@@ -732,7 +737,7 @@ export struct HarmonyMediaServerDetailPage {
     const disableSubtitles: boolean = resolved ? resolved.disableSubtitles : false;
 
     const queue: HarmonyQueueItem[] = [];
-    if ((isTv || isAlbum) && this.episodes.length > 1) {
+    if ((isTv || isAlbum) && this.episodes.length > 0) {
       for (let i = 0; i < this.episodes.length; i++) {
         const ep = this.episodes[i];
         const epNumPrefix = (!isAlbum && ep.episodeNumber > 0)
@@ -753,9 +758,15 @@ export struct HarmonyMediaServerDetailPage {
       }
     }
 
+    if (isTv && this.detail && queue.length > 0) {
+      markSeasonTail(queue, this.detail.itemId, this.currentSeasonNumber() ?? 0, this.seasons);
+    }
+    const includeQueue = queue.length > 1 || (queue.length === 1 && !!queue[0].remainingSeasons);
     try {
       const streamInfo = await MoviePilotRepository.shared().fetchVideoStreamInfo(playId, srv, mediaSourceId);
-      if (streamInfo && streamInfo.contentUrl.length > 0) {
+      if (epoch !== this.playRequestSeq || account !== MoviePilotRepository.shared().settingsSessionGeneration()) { return; }
+      if (streamInfo && streamInfo.contentUrl.length > 0 &&
+        (!mediaSourceId || !streamInfo.mediaSourceId || mediaSourceId === streamInfo.mediaSourceId)) {
         let preferredExternalSubUrl: string | undefined = undefined;
         if (selectedSubIdHint.length > 0 && streamInfo.subtitles.length > 0) {
           const hitExt = streamInfo.subtitles.find((s) => s.subtitleId === selectedSubIdHint);
@@ -783,21 +794,31 @@ export struct HarmonyMediaServerDetailPage {
             preferredSubLang: preferredSubLang,
             preferredExternalSubUrl: preferredExternalSubUrl,
             disableSubtitles: disableSubtitles,
-            queue: queue.length > 1 ? queue : undefined,
-            queueIndex: queue.length > 1 ? queueIndex : undefined,
-            overrideResumeMs: resumeOverride,
+            queue: includeQueue ? queue : undefined,
+            queueIndex: includeQueue ? queueIndex : undefined,
+            overrideResumeMs: streamInfo.resumePositionMs > 0 ? streamInfo.resumePositionMs : resumeOverride,
             overrideArtworkUrl: artworkOverride
           }
         );
         request.requestedPartItemId = partItemId;
+        if (resolved) {
+          request.editionProfile = editionSignature(resolved.source);
+          request.editionLabel = playbackEditionLabel(resolved.source);
+          request.sourceContainer = resolved.source.container;
+          request.manualAudio = resolved.manualAudio;
+          request.manualSubtitle = resolved.manualSubtitle;
+          request.preferredEmbeddedSubIndex = resolved.preferredEmbeddedSubIndex;
+          if (this.detail?.itemId === playId) { request.editionDetail = this.detail; }
+        }
         this.onPlayMedia(request);
         return;
       }
     } catch {
       // fallback below
     }
+    if (epoch !== this.playRequestSeq || account !== MoviePilotRepository.shared().settingsSessionGeneration()) { return; }
     const fallbackPlayUrl = this.detail ? this.detail.playUrl : this.item.playUrl;
-    if (fallbackPlayUrl.length > 0) {
+    if (!mediaSourceId && fallbackPlayUrl.length > 0) {
       this.onPlayMedia({
         url: fallbackPlayUrl,
         title: playTitle,
@@ -1096,7 +1117,7 @@ export struct HarmonyMediaServerDetailPage {
           ForEach(this.pendingVersionSources, (src: MpMediaServerSource, idx: number) => {
             Row({ space: 10 }) {
               Text(`${src.name || ('版本 ' + (idx + 1))}${src.sizeBytes > 0 ? ' · ' + formatByteSize(src.sizeBytes) : ''}`)
-                .fontSize(14.5)
+                .fontSize(15)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(mpPrimaryText(this.isDark))
                 .layoutWeight(1)
@@ -1154,7 +1175,7 @@ export struct HarmonyMediaServerDetailPage {
                 .width('100%')
               if (this.subscribeSeason !== undefined) {
                 Text(`第 ${this.subscribeSeason} 季`)
-                  .fontSize(12.5)
+                  .fontSize(12)
                   .fontColor(mpSecondaryText(this.isDark))
                   .width('100%')
               }
@@ -1253,14 +1274,14 @@ export struct HarmonyMediaServerDetailPage {
 
               Column({ space: 2 }) {
                 Text(tr.title)
-                  .fontSize(14.5)
+                  .fontSize(15)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(mpPrimaryText(this.isDark))
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                 if (tr.subtitle.length > 0) {
                   Text(tr.subtitle)
-                    .fontSize(11.5)
+                    .fontSize(12)
                     .fontColor(mpSecondaryText(this.isDark))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1271,7 +1292,7 @@ export struct HarmonyMediaServerDetailPage {
 
               if (tr.durationMs > 0) {
                 Text(formatMediaDurationMs(tr.durationMs))
-                  .fontSize(11.5)
+                  .fontSize(12)
                   .fontColor(mpSecondaryText(this.isDark))
               }
 
@@ -1341,7 +1362,7 @@ export struct HarmonyMediaServerDetailPage {
             }
             .padding({ left: 16, right: 16 })
           }
-          .scrollable(ScrollDirection.Horizontal)
+          .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
           .scrollBar(BarState.Off)
           .width('100%')
         }
@@ -1397,7 +1418,7 @@ export struct HarmonyMediaServerDetailPage {
                     Column({ space: 5 }) {
                       Row() {
                         Text(ep.episodeNumber > 0 ? `E${String(ep.episodeNumber).padStart(2, '0')}` : '单集')
-                          .fontSize(10.5)
+                          .fontSize(10)
                           .fontWeight(FontWeight.Bold)
                           .fontColor(Color.White)
                           .padding({ left: 7, right: 7, top: 2, bottom: 2 })
@@ -1406,7 +1427,7 @@ export struct HarmonyMediaServerDetailPage {
                         Blank()
                         if (ep.durationMs > 0) {
                           Text(formatRuntimeMinutes(ep.durationMs))
-                            .fontSize(10.5)
+                            .fontSize(10)
                             .fontColor('#E6FFFFFF')
                             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                             .borderRadius(8)
@@ -1441,7 +1462,7 @@ export struct HarmonyMediaServerDetailPage {
                   .shadow({ radius: 10, color: this.isDark ? '#32000000' : '#14000000', offsetY: 4 })
 
                   Text(ep.title.length > 0 ? ep.title : (ep.episodeNumber > 0 ? `第 ${ep.episodeNumber} 集` : '单集'))
-                    .fontSize(13.5)
+                    .fontSize(14)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(mpPrimaryText(this.isDark))
                     .maxLines(1)
@@ -1459,7 +1480,7 @@ export struct HarmonyMediaServerDetailPage {
 
                   if (ep.overview.length > 0 || ep.premiereDate.length > 0) {
                     Text(ep.overview.length > 0 ? ep.overview : ep.premiereDate)
-                      .fontSize(11.5)
+                      .fontSize(12)
                       .fontColor(mpSecondaryText(this.isDark))
                       .lineHeight(16.5)
                       .maxLines(2)
@@ -1478,7 +1499,7 @@ export struct HarmonyMediaServerDetailPage {
             .alignItems(VerticalAlign.Top)
             .padding({ left: 16, right: 16 })
           }
-          .scrollable(ScrollDirection.Horizontal)
+          .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
           .scrollBar(BarState.Off)
           .width('100%')
         }
@@ -1535,7 +1556,7 @@ export struct HarmonyMediaServerDetailPage {
                 .shadow({ radius: 10, color: this.isDark ? '#34000000' : '#14000000', offsetY: 4 })
 
                 Text(sim.title)
-                  .fontSize(13.5)
+                  .fontSize(14)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(mpPrimaryText(this.isDark))
                   .maxLines(1)
@@ -1547,6 +1568,7 @@ export struct HarmonyMediaServerDetailPage {
                     .fontSize(12)
                     .fontColor(mpMutedText(this.isDark))
                     .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .width(118)
                 }
               }
@@ -1562,7 +1584,7 @@ export struct HarmonyMediaServerDetailPage {
           .alignItems(VerticalAlign.Top)
           .padding({ left: 16, right: 16 })
         }
-        .scrollable(ScrollDirection.Horizontal)
+        .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
         .scrollBar(BarState.Off)
         .width('100%')
       }
@@ -1589,7 +1611,7 @@ export struct HarmonyMediaServerDetailPage {
                   .fontSize(14)
                   .fontColor([mpSecondaryText(this.isDark)])
                 Text(lnk.label)
-                  .fontSize(13.5)
+                  .fontSize(14)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(mpPrimaryText(this.isDark))
               }
@@ -1609,7 +1631,7 @@ export struct HarmonyMediaServerDetailPage {
           }
           .padding({ left: 16, right: 16 })
         }
-        .scrollable(ScrollDirection.Horizontal)
+        .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
         .scrollBar(BarState.Off)
         .width('100%')
       }
@@ -1625,7 +1647,7 @@ export struct HarmonyMediaServerDetailPage {
           .fontSize(17)
           .fontColor([mpPrimaryText(this.isDark)])
         Text('视频')
-          .fontSize(15.5)
+          .fontSize(16)
           .fontWeight(FontWeight.Bold)
           .fontColor(mpPrimaryText(this.isDark))
       } else if (st.type === 'audio') {
@@ -1633,7 +1655,7 @@ export struct HarmonyMediaServerDetailPage {
           .fontSize(17)
           .fontColor([mpPrimaryText(this.isDark)])
         Text('音频')
-          .fontSize(15.5)
+          .fontSize(16)
           .fontWeight(FontWeight.Bold)
           .fontColor(mpPrimaryText(this.isDark))
         if (st.isDefault) {
@@ -1646,7 +1668,7 @@ export struct HarmonyMediaServerDetailPage {
           .fontSize(17)
           .fontColor([mpPrimaryText(this.isDark)])
         Text('字幕')
-          .fontSize(15.5)
+          .fontSize(16)
           .fontWeight(FontWeight.Bold)
           .fontColor(mpPrimaryText(this.isDark))
         if (st.isDefault) {
@@ -1689,10 +1711,10 @@ export struct HarmonyMediaServerDetailPage {
                   ForEach(this.buildStreamFieldRows(st), (row: StreamFieldRow) => {
                     Row({ space: 8 }) {
                       Text(row.label)
-                        .fontSize(12.5)
+                        .fontSize(12)
                         .fontColor(mpMutedText(this.isDark))
                       Text(row.value)
-                        .fontSize(12.5)
+                        .fontSize(12)
                         .fontColor(mpSecondaryText(this.isDark))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1717,7 +1739,7 @@ export struct HarmonyMediaServerDetailPage {
           .alignItems(VerticalAlign.Top)
           .padding({ left: 16, right: 16 })
         }
-        .scrollable(ScrollDirection.Horizontal)
+        .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
         .scrollBar(BarState.Off)
         .width('100%')
       }
@@ -1819,7 +1841,7 @@ export struct HarmonyMediaServerDetailPage {
 
             Column({ space: this.isShortLandscape() ? 5 : 8 }) {
               Text(this.detail ? this.detail.title : this.item.title)
-                .fontSize(this.isShortLandscape() ? 21 : 26)
+                .fontSize(this.isShortLandscape() ? 20 : 26)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(Color.White)
                 .textAlign(TextAlign.Start)
@@ -1828,7 +1850,7 @@ export struct HarmonyMediaServerDetailPage {
 
               if (this.detail && this.detail.tagline.length > 0 && !this.isShortLandscape()) {
                 Text(this.detail.tagline)
-                  .fontSize(12.5)
+                  .fontSize(12)
                   .fontColor('#D9FFFFFF')
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1882,7 +1904,7 @@ export struct HarmonyMediaServerDetailPage {
                   }
                 }
               }
-              .scrollable(ScrollDirection.Horizontal)
+              .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
               .scrollBar(BarState.Off)
               .width('100%')
             }
@@ -1948,7 +1970,10 @@ export struct HarmonyMediaServerDetailPage {
                 ForEach(this.selectedParts(), (part: MpMediaServerPart, index: number) => {
                   Button() {
                     Row({ space: 8 }) {
-                      Text(`第 ${index + 1} 段 · ${part.name}`).layoutWeight(1).maxLines(1)
+                      Text(`第 ${index + 1} 段 · ${part.name}`)
+                        .layoutWeight(1)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
                       if ((part.durationMs ?? 0) > 0) { Text(formatMediaDurationMs(part.durationMs ?? 0)).fontSize(12) }
                     }
                   }
@@ -1973,7 +1998,7 @@ export struct HarmonyMediaServerDetailPage {
                   }, (src: MpMediaServerSource, idx: number) => `${src.id}_${idx}_${this.selectedSourceIdx === idx}`)
                 }
               }
-              .scrollable(ScrollDirection.Horizontal)
+              .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
               .scrollBar(BarState.Off)
               .width('100%')
             }
@@ -1997,7 +2022,7 @@ export struct HarmonyMediaServerDetailPage {
                   }, (aud: MpMediaTrackOption, aIdx: number) => `aud_opt_${aIdx}_${aud.index}_${this.selectedAudioOrd === aIdx}`)
                 }
               }
-              .scrollable(ScrollDirection.Horizontal)
+              .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
               .scrollBar(BarState.Off)
               .width('100%')
             }
@@ -2029,7 +2054,7 @@ export struct HarmonyMediaServerDetailPage {
                   }, (sub: MpMediaTrackOption, sIdx: number) => `sub_opt_${sIdx}_${sub.index}_${this.selectedSubKey}`)
                 }
               }
-              .scrollable(ScrollDirection.Horizontal)
+              .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
               .scrollBar(BarState.Off)
               .width('100%')
             }
@@ -2042,7 +2067,7 @@ export struct HarmonyMediaServerDetailPage {
                       .fontSize(16)
                       .fontColor([Color.White])
                     Text('已订阅')
-                      .fontSize(14.5)
+                      .fontSize(15)
                       .fontWeight(FontWeight.Bold)
                       .fontColor(Color.White)
                   }
@@ -2060,7 +2085,7 @@ export struct HarmonyMediaServerDetailPage {
                       .fontSize(16)
                       .fontColor([mpPrimaryText(this.isDark)])
                     Text(this.mutatingSubscribe ? '处理中…' : (this.resourceSearchEnable && this.libraryComplete === true ? '洗版' : '添加订阅'))
-                      .fontSize(14.5)
+                      .fontSize(15)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(mpPrimaryText(this.isDark))
                   }
@@ -2080,7 +2105,7 @@ export struct HarmonyMediaServerDetailPage {
                       .fontSize(16)
                       .fontColor([mpPrimaryText(this.isDark)])
                     Text('搜索资源')
-                      .fontSize(14.5)
+                      .fontSize(15)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(mpPrimaryText(this.isDark))
                   }
@@ -2128,7 +2153,7 @@ export struct HarmonyMediaServerDetailPage {
                     .layoutWeight(1)
                   if (((this.detail ? this.detail.overview : this.item.overview) || '').length > 68) {
                     Text(this.overviewExpanded ? '收起' : '展开全部')
-                      .fontSize(12.5)
+                      .fontSize(12)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(this.accentHex)
                       .onClick(() => { this.overviewExpanded = !this.overviewExpanded; })
@@ -2209,7 +2234,7 @@ export struct HarmonyMediaServerDetailPage {
                           .textAlign(TextAlign.Center)
                         if (p.role.length > 0) {
                           Text(p.role)
-                            .fontSize(10.5)
+                            .fontSize(10)
                             .fontColor(mpSecondaryText(this.isDark))
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -2222,7 +2247,7 @@ export struct HarmonyMediaServerDetailPage {
                   }
                   .padding({ left: 16, right: 16 })
                 }
-                .scrollable(ScrollDirection.Horizontal)
+                .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
                 .scrollBar(BarState.Off)
               }
             }

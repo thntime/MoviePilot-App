@@ -34,10 +34,12 @@ class LoopbackAuthProxy(
     private val okHttpClient: OkHttpClient,
     initialTargetUrl: String,
     private val streamHeadersRef: AtomicReference<Pair<String, Map<String, String>>>? = null,
+    mainPlaylist: Boolean = false,
 ) : Closeable {
 
     private val sessionToken: String = generateRandomHexToken()
     private val targetUrlRef = AtomicReference(initialTargetUrl)
+    private val playlistTarget = initialTargetUrl.takeIf { mainPlaylist }?.toHttpUrlOrNull()
     // 完整 URL 和本机路径双向索引在同一把锁下更新，保留最近使用的分片和子清单。
     private val hlsRoutes = LinkedHashMap<String, String>(64, 0.75f, true)
     private val hlsPaths = HashMap<String, String>()
@@ -244,8 +246,19 @@ class LoopbackAuthProxy(
         return null
     }
 
-    /** 仅从路径判断，签名参数可能包含与媒体格式无关的文件名。 */
-    private fun isPlaylist(url: HttpUrl?): Boolean = url?.encodedPath?.endsWith(".m3u8", true) == true
+    /** 自适应主清单、子清单与分片共用同一路径，只有子清单需要补全 m3u8。 */
+    private fun localAdaptivePlaylist(url: HttpUrl): Boolean {
+        if (!url.encodedPath.endsWith("/api/v1/mediaserver/stream") ||
+            url.queryParameter("server") != "MoviePilot Local" ||
+            !ADAPTIVE_ID.matches(url.queryParameter("media_source_id").orEmpty()) ||
+            "segment" in url.queryParameterNames
+        ) return false
+        return url.queryParameter("quality") in setOf(null, "720.m3u8", "480.m3u8")
+    }
+
+    /** 主清单和子清单完整读取后改写，保留同路径分片的 Range。 */
+    private fun isPlaylist(url: HttpUrl?): Boolean = url != null &&
+        (url == playlistTarget || url.encodedPath.endsWith(".m3u8", true) || localAdaptivePlaylist(url))
 
     /** 重写 HLS 主清单、子清单、密钥和初始化片段。保留分片 Range，不沿用原清单长度。 */
     private fun writePlaylist(response: Response, output: OutputStream): Boolean {
@@ -281,7 +294,7 @@ class LoopbackAuthProxy(
         val target = requireNotNull(base.resolve(path))
         require(base.scheme == target.scheme && base.host == target.host && base.port == target.port)
         require(target.username.isEmpty() && target.password.isEmpty())
-        val suffix = target.pathSegments.last().substringAfterLast('.', "").takeIf {
+        val suffix = if (localAdaptivePlaylist(target)) "m3u8" else target.pathSegments.last().substringAfterLast('.', "").takeIf {
             it.length in 1..8 && it.all(Char::isLetterOrDigit)
         } ?: "ts"
         val remote = target.toString()
@@ -338,6 +351,7 @@ class LoopbackAuthProxy(
 
     /** 每个代理独立生成不可预测的会话访问令牌。 */
     companion object {
+        private val ADAPTIVE_ID = Regex("[0-9a-f]{32}_auto")
         private const val MAX_HLS_ROUTES = 32_768
         private const val MAX_PLAYLIST_BYTES = 4L * 1024 * 1024
         private val HLS_SIGNATURE = "#EXTM3U".encodeUtf8()

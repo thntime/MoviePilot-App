@@ -133,6 +133,8 @@ import com.moviepilot.feature.subscribe.SubscribeFilesSheet
 import com.moviepilot.feature.subscribe.SubscribeEditorSheet
 import com.moviepilot.media.ExternalPlayerLauncher
 import com.moviepilot.media.MediaPlaybackRequest
+import com.moviepilot.media.manualPlaybackOnly
+import com.moviepilot.media.playbackVersionName
 import com.moviepilot.media.QueueTrackSpec
 import com.moviepilot.media.SubtitleTrackItem
 import com.moviepilot.media.bluray.BlurayNative
@@ -180,6 +182,7 @@ private data class ExternalLinkChipItem(
 /** 详情页加载时预检到的蓝光信息；不依赖 MoviePilot 服务端蓝光接口。 */
 private typealias BlurayPresence = BlurayProbeResult
 
+/** 使用指定请求头读取预检所需的媒体信息，结束时释放连接。 */
 private fun httpGetJson(url: String, headers: Map<String, String>): JSONObject? {
     val conn = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = "GET"
@@ -305,6 +308,7 @@ private fun matchExternalSubtitleId(
         ?.let { it.subtitleId.takeIf { id -> id.isNotBlank() } ?: it.title }
 }
 
+/** 将有效时长换算为详情页展示的小时和分钟。 */
 private fun formatDurationMinutes(durationMs: Long?): String? {
     val ms = durationMs ?: return null
     if (ms <= 0L) return null
@@ -318,6 +322,7 @@ private fun formatDurationMinutes(durationMs: Long?): String? {
     }
 }
 
+/** 将续播位置格式化为与播放器一致的时间码。 */
 private fun formatResumeClock(positionMs: Long): String {
     val totalSec = (positionMs / 1000L).coerceAtLeast(0L)
     val h = totalSec / 3600L
@@ -326,6 +331,7 @@ private fun formatResumeClock(positionMs: Long): String {
     return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
 }
 
+/** 按媒体文件大小选择 MB 或 GB，忽略未知大小。 */
 private fun formatBytesSize(bytes: Long?): String? {
     val b = bytes ?: return null
     if (b <= 0L) return null
@@ -366,7 +372,7 @@ private fun formatSourceSpecSummary(src: MediaServerSourceDto, fallbackIndex: In
         else -> vTrack?.formattedResolution
     }
     return listOfNotNull(
-        src.name.takeIf { it.isNotBlank() },
+        src.playbackVersionName().takeIf { it.isNotBlank() },
         resLabel,
         vTrack?.codec?.uppercase()?.takeIf { it.isNotBlank() },
         vTrack?.videoRange?.takeIf { it.isNotBlank() },
@@ -389,6 +395,59 @@ private data class PendingEpisodePlayback(
 )
 
 /**
+ * 同一服务器条目的可观察状态。由详情入口按条目创建，异步任务仍只写入自己打开的那一页。
+ * 集中初始化可避免 Compose 为每个 remember 生成独立局部变量并被多层回调重复捕获。
+ */
+private class MediaServerDetailState(val server: String, val itemId: String) {
+    var detail by mutableStateOf<MediaServerItemDetailDto?>(null)
+    var partDetail by mutableStateOf<MediaServerItemDetailDto?>(null)
+    var multiRatings by mutableStateOf<List<MediaRatingBadgeDto>>(emptyList())
+    var seasons by mutableStateOf<List<MediaServerBrowseItemDto>>(emptyList())
+    var selectedSeasonId by mutableStateOf<String?>(null)
+    var selectedSeasonNum by mutableStateOf<Int?>(null)
+    var seasonLoadRequestSeq by mutableIntStateOf(0)
+    var episodes by mutableStateOf<List<MediaServerBrowseItemDto>>(emptyList())
+    var selectedEpisodeId by mutableStateOf<String?>(null)
+    var prePlayState by mutableStateOf(MediaServerPrePlayState())
+    var pendingEpisodePlayback by mutableStateOf<PendingEpisodePlayback?>(null)
+    var episodePlayRequestSeq by mutableIntStateOf(0)
+    var similarItems by mutableStateOf<List<MediaCardItem>>(emptyList())
+
+    var expandOverview by mutableStateOf(false)
+    var isLoading by mutableStateOf(true)
+    var isLoadingEpisodes by mutableStateOf(false)
+    var isLoadingSimilar by mutableStateOf(false)
+    var isFavorited by mutableStateOf(false)
+    var isUpdatingFavorite by mutableStateOf(false)
+    var feedback by mutableStateOf<String?>(null)
+    var feedbackIsError by mutableStateOf(false)
+    var updatingPlayedItemId by mutableStateOf<String?>(null)
+
+    var blurayPresence by mutableStateOf<BlurayPresence?>(null)
+    // 预检时顺手保存 stream-info，进蓝光菜单时把服务端续播进度与章节带过去。
+    var blurayManifest by mutableStateOf<MediaPlaybackManifestDto?>(null)
+    var blurayBdj by mutableStateOf<Boolean?>(null)
+    // 原盘路径不可访问时无法判定盘类型：保留原有蓝光入口，同时提示用户。
+    var blurayBdjUnknown by mutableStateOf(false)
+    // 蓝光预检是否结束：结束前按钮统一显示检测态，避免先闪一下「立即播放」。
+    var blurayPrechecked by mutableStateOf(false)
+    var blurayDialogOpen by mutableStateOf(false)
+
+    // 权威乐观订阅状态（跨异步加载保活，支持退订与查看订阅文件详情）
+    var libraryStatus by mutableStateOf(MediaLibraryStatusDto(inLibrary = true, server = server, itemId = itemId))
+    var subscribedMovie by mutableStateOf(false)
+    var subscribedSeasons by mutableStateOf<Set<Int>>(emptySet())
+    var userMovieOverride by mutableStateOf<Boolean?>(null)
+    val userSeasonOverrides = mutableStateMapOf<Int, Boolean>()
+    var movieSubscribeId by mutableStateOf<Int?>(null)
+    val seasonSubscribeIds = mutableStateMapOf<Int, Int>()
+    var showUnsubscribeDialog by mutableStateOf(false)
+    var activeSubscribeFilesId by mutableStateOf<Int?>(null)
+    var isMutatingSubscribe by mutableStateOf(false)
+    val subscriptionState = MediaLibrarySubscriptionState()
+}
+
+/**
  * 原生媒体服务器条目详情页（对应 `GET /api/v1/mediaserver/detail`，1:1 对齐参考界面）：
  * - 全幅响应式摄影级 Hero（紧凑横屏限高）、服务器品牌徽标、直放/续播与权威订阅切换、多版本源选择；
  * - 16:9 横版剧照横向滚动剧集列表（优先采用 `ep.thumb ?: ep.backdrop ?: detail.backdrop ?: ep.poster`）；
@@ -396,7 +455,6 @@ private data class PendingEpisodePlayback(
  * - 带链接图标的「链接」胶囊横栏（豆瓣 / IMDb / TheMovieDb / Trakt / TVDB / 播放页）；
  * - 顶对齐边框卡片式「媒体信息」轨道规格横栏（视频 / 音频 / 字幕；剧集页自动拉取首集或选中集媒体源）。
  */
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun MediaServerDetailScreen(
     itemId: String,
@@ -424,6 +482,48 @@ fun MediaServerDetailScreen(
     /** 短超时探测原盘主机是否可达；失败则不做蓝光判定，直接按普通视频播放。 */
     probeBlurayReachable: suspend (embyPath: String) -> Boolean = { false },
 ) {
+    val state = remember(server, itemId) { MediaServerDetailState(server, itemId) }
+    state.DetailContent(
+        fallbackTitle = fallbackTitle,
+        fallbackPoster = fallbackPoster,
+        repository = repository,
+        onBack = onBack,
+        onPlayMedia = onPlayMedia,
+        onSearchResource = onSearchResource,
+        onOpenMedia = onOpenMedia,
+        onOpenServerDetail = onOpenServerDetail,
+        onOpenPerson = onOpenPerson,
+        onOpenBlurayMenu = onOpenBlurayMenu,
+        probeBlurayBdj = probeBlurayBdj,
+        probeBlurayReachable = probeBlurayReachable,
+    )
+}
+
+/** 渲染条目与弹层，事件始终使用当次组合传入的仓库和导航回调。 */
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun MediaServerDetailState.DetailContent(
+    fallbackTitle: String,
+    fallbackPoster: String?,
+    repository: MoviePilotRepository,
+    onBack: () -> Unit,
+    onPlayMedia: (MediaPlaybackRequest) -> Unit,
+    onSearchResource: (String) -> Unit,
+    onOpenMedia: (MediaCardItem) -> Unit,
+    onOpenServerDetail: (itemId: String, server: String, title: String, poster: String?) -> Unit,
+    onOpenPerson: (MediaPersonDto) -> Unit,
+    onOpenBlurayMenu: suspend (
+        title: String,
+        poster: String?,
+        embyPath: String?,
+        resumePositionMs: Long,
+        chapters: List<PlaybackChapterDto>,
+        embyPlaySessionId: String?,
+        embyMediaSourceId: String?,
+    ) -> Boolean,
+    probeBlurayBdj: suspend (embyPath: String) -> Boolean?,
+    probeBlurayReachable: suspend (embyPath: String) -> Boolean,
+) {
     val colors = LocalMoviePilotColors.current
     val context = LocalContext.current
     val bottomOverlayInset = LocalBottomOverlayInset.current
@@ -447,60 +547,18 @@ fun MediaServerDetailScreen(
     val listState = rememberLazyListState()
 
     val screenKey = "$server:$itemId"
-    var detail by remember(screenKey) { mutableStateOf<MediaServerItemDetailDto?>(null) }
-    var multiRatings by remember(screenKey) { mutableStateOf<List<MediaRatingBadgeDto>>(emptyList()) }
-    var seasons by remember(screenKey) { mutableStateOf<List<MediaServerBrowseItemDto>>(emptyList()) }
-    var selectedSeasonId by remember(screenKey) { mutableStateOf<String?>(null) }
-    var selectedSeasonNum by remember(screenKey) { mutableStateOf<Int?>(null) }
-    var seasonLoadRequestSeq by remember(screenKey) { mutableIntStateOf(0) }
-    var episodes by remember(screenKey) { mutableStateOf<List<MediaServerBrowseItemDto>>(emptyList()) }
-    var selectedEpisodeId by remember(screenKey) { mutableStateOf<String?>(null) }
-    var prePlayState by remember(screenKey) { mutableStateOf(MediaServerPrePlayState()) }
-    var pendingEpisodePlayback by remember(screenKey) { mutableStateOf<PendingEpisodePlayback?>(null) }
-    var episodePlayRequestSeq by remember(screenKey) { mutableIntStateOf(0) }
     var showVersionPickerSheet by remember { mutableStateOf(false) }
     var showPrePlayAudioSheet by remember { mutableStateOf(false) }
     var showPrePlaySubtitleSheet by remember { mutableStateOf(false) }
-    var similarItems by remember(screenKey) { mutableStateOf<List<MediaCardItem>>(emptyList()) }
     val playbackPrefs = remember(context) { PlaybackPreferencesStore(context) }
     val seasonsRowState = rememberLazyListState()
     val episodesRowState = rememberLazyListState()
 
-    var expandOverview by remember(screenKey) { mutableStateOf(false) }
-    var isLoading by remember(screenKey) { mutableStateOf(true) }
-    var isLoadingEpisodes by remember(screenKey) { mutableStateOf(false) }
-    var isLoadingSimilar by remember(screenKey) { mutableStateOf(false) }
     var isRefreshing by remember { mutableStateOf(false) }
     var showTopMoreMenu by remember { mutableStateOf(false) }
     var showActionMoreMenu by remember { mutableStateOf(false) }
-    var isFavorited by remember(screenKey) { mutableStateOf(false) }
-    var isUpdatingFavorite by remember(screenKey) { mutableStateOf(false) }
-    var feedback by remember(screenKey) { mutableStateOf<String?>(null) }
-    var feedbackIsError by remember(screenKey) { mutableStateOf(false) }
-    var updatingPlayedItemId by remember(screenKey) { mutableStateOf<String?>(null) }
-    var blurayPresence by remember(screenKey) { mutableStateOf<BlurayPresence?>(null) }
-    // 预检时顺手保存 stream-info，进蓝光菜单时把服务端续播进度与章节带过去。
-    var blurayManifest by remember(screenKey) { mutableStateOf<MediaPlaybackManifestDto?>(null) }
-    var blurayBdj by remember(screenKey) { mutableStateOf<Boolean?>(null) }
-    // 原盘路径不可访问时无法判定盘类型：保留原有蓝光入口，同时提示用户。
-    var blurayBdjUnknown by remember(screenKey) { mutableStateOf(false) }
-    // 蓝光预检是否结束：结束前按钮统一显示检测态，避免先闪一下「立即播放」。
-    var blurayPrechecked by remember(screenKey) { mutableStateOf(false) }
-    var blurayDialogOpen by remember(screenKey) { mutableStateOf(false) }
 
-    // 权威乐观订阅状态（跨异步加载保活，支持退订与查看订阅文件详情）
-    var libraryStatus by remember(screenKey) { mutableStateOf(MediaLibraryStatusDto(inLibrary = true, server = server, itemId = itemId)) }
-    var subscribedMovie by remember(screenKey) { mutableStateOf(false) }
-    var subscribedSeasons by remember(screenKey) { mutableStateOf<Set<Int>>(emptySet()) }
-    var userMovieOverride by remember(screenKey) { mutableStateOf<Boolean?>(null) }
-    val userSeasonOverrides = remember(screenKey) { mutableStateMapOf<Int, Boolean>() }
-    var movieSubscribeId by remember(screenKey) { mutableStateOf<Int?>(null) }
-    val seasonSubscribeIds = remember(screenKey) { mutableStateMapOf<Int, Int>() }
-    var showUnsubscribeDialog by remember(screenKey) { mutableStateOf(false) }
-    var activeSubscribeFilesId by remember(screenKey) { mutableStateOf<Int?>(null) }
-    var isMutatingSubscribe by remember(screenKey) { mutableStateOf(false) }
-    val subscriptionState = remember(screenKey) { MediaLibrarySubscriptionState() }
-
+    /** 保留服务器条目标识和当前季，供评分、订阅及媒体库查询使用。 */
     fun toCardSeed(d: MediaServerItemDetailDto): MediaCardItem {
         val isTvItem = MoviePilotRepository.isTvType(d.mediaType.ifBlank { d.itemType })
         val normIdentity = MoviePilotRepository.normalizeCanonicalMediaIdentity(
@@ -553,7 +611,7 @@ fun MediaServerDetailScreen(
             }
         }
         val epDetail = repository.fetchMediaServerItemDetail(epItemId, srv, enrichMetadata = false)
-        val sources = epDetail?.mediaSources.orEmpty()
+        val sources = com.moviepilot.media.playbackVariants(context, epDetail?.mediaSources.orEmpty()).map { it.source }
         if (sources.isNotEmpty()) {
             prePlayState = prePlayState.withEpisodeSources(
                 episodeId = epItemId,
@@ -587,6 +645,7 @@ fun MediaServerDetailScreen(
         }
     }
 
+    /** 刷新条目和关联内容，显式刷新时清除本地订阅覆盖值。 */
     suspend fun loadAll(clearOverrides: Boolean = false) {
         val seasonRequestSeq = ++seasonLoadRequestSeq
         if (clearOverrides) {
@@ -621,7 +680,7 @@ fun MediaServerDetailScreen(
         fetched.favorite?.let { isFavorited = it }
         prePlayState = prePlayState.withDetail(
             itemId = fetched.itemId,
-            mediaSources = fetched.mediaSources,
+            mediaSources = com.moviepilot.media.playbackVariants(context, fetched.mediaSources).map { it.source },
             preferChineseSub = playbackPrefs.preferChineseSub,
         )
         isLoading = false
@@ -809,7 +868,6 @@ fun MediaServerDetailScreen(
     } ?: false
     val isTv = d?.let { !isMusicAlbum && MoviePilotRepository.isTvType(it.mediaType.ifBlank { it.itemType }) } ?: false
     val activeServerName = d?.server?.ifBlank { server } ?: server
-    var partDetail by remember(screenKey) { mutableStateOf<MediaServerItemDetailDto?>(null) }
     val partOwnerId = prePlayState.activeOwnerItemId ?: d?.itemId
     val partSourceId = prePlayState.activeSource?.id
     LaunchedEffect(d, partOwnerId, partSourceId) {
@@ -996,7 +1054,7 @@ fun MediaServerDetailScreen(
                 val forceAudio = isMusicAlbum || manifest.mediaType == "audio"
                 val lrc = manifest.lyricsUrl?.let { repository.downloadSameOriginText(it) }
                 // 普通正片播放继承 Emby 当前用户选中的字幕；探测失败时退回播前选择。
-                val embySub = if (!forceAudio) {
+                val embySub = if (!forceAudio && targetItemId !in prePlayState.manualSubtitleItems) {
                     withTimeoutOrNull(3_000L) { probeEmbySubtitleSelection(targetItemId, manifest) }
                 } else {
                     null
@@ -1058,6 +1116,13 @@ fun MediaServerDetailScreen(
                         requestedPartItemId = partItemId,
                         externalPlayUrl = d?.playUrl,
                         externalPlaybackRequested = launchInExternalPlayer,
+                        videoSpec = resolvedPrePlay?.source?.let { selected ->
+                            com.moviepilot.media.playbackVariants(context, listOf(selected)).firstOrNull()?.video
+                        },
+                        audioCommentary = resolvedPrePlay?.audioCommentary,
+                        subtitleForced = resolvedPrePlay?.subtitleForced,
+                        manualAudio = targetItemId in prePlayState.manualAudioItems,
+                        manualSubtitle = targetItemId in prePlayState.manualSubtitleItems,
                         preferredAudioIndex = resolvedPrePlay?.preferredAudioIndex,
                         preferredAudioLang = resolvedPrePlay?.preferredAudioLang,
                         preferredSubtitleId = preferredSubtitleId,
@@ -1278,7 +1343,7 @@ fun MediaServerDetailScreen(
                                         Text(
                                             text = displayTitle.ifBlank { "媒体库详情" },
                                             color = if (colors.isDark) Color.White else colors.textPrimary,
-                                            fontSize = if (isCompactLandscape) 22.sp else 28.sp,
+                                            fontSize = if (isCompactLandscape) 22.sp else 26.sp,
                                             fontWeight = FontWeight.ExtraBold,
                                             textAlign = TextAlign.Center,
                                             maxLines = if (isCompactLandscape) 1 else 2,
@@ -1375,7 +1440,7 @@ fun MediaServerDetailScreen(
                                     Text(
                                         text = d!!.genres.take(5).joinToString(" · "),
                                         color = if (colors.isDark) Color.White.copy(alpha = 0.80f) else colors.textSecondary,
-                                        fontSize = 12.5.sp,
+                                        fontSize = 12.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1406,7 +1471,7 @@ fun MediaServerDetailScreen(
                                 null
                             }
                             val playTargetId = targetPlayEp?.itemId ?: d.itemId
-                            val resumeMs = targetPlayEp?.resumePositionMs?.takeIf { it > 0L } ?: d.resumePositionMs
+                            val resumeMs = targetPlayEp?.resumePositionMs ?: d.resumePositionMs
                             val resolvedPrePlay = if (isMusicAlbum) {
                                 null
                             } else {
@@ -1959,13 +2024,13 @@ fun MediaServerDetailScreen(
                                                             Text(
                                                                 text = track.title.ifBlank { "曲目 $trackNum" },
                                                                 color = colors.textPrimary,
-                                                                fontSize = 14.5.sp,
+                                                                fontSize = 15.sp,
                                                                 fontWeight = FontWeight.SemiBold,
                                                                 maxLines = 1,
                                                                 overflow = TextOverflow.Ellipsis,
                                                             )
                                                             formatDurationMinutes(track.durationMs)?.let { dur ->
-                                                                Text(dur, color = colors.textMuted, fontSize = 11.5.sp)
+                                                                Text(dur, color = colors.textMuted, fontSize = 12.sp)
                                                             }
                                                         }
                                                         Icon(
@@ -2121,7 +2186,7 @@ fun MediaServerDetailScreen(
                                                     Text(
                                                         text = ep.title.ifBlank { "第 $epNum 集" },
                                                         color = colors.textPrimary,
-                                                        fontSize = 13.5.sp,
+                                                        fontSize = 14.sp,
                                                         fontWeight = FontWeight.Bold,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
@@ -2287,7 +2352,7 @@ fun MediaServerDetailScreen(
                                                             Text(
                                                                 text = String.format(Locale.US, "%.1f", sim.voteAverage),
                                                                 color = Color.White,
-                                                                fontSize = 11.5.sp,
+                                                                fontSize = 12.sp,
                                                                 fontWeight = FontWeight.Bold,
                                                             )
                                                         }
@@ -2305,7 +2370,7 @@ fun MediaServerDetailScreen(
                                                     Text(
                                                         text = sim.year,
                                                         color = colors.textMuted,
-                                                        fontSize = 11.5.sp,
+                                                        fontSize = 12.sp,
                                                         maxLines = 1,
                                                     )
                                                 }
@@ -2355,7 +2420,7 @@ fun MediaServerDetailScreen(
                                                 Text(
                                                     text = linkItem.title,
                                                     color = colors.textPrimary,
-                                                    fontSize = 13.5.sp,
+                                                    fontSize = 14.sp,
                                                     fontWeight = FontWeight.Medium,
                                                 )
                                             }
@@ -2552,7 +2617,7 @@ fun MediaServerDetailScreen(
     val pickerSources = pendingEpisodePlayback?.sources ?: effectiveSources
     val pickerTargetItemId = pendingEpisodePlayback?.targetItemId ?: prePlayState.activeOwnerItemId
     val pickerSelectedSourceId = pickerTargetItemId?.let { prePlayState.selectionsByItemId[it]?.mediaSourceId }
-        ?: pickerSources.firstOrNull()?.id
+        ?: pickerSources.firstOrNull { !it.manualPlaybackOnly }?.id
     if (showVersionPickerSheet && pickerSources.size > 1) {
         MediaServerVersionPickerSheet(
             sources = pickerSources,
@@ -2881,6 +2946,7 @@ private fun MediaServerDetailBackdrop(
     }
 }
 
+/** 显示当前预选项，并提供打开版本或轨道列表的入口。 */
 @Composable
 private fun PrePlaySelectorRow(
     label: String,
@@ -2924,6 +2990,7 @@ private fun PrePlaySelectorRow(
     }
 }
 
+/** 在详情页主图上展示单个媒体规格标签。 */
 @Composable
 private fun HeroMetaChip(text: String) {
     val colors = LocalMoviePilotColors.current
@@ -2937,7 +3004,7 @@ private fun HeroMetaChip(text: String) {
         Text(
             text = text,
             color = colors.textPrimary.copy(alpha = 0.92f),
-            fontSize = 11.5.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
         )
     }
@@ -2962,6 +3029,7 @@ private fun MediaStreamInfoCard(
 
     val rows: List<Pair<String, String>> = remember(track, sourceBitrate) {
         buildList {
+            /** 仅添加有实际值的轨道参数行。 */
             fun putIfPresent(label: String, value: String?) {
                 val clean = value?.trim()
                 if (!clean.isNullOrEmpty() && !clean.equals("null", ignoreCase = true)) {
@@ -3056,7 +3124,7 @@ private fun MediaStreamInfoCard(
             Text(
                 text = headerTitle,
                 color = colors.textPrimary,
-                fontSize = 15.5.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
             )
             if (showDefaultTick) {
@@ -3080,13 +3148,13 @@ private fun MediaStreamInfoCard(
                 Text(
                     text = label,
                     color = colors.textMuted,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     maxLines = 1,
                 )
                 Text(
                     text = value,
                     color = colors.textSecondary,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -3307,7 +3375,7 @@ private fun MediaServerVersionPickerSheet(
                         Text(
                             text = formatSourceSpecSummary(src, idx),
                             color = colors.textPrimary,
-                            fontSize = 14.5.sp,
+                            fontSize = 15.sp,
                             fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier.weight(1f),
                         )
@@ -3357,7 +3425,7 @@ private fun MediaServerPrePlayAudioSheet(
                         Text(
                             text = formatAudioStreamSummary(tr, idx),
                             color = colors.textPrimary,
-                            fontSize = 14.5.sp,
+                            fontSize = 15.sp,
                             fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier.weight(1f),
                         )
@@ -3407,7 +3475,7 @@ private fun MediaServerPrePlaySubtitleSheet(
                         Text(
                             text = "关闭字幕",
                             color = colors.textPrimary,
-                            fontSize = 14.5.sp,
+                            fontSize = 15.sp,
                             fontWeight = if (offPicked) FontWeight.Bold else FontWeight.Normal,
                         )
                         if (offPicked) {
@@ -3430,7 +3498,7 @@ private fun MediaServerPrePlaySubtitleSheet(
                         Text(
                             text = formatSubtitleStreamSummary(tr, idx),
                             color = colors.textPrimary,
-                            fontSize = 14.5.sp,
+                            fontSize = 15.sp,
                             fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier.weight(1f),
                         )

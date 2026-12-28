@@ -117,6 +117,14 @@ export interface MpMediaItem {
   serverItemId?: string;
   imdbId?: string;
   tvdbId?: string;
+  /** 合集标识（TMDB Collection ID 等）。 */
+  collectionId?: string;
+  /** 音乐条目子类型（如 `'album'` / `'artist'` / `'track'`）。 */
+  musicType?: string;
+  /** 音乐专辑标识。 */
+  albumId?: string;
+  /** 音乐条目对应的艺人名称。 */
+  artistName?: string;
 }
 
 /** 热门订阅的排序与类型、最低评分由服务端处理。 */
@@ -157,6 +165,8 @@ export interface MpCastMember {
   name: string;
   character: string;
   profileUrl: string;
+  /** 人物数据源标识（`'themoviedb'` / `'douban'` / `'bangumi'` / `'anilist'`）。 */
+  source?: string;
 }
 
 export interface MpSeasonInfo {
@@ -1499,6 +1509,8 @@ export interface MpExternalSubtitle {
 export interface MpPlaybackChapter {
   startMs: number;
   title: string;
+  /** true 为拖动采样点，缺失时由播放器兼容旧版时间轴。 */
+  previewOnly?: boolean;
   /** 章节缩略图地址；旧后端不返回时为空，界面回退为纯文字行。 */
   imageUrl?: string;
 }
@@ -2855,6 +2867,7 @@ export class MoviePilotRepository {
     this.permissionState = permissionState;
     this.userLevel = MoviePilotRepository.parseJwtLevel(token) ?? 1;
     this.userAvatar = avatar;
+    this.resumeLocalProgress();
   }
 
   /** 配置当前实例地址与自签名 HTTPS 证书策略。 */
@@ -2883,6 +2896,17 @@ export class MoviePilotRepository {
     this.token = token;
     this.permissionState = newUnknownPermissionState();
     this.transport.setSessionToken(token);
+    this.resumeLocalProgress();
+  }
+
+  /** 仅在确定实例与成员身份后恢复本地进度，网络切换时重新获取当前登录。 */
+  private resumeLocalProgress(): void {
+    if (!this.token || !this.agentAccountID()) { return; }
+    const resume = (): void => {
+      HarmonyPlaybackProgressReporter.shared().flushLocalProgress(this).catch((): void => {});
+    };
+    HarmonyPlaybackRouteResolver.shared().onNetworkAvailable = resume;
+    resume();
   }
 
   /** 注册全局会话失效（HTTP 401 / 过期型 403）登出回调。 */
@@ -3844,14 +3868,39 @@ export class MoviePilotRepository {
       mediaId = rawId;
     }
 
-    const posterRaw = strVal(r, 'poster_path') || strVal(r, 'profile_path') || strVal(r, 'poster') || strVal(r, 'image') || strVal(r, 'thumb') || strVal(r, 'backdrop_path');
-    const backdropRaw = strVal(r, 'backdrop_path') || strVal(r, 'backdrop') || strVal(r, 'image') || strVal(r, 'thumb') || posterRaw;
+    const posterRaw = strVal(r, 'poster_path') || strVal(r, 'profile_path') || strVal(r, 'avatar') ||
+      strVal(r, 'cover_url') || strVal(r, 'image_url') || strVal(r, 'poster') || strVal(r, 'image') ||
+      strVal(r, 'thumb') || strVal(r, 'backdrop_path');
+    const backdropRaw = strVal(r, 'backdrop_path') || strVal(r, 'backdrop') || strVal(r, 'cover_url') ||
+      strVal(r, 'image_url') || strVal(r, 'image') || strVal(r, 'thumb') || posterRaw;
     const useCookies = boolVal(r, 'use_cookies', false);
     const rawPercent = numVal(r, 'percent', numVal(r, 'played_percentage', 0));
+    const collectionId = stripKnownMediaPrefix(strVal(r, 'collection_id')) ||
+      (fallbackSource === 'collection' ? (tmdbId || rawId) : '');
+    const musicType = strVal(r, 'music_type').toLowerCase();
+    const albumId = strVal(r, 'album_id');
+    let artistName = strVal(r, 'artist') || strVal(r, 'artist_name');
+    if (!artistName) {
+      const artistsRaw = asArr(r['artists']);
+      const artistNames: string[] = [];
+      for (let a = 0; a < artistsRaw.length; a++) {
+        const aItem = artistsRaw[a];
+        const aRec = asRec(aItem);
+        const an = aRec ? strVal(aRec, 'name') : String(aItem ?? '').trim();
+        if (an.length > 0 && !artistNames.includes(an)) {
+          artistNames.push(an);
+        }
+      }
+      if (artistNames.length > 0) {
+        artistName = artistNames.join(' / ');
+      }
+    }
 
     let subText = strVal(r, 'subtitle');
     if (isPerson && !subText) {
       subText = strVal(r, 'known_for_department') || '演职员';
+    } else if (!subText && artistName.length > 0) {
+      subText = artistName;
     } else if (!subText) {
       const genresArr = asArr(r['genres']).length > 0 ? asArr(r['genres']) : asArr(r['genre_names']);
       const genreNames: string[] = [];
@@ -3915,7 +3964,11 @@ export class MoviePilotRepository {
       playUrl: strVal(r, 'link') || strVal(r, 'play_url'),
       serverItemId: serverItemId,
       imdbId: imdbId,
-      tvdbId: tvdbId
+      tvdbId: tvdbId,
+      collectionId: collectionId.length > 0 ? collectionId : undefined,
+      musicType: musicType.length > 0 ? musicType : undefined,
+      albumId: albumId.length > 0 ? albumId : undefined,
+      artistName: artistName.length > 0 ? artistName : undefined
     };
   }
 
@@ -4303,21 +4356,25 @@ export class MoviePilotRepository {
 
   /**
    * 全局多域检索（对齐 V3 多选来源与媒体库类型筛选契约）：
-   * - `library`：`GET /api/v1/mediaserver/search?keyword=...&type=...`
-   * - `media` / `person` / `collection` / `music`：`GET /api/v1/media/search?title=...&type=...&media_source=...`
+   * - `library`：`GET /api/v1/mediaserver/search?keyword=...&type=...`（搜索词截断至 120 字符）
+   * - `media` / `person` / `collection` / `music`：`GET /api/v1/media/search?title=...&type=...&page=...&media_source=...`
+   * - 非 200 状态码抛出异常以便上层展示错误态与重试入口。
    */
   async searchMedia(
     keyword: string,
     kind: string = 'media',
     mediaSource: string = '',
     mediaSources: string[] = [],
-    libraryTypes: string[] = []
+    libraryTypes: string[] = [],
+    page: number = 1
   ): Promise<MpMediaItem[]> {
     const cleanKw = keyword.trim();
     if (!cleanKw) { return []; }
+    const safePage = Math.max(1, Math.floor(page));
     let resp: NativeHttpResponse;
     if (kind === 'library') {
-      const pairs: string[][] = [['keyword', cleanKw], ['limit', '40']];
+      const safeLibraryKw = cleanKw.length > 120 ? cleanKw.substring(0, 120) : cleanKw;
+      const pairs: string[][] = [['keyword', safeLibraryKw], ['limit', '40']];
       for (let i = 0; i < libraryTypes.length; i++) {
         const t = libraryTypes[i].trim();
         if (t.length > 0) {
@@ -4329,7 +4386,7 @@ export class MoviePilotRepository {
       const pairs: string[][] = [
         ['title', cleanKw],
         ['type', kind || 'media'],
-        ['page', '1'],
+        ['page', `${safePage}`],
         ['count', '20']
       ];
       const mergedSources: string[] = [];
@@ -4348,7 +4405,9 @@ export class MoviePilotRepository {
       }
       resp = await this.getMultiQuery(['media', 'search'], pairs);
     }
-    if (resp.status !== 200) { return []; }
+    if (resp.status !== 200) {
+      throw new Error(`检索失败（HTTP ${resp.status}）`);
+    }
     const arr = unwrapArray(parseJsonSafe(resp.body));
     const out: MpMediaItem[] = [];
     for (let i = 0; i < arr.length; i++) {
@@ -4360,6 +4419,29 @@ export class MoviePilotRepository {
         }
         out.push(it);
       }
+    }
+    return out;
+  }
+
+  /**
+   * 获取 TMDB 合集详情内包含的全部影片列表（`GET /api/v1/tmdb/collection/{collection_id}`）。
+   */
+  async fetchTmdbCollection(collectionId: string, page: number = 1, count: number = 20): Promise<MpMediaItem[]> {
+    const cleanId = stripKnownMediaPrefix(collectionId.trim());
+    if (!cleanId) { return []; }
+    const pairs: string[][] = [
+      ['page', `${Math.max(1, Math.floor(page))}`],
+      ['count', `${Math.max(1, Math.min(50, Math.floor(count)))}`]
+    ];
+    const resp = await this.getMultiQuery(['tmdb', 'collection', cleanId], pairs);
+    if (resp.status !== 200) {
+      throw new Error(`合集加载失败（HTTP ${resp.status}）`);
+    }
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const out: MpMediaItem[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const it = this.parseMediaItem(arr[i], 'themoviedb');
+      if (it) { out.push(it); }
     }
     return out;
   }
@@ -7489,31 +7571,48 @@ export class MoviePilotRepository {
     return resp.status >= 200 && resp.status < 300;
   }
 
-  async fetchPersonDetail(personId: string): Promise<MpPersonDetail | null> {
-    if (!personId) { return null; }
-    const resp = await this.get(['tmdb', 'person', personId]);
+  /** 归一化人物详情端点前缀（支持 `tmdb` / `douban` / `bangumi` / `anilist`）。 */
+  private personApiSegment(source: string): string {
+    const clean = (source ?? '').trim().toLowerCase();
+    if (clean === 'douban' || clean.includes('douban')) { return 'douban'; }
+    if (clean === 'bangumi' || clean.includes('bangumi') || clean === 'bgm') { return 'bangumi'; }
+    if (clean === 'anilist' || clean.includes('anilist')) { return 'anilist'; }
+    return 'tmdb';
+  }
+
+  /** 获取多源演职员详情（自动路由至 `tmdb` / `douban` / `bangumi` / `anilist` 端点）。 */
+  async fetchPersonDetail(personId: string, source: string = 'themoviedb'): Promise<MpPersonDetail | null> {
+    const cleanId = stripKnownMediaPrefix(personId.trim());
+    if (!cleanId) { return null; }
+    const segment = this.personApiSegment(source);
+    const resp = await this.get([segment, 'person', cleanId]);
     if (resp.status !== 200) { return null; }
     const r = unwrapObject(parseJsonSafe(resp.body));
     if (!r) { return null; }
+    const profileRaw = strVal(r, 'profile_path') || strVal(r, 'avatar') || strVal(r, 'image') || strVal(r, 'cover_url');
     return {
-      id: strVal(r, 'id', personId),
-      name: strVal(r, 'name'),
-      biography: strVal(r, 'biography'),
+      id: strVal(r, 'id', cleanId),
+      name: strVal(r, 'name') || strVal(r, 'title'),
+      biography: strVal(r, 'biography') || strVal(r, 'overview') || strVal(r, 'summary'),
       birthday: strVal(r, 'birthday'),
       placeOfBirth: strVal(r, 'place_of_birth'),
-      department: strVal(r, 'known_for_department'),
-      profileUrl: this.resolveImageUrl(strVal(r, 'profile_path'))
+      department: strVal(r, 'known_for_department') || strVal(r, 'career'),
+      profileUrl: this.resolveImageUrl(profileRaw, boolVal(r, 'use_cookies', false))
     };
   }
 
-  async fetchPersonCredits(personId: string): Promise<MpMediaItem[]> {
-    if (!personId) { return []; }
-    const resp = await this.get(['tmdb', 'person', 'credits', personId]);
+  /** 获取多源演职员代表作品列表（自动路由至 `tmdb` / `douban` / `bangumi` / `anilist` 端点）。 */
+  async fetchPersonCredits(personId: string, source: string = 'themoviedb'): Promise<MpMediaItem[]> {
+    const cleanId = stripKnownMediaPrefix(personId.trim());
+    if (!cleanId) { return []; }
+    const segment = this.personApiSegment(source);
+    const fallbackSrc = segment === 'tmdb' ? 'themoviedb' : segment;
+    const resp = await this.get([segment, 'person', 'credits', cleanId]);
     if (resp.status !== 200) { return []; }
     const arr = unwrapArray(parseJsonSafe(resp.body));
     const out: MpMediaItem[] = [];
     for (let i = 0; i < Math.min(arr.length, 24); i++) {
-      const it = this.parseMediaItem(arr[i], 'themoviedb');
+      const it = this.parseMediaItem(arr[i], fallbackSrc);
       if (it) { out.push(it); }
     }
     return out;
@@ -8134,7 +8233,7 @@ export class MoviePilotRepository {
     if (!current() || album.tracks.length === 0 || (await this.fetchMediaServerClients()).length === 0 ||
       !current() || !(await this.hasMusicAlbumTracks(album)) || !current()) { return matches; }
     // 一次按专辑取回能匹配的歌曲；只对未命中的曲目补查，限制同时请求的数量。
-    const grouped = await this.searchMedia(album.title, 'library', '', [], ['音乐']);
+    const grouped = await this.searchMedia(album.title, 'library', '', [], ['音乐']).catch((): MpMediaItem[] => []);
     const used = new Set<string>();
     for (let i = 0; i < album.tracks.length && current(); i += 3) {
       const tracks = album.tracks.slice(i, i + 3);
@@ -8274,11 +8373,16 @@ export class MoviePilotRepository {
     sortBy: string = 'date_created',
     genre: string = '',
     startIndex: number = 0,
-    limit: number = 48
+    limit: number = 48,
+    parentId: string = '',
+    unplayedOnly: boolean = false
   ): Promise<MpMediaServerBrowsePage> {
     const start = Math.max(0, Math.floor(startIndex));
     const pageSize = Math.max(1, Math.min(100, Math.floor(limit)));
     const q = mediaServerLibraryParams(serverName, libraryId, libraryType, keyword, genre);
+    // 合集 ID 属于父条目，和媒体库 ID 分开传递。
+    if (parentId) { q['parent_id'] = parentId; }
+    if (unplayedOnly) { q['played_filter'] = 'unplayed'; }
     const sortAliases: Record<string, string> = {
       'datecreated': 'date_created', 'premieredate': 'premiere_date',
       'communityrating': 'rating', 'sortname': 'name'
@@ -8544,6 +8648,7 @@ export class MoviePilotRepository {
       chapters.push({
         startMs: Math.floor(start),
         title: strVal(chapter, 'title'),
+        previewOnly: typeof chapter['preview_only'] === 'boolean' ? chapter['preview_only'] as boolean : undefined,
         imageUrl: chapterImage.length > 0 ? this.resolveTrustedSameOriginUrl(chapterImage) : undefined
       });
     }
@@ -8603,9 +8708,17 @@ export class MoviePilotRepository {
     q['itemid'] = cleanId;
     if (server.trim().length > 0) { q['server'] = server.trim(); }
     if (mediaSourceId.trim().length > 0) { q['media_source_id'] = mediaSourceId.trim(); }
-    const clientHeaders = await HarmonyPlaybackProgressReporter.shared().getClientHeaders();
+    const owner = this.settingsSessionGeneration();
+    const reporter = HarmonyPlaybackProgressReporter.shared();
+    const clientHeaders = await reporter.getClientHeaders();
+    if (owner !== this.settingsSessionGeneration()) { return null; }
+    // stream-info 会分配新会话并使旧会话失效；在此之前优先补报同条目，慢网不能无限阻塞起播。
+    if (server.trim() === 'MoviePilot Local' || !server.trim()) {
+      await reporter.beforeLocalManifest(this, cleanId);
+    }
+    if (owner !== this.settingsSessionGeneration()) { return null; }
     const resp = await this.get(['mediaserver', 'stream-info'], q, false, clientHeaders);
-    if (resp.status !== 200) { return null; }
+    if (owner !== this.settingsSessionGeneration() || resp.status !== 200) { return null; }
     HarmonyPlaybackProgressReporter.shared().flushPendingStops(this);
     const r = unwrapObject(parseJsonSafe(resp.body));
     if (!r) { return null; }
@@ -8666,6 +8779,7 @@ export class MoviePilotRepository {
 
   /**
    * 异步回传当前播放进度、会话生命周期及轨道上下文至媒体服务器（`POST /api/v1/mediaserver/progress`）。
+   * 返回 true 表示收到确认，false 表示需要稍后重试，null 表示旧会话或永久拒绝。
    * 自动跳过无 `server` 的外部直链、本机文件及 `file.` 短期流票据。
    */
   async reportMediaServerProgress(
@@ -8679,7 +8793,7 @@ export class MoviePilotRepository {
     options?: MpProgressReportOptions,
     requestBase: string = this.baseUrl,
     requestToken: string = this.token
-  ): Promise<boolean> {
+  ): Promise<boolean | null> {
     // 串行队列等待期间若已切换会话，只保留原桶记录，不用新会话发起旧上报。
     if (requestBase !== this.baseUrl || requestToken !== this.token) { return false; }
     const cleanItem = itemId.trim();
@@ -8742,7 +8856,14 @@ export class MoviePilotRepository {
     try {
       const url = RustCoreBridge.buildV3EndpointUrl(requestBase, ['mediaserver', 'progress'], {});
       const resp = await this.transport.execute(url, 'POST', requestToken, JSON.stringify(payload), 'application/json');
-      return resp.status >= 200 && resp.status < 300;
+      if (cleanSrv !== 'MoviePilot Local') { return resp.status >= 200 && resp.status < 300; }
+      if (resp.status < 200 || resp.status >= 300) {
+        return resp.status >= 400 && resp.status < 500 && ![401, 408, 429].includes(resp.status) ? null : false;
+      }
+      const receipt = asRec(parseJsonSafe(resp.body));
+      const result = asRec(receipt?.['data']);
+      if (result?.['reported'] === false) { return null; }
+      return receipt?.['success'] === true && result?.['reported'] === true;
     } catch {
       return false;
     }
@@ -9176,6 +9297,10 @@ export class MoviePilotRepository {
       const receipt = asRec(parseJsonSafe(resp.body));
       if (resp.status < 200 || resp.status >= 300 || !receipt || receipt['success'] !== true || receipt['data'] !== played) {
         return { success: false, message: this.extractErrorDetail(resp.body, '服务器未确认修改已播放状态') };
+      }
+      if (server === 'MoviePilot Local') {
+        await HarmonyPlaybackProgressReporter.shared().discardLocalProgress(this.accountStorageScope(), itemId)
+          .catch((): void => {});
       }
       return { success: true, message: played ? '已标记为已播放' : '已取消已播放' };
     } catch {

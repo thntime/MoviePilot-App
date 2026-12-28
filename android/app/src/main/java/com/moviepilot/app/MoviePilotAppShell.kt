@@ -164,6 +164,10 @@ import com.moviepilot.media.LocalPlaybackHistoryStore
 import com.moviepilot.media.EmbeddedAudioMetadataFetcher
 import com.moviepilot.media.expandMultipartPlayback
 import com.moviepilot.media.MediaPlaybackRequest
+import com.moviepilot.media.initialPlaybackPositionMs
+import com.moviepilot.media.resumeFromManifest
+import com.moviepilot.media.withAccountTracks
+import com.moviepilot.media.resolveEpisodeVariant
 import com.moviepilot.media.bluray.BlurayMenuScreen
 import com.moviepilot.media.bluray.BlurayNative
 import com.moviepilot.media.bluray.resolveRemoteDisc
@@ -749,7 +753,8 @@ fun MoviePilotRootShell(
 
     /** 统一补齐延迟清单、同源鉴权与直连降级路由，供内播和外播共用。 */
     suspend fun resolvePlayableRequest(incoming: MediaPlaybackRequest): MediaPlaybackRequest? {
-        val rawReq = expandMultipartPlayback(repository, incoming) ?: return null
+        val selected = incoming.resolveEpisodeVariant(repository, context)
+        val rawReq = expandMultipartPlayback(repository, selected) ?: return null
         val instanceUrl = currentActiveInstanceUrl()
         if (rawReq.url.isNotBlank()) {
             val resolvedOrigin = rawReq.originUrl.ifBlank { instanceUrl.ifBlank { rawReq.url } }
@@ -861,7 +866,7 @@ fun MoviePilotRootShell(
                     mediaSourceId = manifest.mediaSourceId ?: spec.mediaSourceId.orEmpty(),
                     playSessionId = manifest.playSessionId,
                     progressSyncMode = manifest.progressSyncMode,
-                    resumePositionMs = rawReq.initialPositionMsOverride ?: manifest.resumePositionMs.takeIf { it > 0L } ?: rawReq.resumePositionMs,
+                    resumePositionMs = manifest.resumeFromManifest(rawReq.resumePositionMs, spec.server, rawReq.initialPositionMsOverride),
                     subtitles = manifest.subtitles.map {
                         SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
                     },
@@ -996,10 +1001,19 @@ fun MoviePilotRootShell(
         expandOverlay: Boolean = true,
         allowExternalPlayer: Boolean = true,
     ) {
+        val startingAuth = repository.session.value as? SessionState.Authenticated
         scope.launch {
-            val startingAuth = repository.session.value as? SessionState.Authenticated
             val req = runCatching {
-                val request = resolvePlayableRequest(rawReq) ?: return@runCatching null
+                if (rawReq.isSessionBound && (startingAuth == null || repository.session.value !== startingAuth)) {
+                    rawReq.blurayMainPlayback?.close()
+                    return@launch
+                }
+                val request = resolvePlayableRequest(rawReq)?.withAccountTracks(repository, startingAuth)
+                    ?: return@runCatching null
+                if (request.isSessionBound && repository.session.value !== startingAuth) {
+                    request.blurayMainPlayback?.close()
+                    return@launch
+                }
                 if (allowExternalPlayer && ExternalPlayerLauncher.shouldLaunchExternally(
                         request, PlaybackPreferencesStore(context).defaultExternalPlayer,
                     )) request else request.resolveRemoteDisc()
@@ -1015,9 +1029,7 @@ fun MoviePilotRootShell(
             }
             // 异步解析期间可能已登出或切换账号，不得再把旧凭据交给新的外播会话。
             val currentAuth = repository.session.value as? SessionState.Authenticated
-            if (req.isSessionBound && (currentAuth == null ||
-                    currentAuth.serverUrl != startingAuth?.serverUrl || currentAuth.token != startingAuth.token)
-            ) {
+            if (req.isSessionBound && (currentAuth == null || currentAuth !== startingAuth)) {
                 req.blurayMainPlayback?.close()
                 return@launch
             }
@@ -1047,7 +1059,7 @@ fun MoviePilotRootShell(
                     bgAudioSyncTracker = PlaybackSyncSessionTracker(req.playSessionId.orEmpty())
                     bgAudioStartedSent = false
                     val savedMs = localHistoryStore.readResumePositionMs(instanceUrl, req.server, req.localResumeId)
-                    val bestMs = LocalPlaybackHistoryStore.resolveBestResumeMs(savedMs, req.resumePositionMs)
+                    val bestMs = req.initialPlaybackPositionMs(savedMs)
                     val routes = ArrayDeque(req.fallbackRoutes)
                     val route = java.util.concurrent.atomic.AtomicReference(req.url to req.streamHeaders)
                     val engine = MpvPlaybackEngine(
@@ -1223,6 +1235,7 @@ fun MoviePilotRootShell(
     val canHandleBack = activePlayerRequest != null ||
         activeMedalShowcase != null ||
         isSwitchingServer ||
+        AndroidPluginCapsuleManager.isMiniCardExpanded ||
         (session is SessionState.Authenticated && (activeStack.isNotEmpty() || selectedTab != MainTab.Discover))
 
     BackHandler(enabled = canHandleBack) {
@@ -1242,6 +1255,9 @@ fun MoviePilotRootShell(
             isSwitchingServer -> {
                 languages.cancelPending()
                 isSwitchingServer = false
+            }
+            AndroidPluginCapsuleManager.isMiniCardExpanded -> {
+                AndroidPluginCapsuleManager.isMiniCardExpanded = false
             }
             activeStack.isNotEmpty() -> popRoute()
             selectedTab != MainTab.Discover -> selectedTabId = MainTab.Discover.id
@@ -1733,7 +1749,13 @@ fun MoviePilotRootShell(
             }
         }
     }
-    val showMiniMusicBar = (musicFeatureEnabled || bgAudioRequest?.isSessionBound == false) && bgAudioRequest != null && !isSwitchingServer && activeMedalShowcase == null && activePlayerRequest == null && !isInPipMode
+    val showMiniMusicBar = (musicFeatureEnabled || bgAudioRequest?.isSessionBound == false) &&
+        bgAudioRequest != null &&
+        !isSwitchingServer &&
+        activeMedalShowcase == null &&
+        activePlayerRequest == null &&
+        !isInPipMode &&
+        currentRoute !is AppRoute.Agent
 
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val bottomOverlayInset = when {
@@ -2062,6 +2084,15 @@ fun MoviePilotRootShell(
                                                                             onOpenMedia = ::openMediaSmart,
                                                                             onOpenPerson = { pushRoute(AppRoute.PersonDetail(it)) },
                                                                             onOpenMusicAlbum = { album -> pushRoute(AppRoute.MusicAlbumDetail(album)) },
+                                                                            onOpenMusicArtist = { artistId, artistName, source ->
+                                                                                pushRoute(
+                                                                                    AppRoute.MusicArtistDetail(
+                                                                                        artistId = artistId,
+                                                                                        artistName = artistName,
+                                                                                        source = source,
+                                                                                    ),
+                                                                                )
+                                                                            },
                                                                             onPlayLibraryItem = ::startPlayback,
                                                                         )
                                                                     }
@@ -2427,7 +2458,7 @@ fun MoviePilotRootShell(
                             accountScopeKey = petScopeKey,
                             isVisible = !petHiddenByFullScreenRoute,
                             panelOpen = currentRoute is AppRoute.Agent,
-                            dockVisible = !isWideCanvas,
+                            dockVisible = showBottomNav,
                             isWideCanvas = isWideCanvas,
                             showMiniMusicBar = showMiniMusicBar,
                             onOpenAgent = { draft ->
@@ -2644,7 +2675,12 @@ fun MoviePilotRootShell(
                     } else {
                         null
                     },
-                    onSwitchRequest = { next -> executeStartPlayback(next, expandOverlay = true) },
+                    onSwitchRequest = { next ->
+                        // 已打开的盘内流由当前播放器接管，不重新解析媒体版本或交给外部播放器。
+                        if (next.blurayMenuSessionId.isNotBlank() && next.blurayMainPlayback != null) {
+                            activePlayerRequest = next
+                        } else executeStartPlayback(next, expandOverlay = true)
+                    },
                     onMetadataEnriched = { enriched -> syncEnrichedAudioMetadata(enriched) },
                     repository = repository,
                 )

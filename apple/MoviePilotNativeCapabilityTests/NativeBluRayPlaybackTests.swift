@@ -1,6 +1,7 @@
 import AetherEngine
 import Foundation
 import MoviePilotCore
+import Network
 import UIKit
 import XCTest
 import zlib
@@ -10,6 +11,113 @@ import zlib
 /// 使用两段无保护的合成原盘验收标题、章节和实际解码。
 @MainActor
 final class NativeBluRayPlaybackTests: XCTestCase {
+  /// 使用独立模拟实例和合成成员，验证客户端固定账号，并在重建后消费旧会话拒绝回执。
+  func testOfflinePlaybackOwnership() async throws {
+    let address = try ServerAddress("https://example.invalid/\(UUID().uuidString)")
+    let key = PlaybackQueueScope.storageKey(address: address, accountID: 7) + ".local"
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    let client = MediaPlaybackClient(address: address, accessToken: "fixture", accountID: 7)
+    let queue = try XCTUnwrap(client.localProgress)
+    XCTAssertTrue(
+      queue.stage(
+        itemID: "item", sourceID: "source", sessionID: "session",
+        seq: 9, positionMs: 45000, durationMs: 90000, state: "stopped"))
+    let saved = try XCTUnwrap(UserDefaults.standard.data(forKey: key))
+    XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("fixture"))
+    XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("example.invalid"))
+    let other = try XCTUnwrap(
+      LocalPlaybackOutbox(address: address, accountID: 8) { _ in
+        XCTFail("切换成员后不应重放上一个账号的进度")
+        return nil
+      })
+    await other.flush()
+    let replay = try XCTUnwrap(
+      LocalPlaybackOutbox(address: address, accountID: 7) { _ in
+        (200, Data(#"{"success":true,"data":{"reported":false}}"#.utf8))
+      })
+    let accepted = await replay.flush(itemID: "item")
+    XCTAssertFalse(accepted)
+    XCTAssertNil(UserDefaults.standard.data(forKey: key))
+  }
+
+  /// 同名真实章节通过反代重绑后仍能导航。新采样点不依赖标题，空标记兼容旧清单。
+  func testExplicitPreviewOnlyPreservesRealChapters() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let manifest = try decoder.decode(
+      MediaPlaybackManifest.self,
+      from: Data(
+        """
+        {"item_id":"a","server_type":"local","title":"A","content_url":"https://example.org/file",
+         "chapters":[{"start_ms":0,"title":"预览 0 分钟","preview_only":false},
+          {"start_ms":60000,"title":"自动采样","preview_only":true,
+           "image_url":"http://example.org/api/v1/mediaserver/chapter-image?index=1"},
+          {"start_ms":120000,"title":"预览 2 分钟","preview_only":null}]}
+        """.utf8))
+    let rebased = try manifest.rebased(for: ServerAddress("https://example.org/mp"))
+    XCTAssertEqual(rebased.navigationChapters.map(\.startMs), [0])
+    XCTAssertEqual(rebased.previewImageURL(at: 60_000)?.query, "index=1")
+  }
+
+  /// 只有预览图时让出上下集控制，同时保留切换反代地址后的拖动预览。
+  func testPreviewPointsStayOutOfChapterNavigation() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let manifest = try decoder.decode(
+      MediaPlaybackManifest.self,
+      from: Data(
+        """
+        {"item_id":"a","server_type":"local","title":"A","content_url":"https://example.org/file",
+         "chapters":[{"start_ms":93000,"title":"预览 1 分钟",
+          "image_url":"http://example.org/api/v1/mediaserver/chapter-image?index=1"},
+          {"start_ms":0,"title":"预览 0 分钟",
+          "image_url":"http://example.org/api/v1/mediaserver/chapter-image?index=0"}]}
+        """.utf8))
+    XCTAssertTrue(manifest.navigationChapters.isEmpty)
+    let rebased = try manifest.rebased(for: ServerAddress("https://example.org/mp"))
+    XCTAssertTrue(rebased.navigationChapters.isEmpty)
+    XCTAssertEqual(rebased.previewImageURL(at: 92_999)?.query, "index=0")
+    XCTAssertEqual(rebased.previewImageURL(at: 93_000)?.query, "index=1")
+    XCTAssertEqual(
+      rebased.previewImageURL(at: 93_000)?.path, "/mp/api/v1/mediaserver/chapter-image")
+    let actual = PlaybackChapter(startMs: 120_000, title: "正片", imageUrl: nil)
+    let mixed = MediaPlaybackManifest(
+      itemId: "a", server: nil, serverType: "local", title: "A", contentUrl: manifest.contentUrl,
+      mediaType: "video", artist: nil, album: nil, subtitles: [],
+      chapters: manifest.chapters + [actual], lyricsUrl: nil)
+    XCTAssertEqual(mixed.navigationChapters, [actual])
+  }
+
+  /// 使用独立的本机测试源验证无扩展名自适应与烧录 HLS 清单经授权代理实际出画。
+  func testLocalAdaptiveAndBurnedHLSPlayback() async throws {
+    let disc = try unpackDisc()
+    defer { try? FileManager.default.removeItem(at: disc) }
+    let segment = try NativeHLSFixture.transportStream(from: disc)
+    let (listener, root) = try await NativeHLSFixture.start(segment: segment)
+    defer { listener.cancel() }
+    let id = String(repeating: "d", count: 32)
+    for profile in ["auto", "burn0123456789ab"] {
+      let url = try XCTUnwrap(
+        URL(
+          string:
+            "stream?itemid=\(id)&server=MoviePilot+Local&media_source_id=\(id)_\(profile)",
+          relativeTo: root)?.absoluteURL)
+      let engine = try AetherPlaybackEngine()
+      let view = UIView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+      engine.attachVideoContainer(view)
+      engine.load(
+        source: EngineMediaSource(url: url, headers: ["X-MP-Sample": "1"]), isAudio: false,
+        startPositionMs: 0, autoPlay: true, aspectFill: false, rate: 1, subtitle: nil)
+      let deadline = Date().addingTimeInterval(15)
+      while Date() < deadline && (!engine.hasRenderedFrame || engine.currentTimeMs < 500) {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      XCTAssertTrue(engine.hasRenderedFrame, profile)
+      XCTAssertGreaterThanOrEqual(engine.currentTimeMs, 500, profile)
+      await engine.stop()?.value
+    }
+  }
+
   /// 直连指向带签名的镜像时，即使选了无后缀的代理线路也保留镜像类型。
   func testStrmDiscHintIsIndependentOfRoute() throws {
     let manifest = try JSONDecoder().decode(
@@ -105,7 +213,8 @@ final class NativeBluRayPlaybackTests: XCTestCase {
     }
     XCTAssertFalse(engine.isPlaying)
     engine.addExternalSubtitle(fileURL: subtitle)
-    engine.seek(toMs: main.chapterPositionsMs[1])
+    let chapter = try XCTUnwrap(engine.discChapters.first { $0.startMs == 8_000 })
+    engine.seek(toMs: chapter.startMs)
     let seekDeadline = ContinuousClock.now + .seconds(8)
     while abs(engine.currentTimeMs - 8_000) > 1_000, ContinuousClock.now < seekDeadline {
       try await Task.sleep(for: .milliseconds(50))
@@ -352,6 +461,69 @@ final class NativeBluRayPlaybackTests: XCTestCase {
     XCTFail("未到达光盘播放区间 \(start)..<\(end)，当前 \(engine.currentTimeMs)，总时长 \(engine.durationMs)")
   }
 
+  /// 在合成 ISO 上先播放花絮再回到正片断点，校验实际载入的标题和解码时钟。
+  func testDiscSelectionResumesMainTitle() async throws {
+    continueAfterFailure = false
+    let file = try unpackDisc()
+    defer { try? FileManager.default.removeItem(at: file) }
+    try addExtraTitle(to: file)
+    let disc = try NativeBluRayDisc.read(file)
+    let main = Int(disc.mainPlaylistID)
+    let extra = Int(try XCTUnwrap(disc.playlists.first { $0.id != disc.mainPlaylistID }).id)
+    XCTAssertEqual(disc.playlists.map(\.durationMs), [12_000, 11_000])
+    var selection = PlaybackDiscSelection()
+    let view = UIView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+    var current = main
+    var position = 7500
+    for target in [extra, main] {
+      let start = try XCTUnwrap(
+        selection.select(target, from: current, positionMs: position, durationMs: 12_000))
+      XCTAssertEqual(start, target == main ? 7500 : 0)
+      XCTAssertEqual(selection.returnTitleID, target == main ? nil : main)
+      let engine = try AetherPlaybackEngine()
+      engine.attachVideoContainer(view)
+      engine.load(
+        source: EngineMediaSource(url: file, bluRayPlaylistID: UInt32(target)),
+        isAudio: false, startPositionMs: start, autoPlay: true, aspectFill: false, rate: 1,
+        subtitle: nil)
+      try await waitForPlayback(engine, after: start + 300, before: start + 3500)
+      XCTAssertEqual(engine.selectedDiscTitleID, target)
+      XCTAssertEqual(engine.durationMs, target == main ? 12_000 : 11_000, accuracy: 100)
+      XCTAssertTrue(engine.hasRenderedFrame)
+      position = engine.currentTimeMs
+      current = target
+      await engine.stop()?.value
+    }
+  }
+
+  /// 仅修改 TwoClips 测试副本。复用备用列表，UDF 目录长度与校验字节对应固定布局。
+  private func addExtraTitle(to file: URL) throws {
+    var data = try Data(contentsOf: file)
+    let directory = 355 * 2048
+    let entry = directory + 2048 + 92
+    let list = 765 * 2048
+    guard data.count >= list + 266,
+      data[entry - 13..<entry - 3] == Data("00000.mpls".utf8),
+      data[list + 152..<list + 161] == Data("00001M2TS".utf8)
+    else { throw CocoaError(.fileReadCorruptFile) }
+    for offset in [56, 64, 216] { data[directory + offset] = 144 }
+    data[directory + 4] = 241
+    data[directory + 8] = 232
+    data[directory + 9] = 7
+    data[entry..<entry + 52] = data[entry - 52..<entry]
+    data[entry + 43] = 49
+    data[entry + 24] = 28
+    data[entry + 32] = 42
+    data[entry + 4] = 160
+    data[entry + 8] = 20
+    data[entry + 9] = 62
+    // 将第二个播放项的出点提前一秒，保留 11 秒，避免短于 10 秒的菜单过滤规则。
+    let outPoint = list + 168
+    let ticks = UInt32(0x01A4_3A20 - 45_000).bigEndian
+    data[outPoint..<outPoint + 4] = withUnsafeBytes(of: ticks) { Data($0) }
+    try data.write(to: file, options: .atomic)
+  }
+
   /// 解压测试包内由 FFmpeg 和 tsMuxeR 生成的 12 秒 H.264/AC-3 合成光盘。
   private func unpackDisc() throws -> URL {
     let asset = try XCTUnwrap(
@@ -371,5 +543,110 @@ final class NativeBluRayPlaybackTests: XCTestCase {
       .appendingPathExtension("iso")
     try data.write(to: file, options: .atomic)
     return file
+  }
+}
+
+/// 仅监听 IPv4 环回，模拟自有库鉴权后的无扩展名主清单、子清单和媒体分片。
+private enum NativeHLSFixture {
+  /// 复用测试光盘的合成画面和音频，剥离每个 M2TS 包的四字节到达时间戳。
+  static func transportStream(from disc: URL) throws -> Data {
+    let data = try Data(contentsOf: disc)
+    let first = try XCTUnwrap(data.range(of: Data([0x47, 0x40, 0x00, 0x10]))?.lowerBound)
+    var segment = Data()
+    for start in stride(from: first, through: data.count - 188, by: 192) {
+      guard data[start] == 0x47 else { break }
+      segment.append(data[start..<(start + 188)])
+    }
+    guard !segment.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+    return segment
+  }
+
+  /// 绑定随机端口，测试结束由调用方注销监听。
+  static func start(segment: Data) async throws -> (NWListener, URL) {
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    let listener = try NWListener(using: parameters)
+    let queue = DispatchQueue(label: "MoviePilotTests.LocalHLS")
+    listener.newConnectionHandler = { connection in
+      connection.start(queue: queue)
+      receive(connection, buffer: Data(), segment: segment)
+    }
+    listener.start(queue: queue)
+    let deadline = ContinuousClock.now + .seconds(5)
+    while ContinuousClock.now < deadline {
+      if let port = listener.port, port.rawValue != 0,
+        let root = URL(string: "http://127.0.0.1:\(port.rawValue)/api/v1/mediaserver/")
+      {
+        return (listener, root)
+      }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    listener.cancel()
+    throw URLError(.cannotConnectToHost)
+  }
+
+  /// 逐次接收不超过 16 KiB 的请求头，拒绝任何遗漏会话测试标记的请求。
+  private static func receive(_ connection: NWConnection, buffer: Data, segment: Data) {
+    connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, done, error in
+      guard let data, !data.isEmpty, error == nil, buffer.count + data.count <= 16_384 else {
+        connection.cancel()
+        return
+      }
+      let received = buffer + data
+      let header = String(decoding: received, as: UTF8.self)
+      guard header.contains("\r\n\r\n") else {
+        if done {
+          connection.cancel()
+        } else {
+          receive(connection, buffer: received, segment: segment)
+        }
+        return
+      }
+      let lines = header.components(separatedBy: "\r\n")
+      let request = lines[0].split(separator: " ")
+      guard request.count == 3, ["GET", "HEAD"].contains(String(request[0])),
+        lines.contains(where: { $0.lowercased() == "x-mp-sample: 1" }),
+        let uri = URLComponents(string: String(request[1])),
+        uri.path == "/api/v1/mediaserver/stream", let query = uri.percentEncodedQuery
+      else {
+        connection.cancel()
+        return
+      }
+      let (contentType, body) = response(query: query, segment: segment)
+      let headers =
+        "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+      let response = Data(headers.utf8) + (request[0] == "HEAD" ? Data() : body)
+      connection.send(
+        content: response, completion: .contentProcessed { _ in connection.cancel() })
+    }
+  }
+
+  /// 保持真实服务端的相对 URI 结构，两个码率档共用同一个授权合成分片。
+  private static func response(query: String, segment: Data) -> (String, Data) {
+    if query.hasSuffix("&segment=0.ts") { return ("video/mp2t", segment) }
+    let body: String
+    if query.hasSuffix("_auto") {
+      body = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-STREAM-INF:BANDWIDTH=4800000
+        stream?\(query)&quality=720.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=1900000
+        stream?\(query)&quality=480.m3u8
+
+        """
+    } else {
+      body = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:12
+        #EXT-X-PLAYLIST-TYPE:VOD
+        #EXTINF:12,
+        stream?\(query)&segment=0.ts
+        #EXT-X-ENDLIST
+
+        """
+    }
+    return ("application/vnd.apple.mpegurl", Data(body.utf8))
   }
 }

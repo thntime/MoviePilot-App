@@ -26,6 +26,7 @@ final class TVMusicPlayerController: ObservableObject {
   private var clockTimer: Timer?
   private var progressReportTimer: Timer?
   private var streamInfo: TVStreamInfoDTO?
+  private var progressAPI: TVMediaAPI?
   private var loopbackProxy: LoopbackAuthProxy?
   private var hasReportedStart = false
   private var lastReportedEvent = ""
@@ -50,6 +51,7 @@ final class TVMusicPlayerController: ObservableObject {
     currentTimeSec = 0
     durationSec = Double(track.durationSec ?? 0)
     streamInfo = nil
+    progressAPI = nil
     hasReportedStart = false
     lastReportedEvent = ""
     progressSequence = 0
@@ -123,6 +125,7 @@ final class TVMusicPlayerController: ObservableObject {
       isPresented = false
     }
     streamInfo = nil
+    progressAPI = nil
     hasReportedStart = false
     lastReportedEvent = ""
   }
@@ -149,6 +152,7 @@ final class TVMusicPlayerController: ObservableObject {
       let info = try await api.fetchMusicStreamInfo(itemID: track.id, server: track.streamServer)
       guard generation == playbackGeneration, !Task.isCancelled else { return }
       streamInfo = info
+      progressAPI = api
       if let durationMs = info.durationMs, durationMs > 0 {
         durationSec = Double(durationMs) / 1000.0
       }
@@ -269,7 +273,12 @@ final class TVMusicPlayerController: ObservableObject {
     loopbackProxy = nil
     let playbackURL: URL
     if !url.isFileURL && !headers.isEmpty {
-      let proxy = try LoopbackAuthProxy(target: url, headers: headers, isoImage: false)
+      let proxy = try LoopbackAuthProxy(
+        target: url,
+        headers: headers,
+        isoImage: false,
+        allowSelfSignedTLS: TVSessionManager.shared.allowsPlaybackTrust(for: url)
+      )
       loopbackProxy = proxy
       playbackURL = try await Task.detached { try proxy.start() }.value
     } else {
@@ -309,7 +318,7 @@ final class TVMusicPlayerController: ObservableObject {
 
   /// 将音乐播放事件和当前位置同步到 MoviePilot 当前播放会话。
   private func reportProgress(event: String) {
-    guard let api = TVMediaAPI.current(), let info = streamInfo,
+    guard let api = progressAPI, let info = streamInfo,
       let itemID = info.itemID, !itemID.isEmpty,
       let server = info.server, !server.isEmpty
     else { return }
@@ -317,6 +326,13 @@ final class TVMusicPlayerController: ObservableObject {
     lastReportedEvent = event
     progressSequence += 1
     let sequence = progressSequence
+    if server == LocalPlaybackOutbox.server {
+      api.reportLocalProgress(
+        event: event, itemID: itemID, sessionID: info.playSessionID, sourceID: info.mediaSourceID,
+        positionMs: max(0, Int(currentTimeSec * 1000)), durationMs: max(0, Int(durationSec * 1000)),
+        seq: sequence)
+      return
+    }
     Task {
       await api.reportPlaybackProgress(
         event: event,
@@ -551,6 +567,7 @@ struct TVMusicView: View {
 /// TV 全屏音乐播放器与同步滚动 LRC 歌词界面（Liquid Glass 沉浸式流光舞台）。
 struct TVFullScreenMusicPlayerView: View {
   @ObservedObject private var controller = TVMusicPlayerController.shared
+  @FocusState private var playPauseFocused: Bool
   @EnvironmentObject private var session: TVSessionManager
   @EnvironmentObject private var prefs: TVPreferencesStore
 
@@ -684,6 +701,7 @@ struct TVFullScreenMusicPlayerView: View {
                   .font(.system(size: 26, weight: .bold))
               }
               .buttonStyle(TVPillButtonStyle(variant: .primary, horizontalPadding: 34, verticalPadding: 16))
+              .focused($playPauseFocused)
 
               Button {
                 controller.nextTrack()
@@ -778,6 +796,12 @@ struct TVFullScreenMusicPlayerView: View {
     }
     .onExitCommand {
       controller.dismissPlayer()
+    }
+    .onAppear {
+      Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(80))
+        playPauseFocused = true
+      }
     }
   }
 }

@@ -757,7 +757,7 @@ export struct HarmonyDashboardPage {
 
         Column({ space: 6 }) {
           Text(this.userName || 'admin')
-            .fontSize(19)
+            .fontSize(18)
             .fontWeight(FontWeight.Bold)
             .fontColor(mpPrimaryText(this.isDark))
             .maxLines(1)
@@ -839,10 +839,11 @@ export struct HarmonyDashboardPage {
                     .fontSize(15)
                     .fontColor([idx > 0 ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark)])
                 }
-                .width(32).height(32)
+                .width(40).height(40)
                 .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
                 .enabled(idx > 0)
                 .opacity(idx > 0 ? 1 : 0.35)
+                .accessibilityText('上移模块')
                 .onClick(() => this.moveVisibleModule(mod.id, -1))
 
                 Button({ type: ButtonType.Circle }) {
@@ -850,10 +851,11 @@ export struct HarmonyDashboardPage {
                     .fontSize(15)
                     .fontColor([idx < this.visibleDashboardModules().length - 1 ? mpPrimaryText(this.isDark) : mpSecondaryText(this.isDark)])
                 }
-                .width(32).height(32)
+                .width(40).height(40)
                 .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
                 .enabled(idx < this.visibleDashboardModules().length - 1)
                 .opacity(idx < this.visibleDashboardModules().length - 1 ? 1 : 0.35)
+                .accessibilityText('下移模块')
                 .onClick(() => this.moveVisibleModule(mod.id, 1))
 
                 Toggle({ type: ToggleType.Switch, isOn: mod.enabled })
@@ -893,7 +895,7 @@ export struct HarmonyDashboardPage {
       })
 
       if (this.msgFeedback.length > 0) {
-        Text(this.msgFeedback).fontSize(11.5).fontColor('#34C759').width('100%')
+        Text(this.msgFeedback).fontSize(12).fontColor('#34C759').width('100%')
       }
 
       Refresh({ refreshing: $$this.refreshingMessages }) {
@@ -964,7 +966,7 @@ export struct HarmonyDashboardPage {
           .keyboardAppearance(HarmonyDynamicLight.keyboardAppearance(this.isDark))
           .layoutWeight(1)
           .height(42)
-          .fontSize(13.5)
+          .fontSize(14)
           .fontColor(mpPrimaryText(this.isDark))
           .placeholderColor(mpSecondaryText(this.isDark))
           .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
@@ -1020,7 +1022,7 @@ export struct HarmonyDashboardPage {
         CinematicPanel({ panelPadding: 14, cornerRadius: 16 }) {
           Column({ space: 10 }) {
             Row() {
-              Text('晋升里程碑').fontSize(13.5).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark))
+              Text('晋升里程碑').fontSize(14).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark))
               Blank()
               Text(medal.earned ? `已达 Tier ${medal.tier}` : '待解锁').fontSize(12).fontColor('#F5C451').fontWeight(FontWeight.Medium)
             }.width('100%')
@@ -1034,7 +1036,7 @@ export struct HarmonyDashboardPage {
                     .borderRadius(3)
                     .backgroundColor((medal.earned && step <= medal.tier) ? '#F5C451' : HarmonyThemeColors.chipFill(this.isDark))
                   Text(`T${step}`)
-                    .fontSize(10.5)
+                    .fontSize(10)
                     .fontWeight((medal.earned && step === medal.tier) ? FontWeight.Bold : FontWeight.Normal)
                     .fontColor((medal.earned && step <= medal.tier) ? '#F5C451' : mpSecondaryText(this.isDark))
                 }
@@ -1049,9 +1051,9 @@ export struct HarmonyDashboardPage {
       CinematicPanel({ panelPadding: 14, cornerRadius: 16 }) {
         Column({ space: 6 }) {
           Text('解锁条件与贡献记录')
-            .fontSize(13.5).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).width('100%')
+            .fontSize(14).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark)).width('100%')
           Text(medal.criteria || medal.subtitle)
-            .fontSize(12.5).fontColor(mpSecondaryText(this.isDark)).lineHeight(18).width('100%')
+            .fontSize(12).fontColor(mpSecondaryText(this.isDark)).lineHeight(18).width('100%')
           if ((medal.facts ?? []).length > 0) {
             ForEach(medal.facts ?? [], (fact: string, fIdx: number) => {
               Text(`• ${fact}`).fontSize(12).fontColor(mpPrimaryText(this.isDark)).width('100%')
@@ -1142,7 +1144,7 @@ export struct HarmonyDashboardPage {
               }, (m: MpCommunityMedal) => `sw_${m.id}_${m.tier}`)
             }
           }
-          .scrollable(ScrollDirection.Horizontal)
+          .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
           .scrollBar(BarState.Off)
           .width('100%')
         }
@@ -1408,7 +1410,7 @@ export struct HarmonyDashboardPage {
           Text('最近入库').fontSize(18).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark))
           Blank()
           Text(this.visibleRecentImports().length === 0 ? '暂无记录' : `${this.visibleRecentImports().length} 条`)
-            .fontSize(12.5)
+            .fontSize(12)
             .fontColor(mpSecondaryText(this.isDark))
         }.width('100%')
 
@@ -1527,10 +1529,10 @@ export struct HarmonyDashboardPage {
           Text('后台服务').fontSize(18).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark))
           Blank()
           Text(`${this.schedulers.length > 0 ? this.schedulers.length : this.stats.scheduleCount} 项`)
-            .fontSize(12.5)
+            .fontSize(12)
             .fontColor(mpSecondaryText(this.isDark))
           Text('全部')
-            .fontSize(12.5)
+            .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.accentHex)
             .margin({ left: 10 })
@@ -1543,7 +1545,7 @@ export struct HarmonyDashboardPage {
               Row({ space: 10 }) {
                 SymbolGlyph($r('sys.symbol.clock')).fontSize(18).fontColor([this.accentHex])
                 Text(`当前共有 ${this.stats.scheduleCount} 项后台定时服务`)
-                  .fontSize(13.5).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
+                  .fontSize(14).fontColor(mpSecondaryText(this.isDark)).layoutWeight(1)
                 SymbolGlyph($r('sys.symbol.chevron_forward')).fontSize(13).fontColor([mpMutedText(this.isDark)])
               }.width('100%')
             }
@@ -1664,6 +1666,7 @@ export struct HarmonyDashboardPage {
   build() {
     Column() {
       HarmonyPageHeader({
+        contentMaxWidth: HarmonyAdaptiveLayout.DASHBOARD_MAX_WIDTH_VP,
         title: harmonyText(this.locale, this.getUIContext(), '我的'),
         primarySymbol: 'sys.symbol.bell',
         primaryAccessibility: harmonyText(this.locale, this.getUIContext(), '消息中心'),
@@ -1706,7 +1709,7 @@ export struct HarmonyDashboardPage {
                     .fontSize(16)
                     .fontColor([mpPrimaryText(this.isDark)])
                   Text(harmonyText(this.locale, this.getUIContext(), '自定义我的模块'))
-                    .fontSize(13.5)
+                    .fontSize(14)
                     .fontWeight(FontWeight.Medium)
                     .fontColor(mpPrimaryText(this.isDark))
                 }
@@ -2309,7 +2312,7 @@ export struct HarmonyDiagnosticsPage {
 
                 Column({ space: 2 }) {
                   Text('系统模块健康自检')
-                    .fontSize(15.5)
+                    .fontSize(16)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(mpPrimaryText(this.isDark))
                   Text(
@@ -2465,7 +2468,7 @@ export struct HarmonyDiagnosticsPage {
                   ? '暂无可检测的系统模块'
                   : `当前「${HEALTH_STATUS_FILTERS[this.healthFilterIdx] ?? '全部'}」分类下暂无模块`
               )
-                .fontSize(13.5)
+                .fontSize(14)
                 .fontColor(mpSecondaryText(this.isDark))
                 .textAlign(TextAlign.Center)
                 .width('100%')
@@ -2511,7 +2514,7 @@ export struct HarmonyDiagnosticsPage {
 
                       Column({ space: 2 }) {
                         Text(row.displayName)
-                          .fontSize(14.5)
+                          .fontSize(15)
                           .fontWeight(FontWeight.Bold)
                           .fontColor(mpPrimaryText(this.isDark))
                           .maxLines(1)
@@ -2540,9 +2543,10 @@ export struct HarmonyDiagnosticsPage {
                             .fontSize(13)
                             .fontColor([mpSecondaryText(this.isDark)])
                         }
-                        .width(30)
-                        .height(30)
+                        .width(40)
+                        .height(40)
                         .backgroundColor(HarmonyThemeColors.chipFill(this.isDark))
+                        .accessibilityText('重新检测模块')
                         .onClick(() => { this.retestSingleModule(row.id); })
                       }
                     }
@@ -2655,12 +2659,12 @@ export struct HarmonyDiagnosticsPage {
               }, (lvl: string, idx: number) => `lvl_${idx}_${lvl}`)
             }
           }
-          .scrollable(ScrollDirection.Horizontal)
+          .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
           .scrollBar(BarState.Off)
           .layoutWeight(1)
 
           Text(`${this.filteredLogEntries().length} 条`)
-            .fontSize(11.5)
+            .fontSize(12)
             .fontWeight(FontWeight.Medium)
             .fontColor(mpSecondaryText(this.isDark))
         }
@@ -2726,7 +2730,7 @@ export struct HarmonyDiagnosticsPage {
 
                     if (entry.timestamp.length > 0) {
                       Text(entry.timestamp)
-                        .fontSize(10.5)
+                        .fontSize(10)
                         .fontColor(mpSecondaryText(this.isDark))
                     }
                   }
@@ -2805,7 +2809,7 @@ export struct HarmonyDiagnosticsPage {
                   HarmonyFormDivider()
                   Column({ space: 6 }) {
                     Text('识别数据源')
-                      .fontSize(12.5)
+                      .fontSize(12)
                       .fontColor(mpSecondaryText(this.isDark))
                       .width('100%')
                     Scroll() {
@@ -2831,7 +2835,7 @@ export struct HarmonyDiagnosticsPage {
                         }, (src: MpMediaSearchSource) => `msrc_${src.id}`)
                       }
                     }
-                    .scrollable(ScrollDirection.Horizontal)
+                    .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
                     .scrollBar(BarState.Off)
                     .width('100%')
                   }
@@ -2869,7 +2873,7 @@ export struct HarmonyDiagnosticsPage {
                 HarmonyFormDivider()
                 Column({ space: 8 }) {
                   Text('优先级规则组')
-                    .fontSize(12.5)
+                    .fontSize(12)
                     .fontColor(mpSecondaryText(this.isDark))
                     .width('100%')
 
@@ -2893,13 +2897,13 @@ export struct HarmonyDiagnosticsPage {
                         }, (group: MpFilterRuleGroup) => `rg_${group.name}`)
                       }
                     }
-                    .scrollable(ScrollDirection.Horizontal)
+                    .scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
                     .scrollBar(BarState.Off)
                     .width('100%')
 
                     if (this.selectedRuleGroupString().length > 0) {
                       Text(this.selectedRuleGroupString())
-                        .fontSize(11.5)
+                        .fontSize(12)
                         .fontColor(mpSecondaryText(this.isDark))
                         .maxLines(3)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3035,7 +3039,7 @@ export struct HarmonyDiagnosticsPage {
             if (((result.mediaId ?? result.tmdbId ?? '').trim().length > 0) && result.type !== '音乐') {
               Row({ space: 4 }) {
                 Text('查看媒体详情')
-                  .fontSize(12.5)
+                  .fontSize(12)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(this.accentHex)
                 SymbolGlyph($r('sys.symbol.chevron_forward'))
@@ -3067,7 +3071,7 @@ export struct HarmonyDiagnosticsPage {
                   .fontSize(11)
                   .fontColor(mpSecondaryText(this.isDark))
                 Text(field.value)
-                  .fontSize(12.5)
+                  .fontSize(12)
                   .fontWeight(FontWeight.Medium)
                   .fontColor(mpPrimaryText(this.isDark))
                   .maxLines(2)
@@ -3094,7 +3098,7 @@ export struct HarmonyDiagnosticsPage {
               .width('100%')
             ForEach(result.applyWords ?? [], (word: string, idx: number) => {
               Text(word)
-                .fontSize(11.5)
+                .fontSize(12)
                 .fontColor('#8E7BFF')
                 .padding({ left: 8, right: 8, top: 5, bottom: 5 })
                 .width('100%')
@@ -3127,7 +3131,7 @@ export struct HarmonyDiagnosticsPage {
 
           Column({ space: 2 }) {
             Text(result.matched ? '命中优先级过滤规则' : '未命中过滤规则')
-              .fontSize(15.5)
+              .fontSize(16)
               .fontWeight(FontWeight.Bold)
               .fontColor(mpPrimaryText(this.isDark))
             Text(result.subtitle)
@@ -3155,7 +3159,7 @@ export struct HarmonyDiagnosticsPage {
 
         if (result.ruleDetail.length > 0) {
           Text(result.ruleDetail)
-            .fontSize(11.5)
+            .fontSize(12)
             .fontColor(mpSecondaryText(this.isDark))
             .width('100%')
             .padding(10)
@@ -3173,6 +3177,7 @@ export struct HarmonyDiagnosticsPage {
     Column({ space: 10 }) {
       if (this.initialSection === 'words') {
         NativeBackHeader({
+          contentMaxWidth: 820,
           title: '词表',
           trailingText: this.savingWords ? '保存中' : '保存',
           trailingPrimary: true,
@@ -3181,6 +3186,7 @@ export struct HarmonyDiagnosticsPage {
         })
       } else {
         NativeBackHeader({
+          contentMaxWidth: 820,
           title: this.pageTitle(),
           onBack: () => this.onBack()
         })
@@ -3227,7 +3233,7 @@ export struct HarmonyDiagnosticsPage {
                     }.width('100%')
 
                     Text(this.activeWordCategory().description)
-                      .fontSize(12.5)
+                      .fontSize(12)
                       .fontColor(mpSecondaryText(this.isDark))
                       .lineHeight(18)
                       .width('100%')
@@ -3272,7 +3278,7 @@ export struct HarmonyDiagnosticsPage {
                     .width('100%')
 
                   Text(this.activeWordCategory().examples)
-                    .fontSize(12.5)
+                    .fontSize(12)
                     .fontColor(mpPrimaryText(this.isDark))
                     .lineHeight(21)
                     .width('100%')
@@ -3345,7 +3351,7 @@ export struct HarmonyDiagnosticsPage {
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       if (row.address.length > 0) {
                         Text(row.address)
-                          .fontSize(11.5)
+                          .fontSize(12)
                           .fontColor(mpSecondaryText(this.isDark))
                           .maxLines(1)
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3394,7 +3400,7 @@ export struct HarmonyDiagnosticsPage {
               }
             }, (row: HarmonyNetTestRow) => `${row.id}_${row.tested}_${row.ok}_${row.isTesting}_${row.summary}`)
           }
-          .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(this.windowWidthVp))
+          .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(HarmonyAdaptiveLayout.effectiveContentWidth(this.windowWidthVp)))
           .columnsGap(10)
           .rowsGap(10)
           .padding({ left: 16, right: 16, bottom: 44 })
@@ -3449,8 +3455,8 @@ export struct HarmonyDiagnosticsPage {
                 CinematicPanel({ panelPadding: 14, cornerRadius: 16 }) {
                   Row({ space: 10 }) {
                     Column({ space: 3 }) {
-                      Text(s.name).fontSize(14.5).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark))
-                      Text(`${s.provider} · 下次 ${s.nextRun || '等待调度'}`).fontSize(11.5).fontColor(mpSecondaryText(this.isDark))
+                      Text(s.name).fontSize(15).fontWeight(FontWeight.Bold).fontColor(mpPrimaryText(this.isDark))
+                      Text(`${s.provider} · 下次 ${s.nextRun || '等待调度'}`).fontSize(12).fontColor(mpSecondaryText(this.isDark))
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
                     Button('运行')
                       .height(32).padding({ left: 12, right: 12 }).borderRadius(16)
@@ -3467,7 +3473,7 @@ export struct HarmonyDiagnosticsPage {
               }
             }, (s: MpSchedulerItem) => s.id)
           }
-          .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(this.windowWidthVp))
+          .columnsTemplate(HarmonyAdaptiveLayout.cardGridTemplate(HarmonyAdaptiveLayout.effectiveContentWidth(this.windowWidthVp)))
           .columnsGap(10)
           .rowsGap(10)
           .padding({ left: 16, right: 16, bottom: 44 })

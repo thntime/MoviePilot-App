@@ -119,7 +119,7 @@ object BlurayKey {
     const val BLUE = 406
 }
 
-/** libbluray JNI 入口；仅 arm64-v8a 提供真实实现。 */
+/** libbluray JNI 入口，支持 arm64-v8a、armeabi-v7a 和 x86_64。 */
 object BlurayNative {
     val available: Boolean = runCatching {
         System.loadLibrary("blurayjni")
@@ -155,8 +155,13 @@ object BlurayNative {
     fun playlistDurationMs(handle: Long, playlist: Int): Long =
         nativePlaylistDurationMs(handle, playlist)
 
-    /** 选择正片并返回列表编号、毫秒时长、总字节数和章节位置。 */
-    internal fun selectMainPlaylist(handle: Long): LongArray? = nativeSelectMainPlaylist(handle)
+    /** 选择正片并返回列表编号、毫秒时长、总字节数、主播放列表号和章节位置。 */
+    internal fun selectMainPlaylist(handle: Long, playlist: Int?): LongArray? =
+        nativeSelectMainPlaylist(handle, playlist ?: -1)
+
+    /** 相邻单轨 AC-3 的候选拼接点，每三个值依次为字节偏移、90 kHz PTS 和音轨 PID。 */
+    fun audioJoins(handle: Long, playlist: Int): LongArray =
+        if (available) nativeAudioJoins(handle, playlist) ?: longArrayOf() else longArrayOf()
 
     /** 从所选正片列表的连续字节位置读取，保留各片段的播放顺序。 */
     internal fun readPlaylistAt(handle: Long, offset: Long, buffer: ByteArray, length: Int): Int =
@@ -199,7 +204,10 @@ object BlurayNative {
     private external fun nativeTitlePlaylist(handle: Long, index: Int): Int
     private external fun nativePlaylistClip(handle: Long, playlist: Int): String?
     private external fun nativePlaylistDurationMs(handle: Long, playlist: Int): Long
-    private external fun nativeSelectMainPlaylist(handle: Long): LongArray?
+    /** 按指定的列表编号选择标题，传入 -1 时选取正片。 */
+    private external fun nativeSelectMainPlaylist(handle: Long, playlist: Int): LongArray?
+    /** 读取主角度的音频衔接信息，无有效列表时返回空。 */
+    private external fun nativeAudioJoins(handle: Long, playlist: Int): LongArray?
     private external fun nativeReadPlaylistAt(handle: Long, offset: Long, output: ByteArray, length: Int): Int
     private external fun nativePlaylistChapters(handle: Long, playlist: Int): Array<String>?
     private external fun nativeStartMenu(handle: Long): Int

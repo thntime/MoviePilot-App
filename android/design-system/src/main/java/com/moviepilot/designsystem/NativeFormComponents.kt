@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -27,6 +29,7 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -43,6 +46,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -72,7 +76,7 @@ fun NativeFormSection(
             Text(
                 text = title,
                 color = colors.textSecondary,
-                fontSize = 13.sp,
+                fontSize = GeneratedDesignTokens.Controls.FORM_SECTION_TITLE_SP.sp,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.padding(start = 6.dp),
             )
@@ -90,7 +94,7 @@ fun NativeFormSection(
             Text(
                 text = footer,
                 color = colors.textMuted,
-                fontSize = 12.sp,
+                fontSize = GeneratedDesignTokens.Controls.FORM_FOOTER_SP.sp,
                 lineHeight = 17.sp,
                 modifier = Modifier.padding(start = 6.dp, end = 6.dp),
             )
@@ -138,6 +142,7 @@ fun NativeSettingsItemRow(
     subtitleMaxLines: Int = 1,
     isLoadingSubtitle: Boolean = false,
     onClick: (() -> Unit)? = null,
+    headerModifier: Modifier = Modifier,
     trailing: (@Composable RowScope.() -> Unit)? = null,
     bottomContent: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
@@ -155,7 +160,9 @@ fun NativeSettingsItemRow(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(headerModifier),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -180,7 +187,7 @@ fun NativeSettingsItemRow(
                 Text(
                     text = title,
                     color = resolvedTitleColor,
-                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
+                    style = MaterialTheme.typography.titleSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -246,16 +253,23 @@ fun NativeSettingsToggleRow(
     bottomContent: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val colors = LocalMoviePilotColors.current
+    val toggleModifier = Modifier.toggleable(
+        value = checked,
+        enabled = enabled,
+        role = Role.Switch,
+        onValueChange = onCheckedChange,
+    )
     NativeSettingsItemRow(
         icon = icon,
         title = title,
         subtitle = subtitle,
         subtitleMaxLines = subtitleMaxLines,
-        modifier = modifier,
+        modifier = if (bottomContent == null) modifier.then(toggleModifier) else modifier,
+        headerModifier = if (bottomContent != null) toggleModifier else Modifier,
         trailing = {
             Switch(
                 checked = checked,
-                onCheckedChange = onCheckedChange,
+                onCheckedChange = null,
                 enabled = enabled,
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = colors.primaryButtonFg,
@@ -309,11 +323,14 @@ fun NativeFormInputRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = Modifier.widthIn(max = 148.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = label,
                     color = if (!errorText.isNullOrBlank()) colors.danger else colors.textPrimary,
-                    fontSize = 15.sp,
+                    fontSize = GeneratedDesignTokens.Controls.FORM_LABEL_SP.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -321,7 +338,7 @@ fun NativeFormInputRow(
                     Text(
                         text = subtitle,
                         color = colors.textMuted,
-                        fontSize = 11.5.sp,
+                        fontSize = GeneratedDesignTokens.Controls.FORM_SUBTITLE_SP.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -337,7 +354,7 @@ fun NativeFormInputRow(
                     Text(
                         text = placeholder,
                         color = colors.textMuted,
-                        fontSize = 14.sp,
+                        fontSize = GeneratedDesignTokens.Controls.FORM_VALUE_SP.sp,
                         textAlign = TextAlign.End,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -353,7 +370,7 @@ fun NativeFormInputRow(
                     keyboardActions = keyboardActions,
                     textStyle = TextStyle(
                         color = if (enabled) colors.textPrimary else colors.textMuted,
-                        fontSize = 14.sp,
+                        fontSize = GeneratedDesignTokens.Controls.FORM_VALUE_SP.sp,
                         fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
                         textAlign = TextAlign.End,
                     ),
@@ -362,26 +379,24 @@ fun NativeFormInputRow(
                 )
             }
             if (isPassword && enabled) {
-                Icon(
-                    imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                    contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
-                    tint = colors.textMuted,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .clickable { passwordVisible = !passwordVisible },
-                )
+                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                    Icon(
+                        imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
             if (showClearButton && enabled && value.isNotEmpty()) {
-                Icon(
-                    imageVector = Icons.Rounded.Cancel,
-                    contentDescription = "清空",
-                    tint = colors.textMuted.copy(alpha = 0.72f),
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .clickable { onValueChange("") },
-                )
+                IconButton(onClick = { onValueChange("") }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Cancel,
+                        contentDescription = "清空",
+                        tint = colors.textMuted.copy(alpha = 0.72f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
             if (trailing != null) {
                 Row(
@@ -433,21 +448,20 @@ fun NativeFormMultilineRow(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(text = label, color = colors.textPrimary, fontSize = 15.sp)
+                Text(text = label, color = colors.textPrimary, fontSize = GeneratedDesignTokens.Controls.FORM_LABEL_SP.sp)
                 if (!subtitle.isNullOrBlank()) {
-                    Text(text = subtitle, color = colors.textMuted, fontSize = 11.5.sp)
+                    Text(text = subtitle, color = colors.textMuted, fontSize = GeneratedDesignTokens.Controls.FORM_SUBTITLE_SP.sp)
                 }
             }
             if (showClearButton && enabled && value.isNotEmpty()) {
-                Icon(
-                    imageVector = Icons.Rounded.Cancel,
-                    contentDescription = "清空",
-                    tint = colors.textMuted.copy(alpha = 0.72f),
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .clickable { onValueChange("") },
-                )
+                IconButton(onClick = { onValueChange("") }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Cancel,
+                        contentDescription = "清空",
+                        tint = colors.textMuted.copy(alpha = 0.72f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -455,7 +469,7 @@ fun NativeFormMultilineRow(
                 Text(
                     text = placeholder,
                     color = colors.textMuted,
-                    fontSize = 13.5.sp,
+                    fontSize = GeneratedDesignTokens.Controls.FORM_VALUE_SP.sp,
                     lineHeight = 20.sp,
                     fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
                 )
@@ -469,7 +483,7 @@ fun NativeFormMultilineRow(
                 maxLines = maxLines,
                 textStyle = TextStyle(
                     color = if (enabled) colors.textPrimary else colors.textMuted,
-                    fontSize = 13.5.sp,
+                    fontSize = GeneratedDesignTokens.Controls.FORM_VALUE_SP.sp,
                     lineHeight = 20.sp,
                     fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
                 ),
@@ -497,19 +511,25 @@ fun NativeFormToggleRow(
         modifier = modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 52.dp)
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(text = label, color = colors.textPrimary, fontSize = 15.sp)
+            Text(text = label, color = colors.textPrimary, fontSize = GeneratedDesignTokens.Controls.FORM_LABEL_SP.sp)
             if (!subtitle.isNullOrBlank()) {
-                Text(text = subtitle, color = colors.textSecondary, fontSize = 12.sp)
+                Text(text = subtitle, color = colors.textSecondary, fontSize = GeneratedDesignTokens.Controls.FORM_SUBTITLE_SP.sp)
             }
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = colors.primaryButtonFg,
@@ -574,15 +594,20 @@ fun NativeFormSearchBar(
                 )
             }
             if (value.isNotEmpty()) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "清空",
-                    tint = colors.textMuted,
+                Box(
                     modifier = Modifier
-                        .size(18.dp)
+                        .size(28.dp)
                         .clip(CircleShape)
                         .clickable { onValueChange("") },
-                )
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "清空",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
             }
             if (trailing != null) {
                 Row(

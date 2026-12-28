@@ -1,15 +1,183 @@
+import AetherEngine
+import MoviePilotCore
+import MoviePilotSession
 import XCTest
+
 @testable import MoviePilotTV
 
+/// 验证电视端播控、媒体解析和遥控器交互依赖的数据。
 @MainActor
 final class MoviePilotTVTests: XCTestCase {
+  /// 使用独立模拟实例和合成成员，验证客户端固定账号，并在重建后消费旧会话拒绝回执。
+  func testOfflinePlaybackOwnership() async throws {
+    let address = try ServerAddress("https://example.invalid/\(UUID().uuidString)")
+    let key = PlaybackQueueScope.storageKey(address: address, accountID: 7) + ".local"
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    let client = TVMediaAPI(address: address, accessToken: "fixture", accountID: 7)
+    let queue = try XCTUnwrap(client.localProgress)
+    XCTAssertTrue(
+      queue.stage(
+        itemID: "item", sourceID: "source", sessionID: "session",
+        seq: 9, positionMs: 45000, durationMs: 90000, state: "stopped"))
+    let saved = try XCTUnwrap(UserDefaults.standard.data(forKey: key))
+    XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("fixture"))
+    XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("example.invalid"))
+    let other = try XCTUnwrap(
+      LocalPlaybackOutbox(address: address, accountID: 8) { _ in
+        XCTFail("切换成员后不应重放上一个账号的进度")
+        return nil
+      })
+    await other.flush()
+    let replay = try XCTUnwrap(
+      LocalPlaybackOutbox(address: address, accountID: 7) { _ in
+        (200, Data(#"{"success":true,"data":{"reported":false}}"#.utf8))
+      })
+    let accepted = await replay.flush(itemID: "item")
+    XCTAssertFalse(accepted)
+    XCTAssertNil(UserDefaults.standard.data(forKey: key))
+  }
+
+  /// 方向键打开面板时聚焦当前标题或章节，空数据不截获遥控器按键。
+  func testDiscNavigationFocus() {
+    let chapters = [0, 4000, 8000].map {
+      TVPlaybackChapter(startMs: $0, title: nil, imageUrl: nil)
+    }
+    XCTAssertEqual(
+      TVDiscNavigationFocus.initial(
+        titles: [0, 1], selected: 1, chapters: chapters, positionMs: 7000), .title(1))
+    XCTAssertEqual(
+      TVDiscNavigationFocus.initial(
+        titles: [0, 1], selected: nil, chapters: [], positionMs: 0), .title(0))
+    XCTAssertEqual(
+      TVDiscNavigationFocus.initial(
+        titles: [0], selected: 0, chapters: chapters, positionMs: 7000), .chapter(1))
+    XCTAssertNil(
+      TVDiscNavigationFocus.initial(
+        titles: [], selected: nil, chapters: [], positionMs: 0))
+  }
+
+  /// 连续播放两秒仍无帧时只触发一次，跳转、暂停或已出画时不得误判。
+  func testFirstFrameRecovery() {
+    var monitor = TVFirstFrameMonitor()
+    for t in [0.0, 0.5, 35, 35.5, 36] {
+      XCTAssertFalse(monitor.timedOut(at: t, playing: true, rendered: false))
+    }
+    XCTAssertFalse(monitor.timedOut(at: 36, playing: false, rendered: false))
+    for t in [36.0, 37, 38, 39] {
+      XCTAssertEqual(monitor.timedOut(at: t, playing: true, rendered: false), t == 38)
+    }
+    XCTAssertFalse(monitor.timedOut(at: 40, playing: true, rendered: true))
+  }
+
+  /// 本地库和外部服务器都要按后端字段提交筛选，全部状态不附带过滤参数。
+  func testMediaLibraryBrowseQuery() {
+    let query = TVMediaAPI.browseQuery(
+      server: "MoviePilot Local", libraryID: "family", sort: .name,
+      order: "desc", played: .unplayed, startIndex: 42)
+    let values = Dictionary(uniqueKeysWithValues: query.map { ($0.name, $0.value ?? "") })
+    XCTAssertEqual(values["server"], "MoviePilot Local")
+    XCTAssertEqual(values["library_id"], "family")
+    XCTAssertEqual(values["sort_by"], "name")
+    XCTAssertEqual(values["sort_order"], "desc")
+    XCTAssertEqual(values["start_index"], "42")
+    XCTAssertEqual(values["played_filter"], "unplayed")
+    XCTAssertFalse(TVMediaAPI.browseQuery(server: "home").contains { $0.name == "played_filter" })
+  }
+
+  /// 加号保留字面值，非 TMDB 来源优先于附带的跨库 ID。
+  func testSearchIdentityAndQuery() throws {
+    let raw = #"{"title":"A+B","media_id":"abc","media_source":"bangumi","tmdb_id":77}"#
+    let item = try JSONDecoder().decode(TVDiscoverMediaDTO.self, from: Data(raw.utf8))
+    let card = try XCTUnwrap(item.toCard())
+    XCTAssertEqual(card.source, .discover(mediaSource: "bangumi", mediaID: "abc", mediaType: "电影"))
+    let address = try ServerAddress("https://example.com")
+    let url = try TVMediaAPI(address: address, accessToken: "").buildURL(
+      ["mediaserver", "search"], query: [URLQueryItem(name: "keyword", value: "A+B")])
+    XCTAssertEqual(url.query, "keyword=A%2BB")
+  }
+
+  /// 脱敏诊断只呈现音画状态，账号隔离的配置在离线时不共享选择。
+  func testPlaybackDiagnosticsAndOfflineSelection() throws {
+    let engine = try AetherEngine()
+    defer { engine.stop() }
+    let text = PlaybackDiagnostic.summary(player: engine, route: .mpProxy, software: true)
+    XCTAssertFalse(text.contains("://"))
+    XCTAssertTrue(text.contains("软件"))
+    XCTAssertTrue(text.contains("音频出口"))
+    XCTAssertNotNil(TVSessionManager.generateQRCode(from: text))
+    let address = try ServerAddress("https://example.invalid")
+    let a = PlaybackQueueScope.storageKey(address: address, accountID: 501)
+    let b = PlaybackQueueScope.storageKey(address: address, accountID: 502)
+    let key = PlaybackTrackPreference.key + "." + a
+    let pref = PlaybackTrackPreference(audioLanguage: "ja", subtitleLanguage: "off")
+    UserDefaults.standard.set(try JSONEncoder().encode(pref), forKey: key)
+    defer { UserDefaults.standard.removeObject(forKey: key) }
+    let request = URLRequest(url: address.url)
+    let first = PlaybackTrackMemory(scope: a, request: request, session: .shared)
+    let other = PlaybackTrackMemory(scope: b, request: request, session: .shared)
+    XCTAssertEqual(first.preference, pref)
+    XCTAssertEqual(other.preference, PlaybackTrackPreference())
+  }
+
+  /// 可选的本地无账号解码回归。用合成视频验证自动与强制软解均能输出首帧。
+  func testLocalCodecSamplesWhenEnabled() async throws {
+    guard let base = ProcessInfo.processInfo.environment["MP_TV_SAMPLE_URL"],
+      let root = URL(string: base), root.host == "127.0.0.1"
+    else { throw XCTSkip("未配置本机合成片源") }
+    for file in ["avc.mp4", "hevc10.mkv", "mpeg2.ts"] {
+      for forceSoftware in [false, true] {
+        let engine = try AetherEngine()
+        defer { engine.stop() }
+        var options = LoadOptions(audioOnly: false)
+        options.preferredDecodePath = forceSoftware ? .software : .automatic
+        PlaybackEnginePreferences.applyCinemaOptions(&options)
+        options.autoplay = true
+        try await engine.load(
+          url: root.appendingPathComponent(file), startPosition: nil, options: options)
+        engine.play()
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline && !engine.hasFirstFrameReadyForDisplay {
+          try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(engine.hasFirstFrameReadyForDisplay, "\(file) sw=\(forceSoftware)")
+        XCTAssertGreaterThan(engine.sourceVideoWidth, 0)
+      }
+    }
+  }
+
+  /// 模拟同源接口的本地 HLS 转换，验证扩展名改写、授权分片及实际出画。
+  func testLocalHLSSampleWhenEnabled() async throws {
+    guard let base = ProcessInfo.processInfo.environment["MP_TV_HLS_SAMPLE_URL"],
+      let url = URL(string: base), url.host == "127.0.0.1"
+    else { throw XCTSkip("未配置本机合成 HLS 服务") }
+    let proxy = try LoopbackAuthProxy(target: url, headers: ["X-MP-Sample": "1"])
+    defer { proxy.close() }
+    let engine = try AetherEngine()
+    defer { engine.stop() }
+    let source = try await Task.detached { try proxy.start() }.value
+    XCTAssertEqual(source.pathExtension, "m3u8")
+    var options = LoadOptions(audioOnly: false)
+    PlaybackEnginePreferences.applyCinemaOptions(&options)
+    options.autoplay = true
+    try await engine.load(url: source, startPosition: nil, options: options)
+    engine.play()
+    // HLS 的尺寸由系统异步提供，首帧和实际时钟前进才代表视频在播放。
+    let deadline = Date().addingTimeInterval(12)
+    while Date() < deadline && (!engine.hasFirstFrameReadyForDisplay || engine.currentTime < 0.5) {
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertTrue(engine.hasFirstFrameReadyForDisplay)
+    XCTAssertGreaterThanOrEqual(engine.currentTime, 0.5)
+  }
+
+  /// 解析和排序歌词时间戳。
   func testLyricsParserExtractsSortedTimestamps() {
     let raw = """
-    [ar:测试歌手]
-    [00:12.50]第二句歌词
-    [00:05.00]第一句歌词
-    [01:02.25]第三句歌词
-    """
+      [ar:测试歌手]
+      [00:12.50]第二句歌词
+      [00:05.00]第一句歌词
+      [01:02.25]第三句歌词
+      """
     let lines = TVLyricsParser.parse(raw)
     XCTAssertEqual(lines.count, 3)
     XCTAssertEqual(lines[0].text, "第一句歌词")
@@ -22,13 +190,17 @@ final class MoviePilotTVTests: XCTestCase {
     XCTAssertEqual(TVLyricsParser.activeIndex(in: lines, at: 1.0), nil)
   }
 
+  /// 规范化局域网地址。
   func testServerURLNormalization() {
-    XCTAssertEqual(TVSessionManager.normalizeServerURL("192.168.1.20:3000/"), "http://192.168.1.20:3000")
+    XCTAssertEqual(
+      TVSessionManager.normalizeServerURL("192.168.1.20:3000/"), "http://192.168.1.20:3000")
     XCTAssertEqual(TVSessionManager.normalizeServerURL("mp.example.com"), "https://mp.example.com")
-    XCTAssertEqual(TVSessionManager.normalizeServerURL("http://127.0.0.1:3001"), "http://127.0.0.1:3001")
+    XCTAssertEqual(
+      TVSessionManager.normalizeServerURL("http://127.0.0.1:3001"), "http://127.0.0.1:3001")
     XCTAssertEqual(TVSessionManager.normalizeServerURL("  "), "")
   }
 
+  /// 统一遥控器显示的数量和时长。
   func testCountAndDurationFormatting() {
     XCTAssertEqual(TVFormatters.count(1284), "1,284")
     XCTAssertEqual(TVFormatters.count(42), "42")
@@ -50,18 +222,71 @@ final class MoviePilotTVTests: XCTestCase {
     XCTAssertEqual(TVPlaybackProgressState.eventName(for: "stopped"), "Stop")
   }
 
+  /// V3 明确标为章节的同名条目必须保留，自动预览不依赖显示文字。
+  func testExplicitPreviewOnlyPreservesRealChapters() throws {
+    let info = try JSONDecoder().decode(
+      TVStreamInfoDTO.self,
+      from: Data(
+        """
+        {"server_type":"local","chapters":[
+          {"start_ms":0,"title":"预览 0 分钟","preview_only":false},
+          {"start_ms":60000,"title":"自动采样","preview_only":true,
+           "image_url":"/api/v1/mediaserver/chapter-image?index=1"},
+          {"start_ms":120000,"title":"预览 2 分钟","preview_only":null}]}
+        """.utf8))
+    XCTAssertEqual(info.navigationChapters.map(\.startMs), [0])
+    let address = try ServerAddress("https://example.org")
+    XCTAssertEqual(info.previewImageURL(at: 60_000, address: address)?.query, "index=1")
+  }
+
+  /// 无序预览点仅在拖动时取最近的同源图片，并让真实章节和播放器内置章节正常接管。
+  func testPreviewPointsStayOutOfChapterNavigation() throws {
+    let data = Data(
+      """
+      {"server_type":"local","chapters":[
+       {"start_ms":93000,"title":"预览 1 分钟",
+        "image_url":"http://example.org/api/v1/mediaserver/chapter-image?index=1"},
+       {"start_ms":0,"title":"预览 0 分钟",
+        "image_url":"/api/v1/mediaserver/chapter-image?index=0"},
+       {"start_ms":186000,"title":"预览 3 分钟","image_url":"https://other.example.org/other"}]}
+      """.utf8)
+    let info = try JSONDecoder().decode(TVStreamInfoDTO.self, from: data)
+    XCTAssertTrue(info.navigationChapters.isEmpty)
+    let address = try ServerAddress("https://example.org/mp")
+    let initial = info.previewImageURL(at: 92_999, address: address)
+    XCTAssertEqual(initial?.path, "/mp/api/v1/mediaserver/chapter-image")
+    XCTAssertEqual(initial?.query, "index=0")
+    let next = info.previewImageURL(at: 93_000, address: address)
+    XCTAssertEqual(next.flatMap(WebOrigin.init(url:)), address.origin)
+    XCTAssertEqual(next?.query, "index=1")
+    XCTAssertNil(info.previewImageURL(at: 186_000, address: address))
+    let mixed = try JSONDecoder().decode(
+      TVStreamInfoDTO.self,
+      from: Data(
+        """
+        {"server_type":"local","chapters":[{"start_ms":2000,"title":"正片"},
+         {"start_ms":60000,"title":"预览 1 分钟"},{"start_ms":0,"title":"片头"}]}
+        """.utf8))
+    XCTAssertEqual(mixed.navigationChapters.map(\.startMs), [0, 2000])
+  }
+
   /// 后端当前的外挂字幕字段和毫秒断点必须能同时解码。
   func testStreamInfoDecodesServerSubtitleAndResume() throws {
-    let data = Data(#"{"resume_position_ms":8050,"subtitles":[{"subtitle_id":"中文.srt","title":"中文","language":"zh","url":"/api/v1/mediaserver/subtitle"}]}"#.utf8)
+    let data = Data(
+      #"{"resume_position_ms":8050,"subtitles":[{"subtitle_id":"中文.srt","title":"中文","language":"zh","url":"/api/v1/mediaserver/subtitle"}]}"#
+        .utf8)
     let dto = try JSONDecoder().decode(TVStreamInfoDTO.self, from: data)
     XCTAssertEqual(dto.resumeSeconds(fallbackMs: 2000), 8.05, accuracy: 0.001)
     XCTAssertEqual(dto.subtitles?.first?.id, "中文.srt")
     XCTAssertEqual(dto.subtitles?.first?.label, "中文")
-    let routes = Data(#"{"playback_routes":[{"kind":"server_lan","url":"http://192.168.1.2/video","probe_url":"http://192.168.1.2/public"},{"kind":"mp_proxy","url":"http://localhost/stream","requires_same_origin_auth":true}]}"#.utf8)
+    let routes = Data(
+      #"{"playback_routes":[{"kind":"server_lan","url":"http://192.168.1.2/video","probe_url":"http://192.168.1.2/public"},{"kind":"mp_proxy","url":"http://localhost/stream","requires_same_origin_auth":true}]}"#
+        .utf8)
     let routeInfo = try JSONDecoder().decode(TVStreamInfoDTO.self, from: routes)
     XCTAssertEqual(routeInfo.playbackRoutes?.first?.probeUrl, "http://192.168.1.2/public")
     XCTAssertEqual(routeInfo.playbackRoutes?.last?.requiresSameOriginAuth, true)
-    let zero = try JSONDecoder().decode(TVStreamInfoDTO.self, from: Data(#"{"resume_position_ms":0}"#.utf8))
+    let zero = try JSONDecoder().decode(
+      TVStreamInfoDTO.self, from: Data(#"{"resume_position_ms":0}"#.utf8))
     XCTAssertEqual(zero.resumeSeconds(fallbackMs: 2000), 0)
   }
 
@@ -77,17 +302,23 @@ final class MoviePilotTVTests: XCTestCase {
     let servers = try await api.fetchMediaServerClients()
     let server = try XCTUnwrap(servers.first { $0.type?.lowercased() == "emby" })
     let libraries = try await api.fetchLibraries(server: server.name)
-    let library = try XCTUnwrap(libraries.first { ["movie", "movies", "电影"].contains($0.type?.lowercased() ?? "") })
-    let page = try await api.browseMediaServer(server: server.name, libraryID: library.libraryID, itemType: "Movie", limit: 5)
+    let library = try XCTUnwrap(
+      libraries.first { ["movie", "movies", "电影"].contains($0.type?.lowercased() ?? "") })
+    let page = try await api.browseMediaServer(
+      server: server.name, libraryID: library.libraryID, itemType: "Movie", limit: 5)
     let card = try XCTUnwrap(page.items.first)
     guard case .mediaServer(_, let itemID) = card.source else { return XCTFail("没有媒体库条目标识") }
     _ = try await api.fetchMediaServerDetail(server: server.name, itemID: itemID)
-    let request = TVPlaybackRequest(itemID: itemID, server: server.name, title: card.title,
+    let request = TVPlaybackRequest(
+      itemID: itemID, server: server.name, title: card.title,
       subtitle: nil, artworkURL: nil, queue: [], currentIndex: 0, startPositionMs: 0)
     let prefs = TVPreferencesStore.shared
     let oldDirect = prefs.preferServerDirect
     let oldStrm = prefs.preferStrmDirect
-    defer { prefs.preferServerDirect = oldDirect; prefs.preferStrmDirect = oldStrm }
+    defer {
+      prefs.preferServerDirect = oldDirect
+      prefs.preferStrmDirect = oldStrm
+    }
     prefs.preferStrmDirect = false
     for direct in [true, false] {
       prefs.preferServerDirect = direct
@@ -95,7 +326,9 @@ final class MoviePilotTVTests: XCTestCase {
       defer { controller.stop() }
       controller.start(request: request)
       let deadline = Date().addingTimeInterval(30)
-      while Date() < deadline && controller.errorMessage == nil && !(controller.isPlaying && controller.engine?.hasFirstFrameReadyForDisplay == true) {
+      while Date() < deadline && controller.errorMessage == nil
+        && !(controller.isPlaying && controller.engine?.hasFirstFrameReadyForDisplay == true)
+      {
         try await Task.sleep(nanoseconds: 200_000_000)
       }
       XCTAssertNil(controller.errorMessage)
@@ -112,7 +345,8 @@ final class MoviePilotTVTests: XCTestCase {
         if let track = controller.audioTracks.last {
           controller.selectAudioTrack(id: track.id)
           let audioDeadline = Date().addingTimeInterval(3)
-          while Date() < audioDeadline && controller.engine?.activeAudioTrackIndex != Int(track.id) {
+          while Date() < audioDeadline && controller.engine?.activeAudioTrackIndex != Int(track.id)
+          {
             try await Task.sleep(nanoseconds: 100_000_000)
           }
           XCTAssertEqual(controller.engine?.activeAudioTrackIndex, Int(track.id))

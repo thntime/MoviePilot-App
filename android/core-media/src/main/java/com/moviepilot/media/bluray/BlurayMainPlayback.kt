@@ -23,19 +23,41 @@ import okio.buffer
 class BlurayMainPlayback private constructor(
     private val vfs: BlurayVfs,
     private val handle: Long,
+    val playlist: Int,
+    val mainPlaylist: Int,
     val durationMs: Long,
     val chapters: List<PlaybackChapterDto>,
     private val size: Long,
 ) : Closeable {
+    /** 仅远程 ISO 持有原有鉴权来源，用户进入菜单时再创建独立读取器。 */
+    internal var menuSource: RemoteDiscSource? = null
     private val closed = AtomicBoolean(false)
     private val discLock = Any()
+    private val audioJoins = Ac3Joins(BlurayNative.audioJoins(handle, playlist), size)
     private val client = OkHttpClient.Builder().addInterceptor { respond(it.request()) }.build()
     private val proxy = LoopbackAuthProxy(client, "http://127.0.0.1/disc")
     val url: String get() = proxy.streamUrl
 
+    /** 分批获取盘内候选标题，锁内一次只查一个条目，避免长时间阻塞影片读取。 */
+    internal suspend fun titles(): List<Pair<Int, Long>> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val count = synchronized(discLock) {
+            if (closed.get()) 0 else BlurayNative.titleCount(handle).coerceIn(0, 512)
+        }
+        (0 until count).mapNotNull { index ->
+            kotlinx.coroutines.yield()
+            synchronized(discLock) {
+                if (closed.get()) return@withContext emptyList()
+                val id = BlurayNative.titlePlaylist(handle, index)
+                val duration = BlurayNative.titleDurationMs(handle, index)
+                if (id in 0..99999 && duration > 0) id to duration else null
+            }
+        }.distinctBy { it.first }.sortedByDescending { it.second }
+    }
+
     /** 终止本地流连接，在后台等正在执行的光盘读取结束后回收光盘。 */
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        menuSource = null
         proxy.close()
         Dispatchers.IO.dispatch(EmptyCoroutineContext) {
             synchronized(discLock) {
@@ -82,7 +104,7 @@ class BlurayMainPlayback private constructor(
                 val requested = minOf(byteCount, endExclusive - position, buffer.size.toLong()).toInt()
                 val count = synchronized(discLock) {
                     if (closed.get()) throw IOException("disc stream closed")
-                    BlurayNative.readPlaylistAt(handle, position, buffer, requested)
+                    audioJoins.read(handle, position, buffer, requested)
                 }
                 if (count !in 1..requested) throw IOException("could not read Blu-ray playlist")
                 sink.write(buffer, 0, count)
@@ -101,21 +123,21 @@ class BlurayMainPlayback private constructor(
 
     companion object {
         /** 在 IO 线程打开同一授权来源，失败时回收所有已取得的资源。 */
-        fun open(vfs: BlurayVfs): BlurayMainPlayback? {
+        fun open(vfs: BlurayVfs, playlist: Int? = null): BlurayMainPlayback? {
             var handle = 0L
             var adopted = false
             try {
+                if (playlist != null && playlist !in 0..99999) return null
                 if (!BlurayNative.available) return null
                 vfs.prefetchSmallFiles("BDMV/PLAYLIST")
                 vfs.prefetchSmallFiles("BDMV/CLIPINF")
                 handle = BlurayNative.create(vfs, BlurayCallback({ _, _, _, _ -> }, { _, _ -> }, {}))
                 if (handle == 0L || !BlurayNative.open(handle)) return null
-                val selected = BlurayNative.selectMainPlaylist(handle) ?: return null
-                val duration = selected[1]
-                val length = selected[2]
-                val chapters = selected.drop(3).filter { it in 0 until duration }.distinct().sorted()
-                    .map { PlaybackChapterDto(startMs = it) }
-                return BlurayMainPlayback(vfs, handle, duration, chapters, length).also { adopted = true }
+                val selected = BlurayNative.selectMainPlaylist(handle, playlist) ?: return null
+                val title = parseSelectedTitle(selected, playlist) ?: return null
+                return BlurayMainPlayback(
+                    vfs, handle, title.playlist, title.mainPlaylist, title.durationMs, title.chapters, title.size,
+                ).also { adopted = true }
             } finally {
                 if (!adopted) {
                     try {
@@ -143,4 +165,25 @@ internal fun discByteRange(value: String, size: Long): LongRange? {
     val start = first.toLongOrNull()?.takeIf { it in 0 until size } ?: return null
     val end = if (last.isEmpty()) size - 1 else last.toLongOrNull()?.coerceAtMost(size - 1) ?: return null
     return if (end >= start) start..end else null
+}
+
+/** JNI 交付的完整标题，章节相对于列表起点。 */
+internal data class SelectedDiscTitle(
+    val playlist: Int,
+    val mainPlaylist: Int,
+    val durationMs: Long,
+    val size: Long,
+    val chapters: List<PlaybackChapterDto>,
+)
+
+/** 约束原生返回的标题编号和时间轴，点播失败时禁止静默跳到另一剪辑。 */
+internal fun parseSelectedTitle(values: LongArray, requested: Int?): SelectedDiscTitle? {
+    if (values.size < 4 || values[0] !in 0L..99999L || values[3] !in -1L..99999L) return null
+    val id = values[0].toInt()
+    if (requested != null && requested != id) return null
+    val duration = values[1]
+    if (duration <= 0L || values[2] <= 0L) return null
+    val chapters = values.drop(4).filter { it in 0 until duration }.distinct().sorted()
+        .map { PlaybackChapterDto(startMs = it) }
+    return SelectedDiscTitle(id, values[3].toInt(), duration, values[2], chapters)
 }

@@ -2,6 +2,11 @@ import SwiftUI
 
 /// TV 极简偏好设置页：Liquid Glass 分栏视图，保留「播放偏好」「外观主题」「账号与连接」「关于与缓存」4 组。
 struct TVSettingsView: View {
+  @AppStorage("nativeV2.playback.preferCompatibleSDR") private var preferCompatibleSDR = false
+  @AppStorage("nativeV2.playback.dualLayer") private var dualLayer = false
+  @AppStorage("nativeV2.playback.objectAudio") private var objectAudio = false
+
+  /// 侧边栏可切换的设置分组。
   enum SettingsGroup: String, CaseIterable, Identifiable {
     case playback = "播放偏好"
     case appearance = "外观主题"
@@ -65,8 +70,8 @@ struct TVSettingsView: View {
           Spacer()
 
           Text("客厅精简模式 · 复杂管理请使用手机端或 Web 端")
-            .font(.system(size: 15))
-            .foregroundStyle(Color.white.opacity(0.42))
+            .font(.system(size: 16))
+            .foregroundStyle(Color.white.opacity(0.68))
             .padding(.horizontal, 12)
         }
         .padding(24)
@@ -87,7 +92,8 @@ struct TVSettingsView: View {
               aboutSection
             }
           }
-          .padding(.horizontal, 8)
+          .padding(.horizontal, 28)
+          .padding(.top, 14)
           .padding(.bottom, 96)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -146,6 +152,19 @@ struct TVSettingsView: View {
         title: "信任局域网自签名 HTTPS",
         subtitle: "适用于 NAS 或内网反向代理自签证书环境",
         isOn: $prefs.allowSelfSignedTLS
+      )
+      settingToggle(
+        title: "优先兼容版本", subtitle: "有多个版本时优先 1080p 及以下 SDR，手动选版优先", isOn: $preferCompatibleSDR)
+      #if !AETHER_ENGINE_LEGACY
+        settingToggle(
+          title: "杜比视界双层合成", subtitle: "尝试增强层重建，解码负载较高，下次播放生效", isOn: $dualLayer)
+        settingToggle(
+          title: "对象音频渲染", subtitle: "尝试将支持的对象音轨渲染为多声道，实际输出取决于音频设备", isOn: $objectAudio)
+      #endif
+      settingToggle(
+        title: "强制软件解码",
+        subtitle: "硬解异常（如 10-bit H.264 / VC-1 / 黑屏无画）时强制走软件解码兜底",
+        isOn: $prefs.forceSoftwareDecoding
       )
     }
   }
@@ -231,7 +250,7 @@ struct TVSettingsView: View {
         VStack(alignment: .leading, spacing: 12) {
           Text("当前连接实例")
             .font(.system(size: 17, weight: .medium))
-            .foregroundStyle(Color.white.opacity(0.52))
+            .foregroundStyle(Color.white.opacity(0.68))
           Text(account.serverURL)
             .font(.system(size: 28, weight: .bold, design: .monospaced))
             .foregroundStyle(.white)
@@ -272,7 +291,8 @@ struct TVSettingsView: View {
         .padding(.horizontal, 26)
         .padding(.vertical, 20)
       }
-      .buttonStyle(TVPillButtonStyle(variant: .destructive, horizontalPadding: 0, verticalPadding: 0))
+      .buttonStyle(
+        TVPillButtonStyle(variant: .destructive, horizontalPadding: 0, verticalPadding: 0))
     }
   }
 
@@ -322,24 +342,42 @@ struct TVSettingsView: View {
 
   private func settingToggle(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
     Button {
-      isOn.wrappedValue.toggle()
+      withAnimation(.spring(response: 0.24, dampingFraction: 0.80)) {
+        isOn.wrappedValue.toggle()
+      }
     } label: {
       HStack(spacing: 24) {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
           Text(title)
             .font(.system(size: 22, weight: .semibold))
           Text(subtitle)
             .font(.system(size: 17))
-            .opacity(0.62)
+            .opacity(0.72)
         }
         Spacer()
-        HStack(spacing: 8) {
-          Circle()
-            .fill(isOn.wrappedValue ? Color(hex: 0x75E6A3) : Color.gray.opacity(0.45))
-            .frame(width: 9, height: 9)
+        HStack(spacing: 14) {
           Text(isOn.wrappedValue ? "已开启" : "已关闭")
             .font(.system(size: 17, weight: .semibold))
-            .opacity(isOn.wrappedValue ? 0.95 : 0.60)
+            .opacity(isOn.wrappedValue ? 0.96 : 0.68)
+
+          ZStack(alignment: isOn.wrappedValue ? .trailing : .leading) {
+            Capsule()
+              .fill(isOn.wrappedValue ? Color(hex: 0x35C76E) : Color.gray.opacity(0.45))
+              .frame(width: 58, height: 32)
+              .overlay {
+                Capsule()
+                  .strokeBorder(
+                    Color.white.opacity(isOn.wrappedValue ? 0.35 : 0.22),
+                    lineWidth: 1
+                  )
+              }
+            Circle()
+              .fill(Color.white)
+              .frame(width: 24, height: 24)
+              .shadow(color: Color.black.opacity(0.28), radius: 4, y: 2)
+              .padding(4)
+          }
+          .animation(.spring(response: 0.24, dampingFraction: 0.78), value: isOn.wrappedValue)
         }
       }
       .padding(.horizontal, 26)
@@ -352,7 +390,7 @@ struct TVSettingsView: View {
     HStack {
       Text(key)
         .font(.system(size: 20))
-        .foregroundStyle(Color.white.opacity(0.56))
+        .foregroundStyle(Color.white.opacity(0.70))
       Spacer()
       Text(value)
         .font(.system(size: 20, weight: .semibold))

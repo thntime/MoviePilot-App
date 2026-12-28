@@ -6,7 +6,7 @@ import {
   MpMediaServerPerson,
   MpRemoteImage
 } from '@moviepilot/core_rust_bridge';
-import { HarmonyQueueItem } from '@moviepilot/media_player';
+import { HarmonyQueueItem, markSeasonTail } from '@moviepilot/media_player';
 import {
   TvColors,
   TvLandscapeCard,
@@ -19,7 +19,7 @@ import {
  * 鸿蒙智慧屏媒体详情页（严格对标 Apple TV 14-detail & 15-detail-season 三层结构）：
  * - 第一层：零模糊全出血高清背景 + 顶栏莹白返回与服务器徽章 + 极简点分元数据 + 36vp 影院标题 + 分季/演职员/你可能喜欢
  * - 第二层：单季详情页（面包屑 + 3 列 16:9 无边框完整分集网格）
- * - 第三层：拉起全屏硬件解码 AVPlayer
+ * - 第三层：拉起手机、平板和智慧屏共用的全屏播放器
  */
 @Component
 export struct TvMediaDetailView {
@@ -37,7 +37,8 @@ export struct TvMediaDetailView {
   @State private seasons: MpMediaServerEpisode[] = [];
   @State private boxsetItems: MpMediaItem[] = [];
   @State private similarItems: MpMediaItem[] = [];
-  @State private selectedSeason: MpMediaServerEpisode | null = null;
+  @Link selectedSeason: MpMediaServerEpisode | null;
+  @State private focusedPerson: string = '';
   @State private seasonEpisodes: MpMediaServerEpisode[] = [];
   @State private loading: boolean = true;
   @State private loadingEpisodes: boolean = false;
@@ -45,10 +46,27 @@ export struct TvMediaDetailView {
   @State private isSubscribed: boolean = false;
   @State private statusTip: string = '';
 
+  /** 两个起播入口共用同一集序，季末由播放器按需获取下一季。 */
+  private seasonPlaybackQueue(parent: MpMediaServerDetail): HarmonyQueueItem[] {
+    const queue = this.seasonEpisodes.map((item: MpMediaServerEpisode): HarmonyQueueItem => ({
+      itemId: item.itemId,
+      title: parent.title + ' · ' + item.title,
+      subtitle: item.title,
+      server: item.server || parent.server,
+      artworkUrl: item.thumbUrl || item.posterUrl || parent.backdropUrl,
+      resumePositionMs: item.resumePositionMs,
+      durationMs: item.durationMs
+    }));
+    markSeasonTail(queue, parent.itemId, this.selectedSeason?.seasonNumber ?? 0, this.seasons);
+    return queue;
+  }
+
+  /** 进入智慧屏详情后读取媒体和季信息。 */
   aboutToAppear(): void {
     this.loadDetail().catch(() => {});
   }
 
+  /** 加载作品和首季，未配置外部服务器时仍可浏览本地媒体库。 */
   private async loadDetail(): Promise<void> {
     this.loading = true;
     const repo = MoviePilotRepository.shared();
@@ -69,7 +87,8 @@ export struct TvMediaDetailView {
           }
         }
         if (isBoxSet) {
-          this.boxsetItems = await repo.browseMediaServerLibrary(loaded.server, loaded.itemId, 0, 48);
+          this.boxsetItems = (await repo.fetchMediaServerLibraryPage(
+            loaded.server, '', '', '', 'name', '', 0, 100, loaded.itemId)).items;
         }
         this.similarItems = await repo.fetchMediaServerSimilar(loaded);
       }
@@ -80,16 +99,20 @@ export struct TvMediaDetailView {
     this.loading = false;
   }
 
+  /** 单季的选中状态和系统返回键共享，过期请求不覆盖下一季。 */
   private async openSeason(season: MpMediaServerEpisode): Promise<void> {
     if (!this.detail) { return; }
     this.selectedSeason = season;
     this.loadingEpisodes = true;
-    this.seasonEpisodes = await MoviePilotRepository.shared().fetchMediaServerSeasonEpisodes(
+    this.seasonEpisodes = [];
+    const episodes = await MoviePilotRepository.shared().fetchMediaServerSeasonEpisodes(
       this.detail.itemId,
       this.detail.server,
       season.itemId,
       season.seasonNumber
-    );
+    ).catch((): MpMediaServerEpisode[] => []);
+    if (this.selectedSeason?.itemId !== season.itemId) { return; }
+    this.seasonEpisodes = episodes;
     this.loadingEpisodes = false;
   }
 
@@ -133,7 +156,7 @@ export struct TvMediaDetailView {
       // 第二层：单季分集页
       Column({ space: 16 }) {
         Row({ space: 14 }) {
-          TvPillButton({ label: '‹ 返回剧集', primary: true, onTap: () => { this.selectedSeason = null; } })
+          TvPillButton({ label: '‹ 返回剧集', onTap: () => { this.selectedSeason = null; } })
           Column({ space: 2 }) {
             Text(`${this.detail.title}  ›  ${this.selectedSeason.title || `第 ${this.selectedSeason.seasonNumber || 1} 季`}`)
               .fontSize(22).fontWeight(FontWeight.Bold).fontColor('#FFFFFF').maxLines(1)
@@ -155,14 +178,7 @@ export struct TvMediaDetailView {
                   ep.server || parent.server,
                   `${parent.title} · ${ep.title}`,
                   ep.thumbUrl || ep.posterUrl || parent.backdropUrl,
-                  this.seasonEpisodes.map((item: MpMediaServerEpisode): HarmonyQueueItem => ({
-                    itemId: item.itemId,
-                    title: `${parent.title} · ${item.title}`,
-                    subtitle: item.title,
-                    server: item.server || parent.server,
-                    artworkUrl: item.thumbUrl || item.posterUrl || parent.backdropUrl,
-                    resumePositionMs: item.resumePositionMs
-                  })),
+                  this.seasonPlaybackQueue(parent),
                   0
                 );
               }
@@ -190,14 +206,7 @@ export struct TvMediaDetailView {
                       ep.server || parent.server,
                       `${parent.title} · ${ep.title}`,
                       ep.thumbUrl || ep.backdropUrl || parent.backdropUrl,
-                      this.seasonEpisodes.map((item: MpMediaServerEpisode): HarmonyQueueItem => ({
-                        itemId: item.itemId,
-                        title: `${parent.title} · ${item.title}`,
-                        subtitle: item.title,
-                        server: item.server || parent.server,
-                        artworkUrl: item.thumbUrl || item.posterUrl || parent.backdropUrl,
-                        resumePositionMs: item.resumePositionMs
-                      })),
+                      this.seasonPlaybackQueue(parent),
                       this.seasonEpisodes.findIndex((item: MpMediaServerEpisode) => item.itemId === ep.itemId)
                     );
                   }
@@ -222,7 +231,7 @@ export struct TvMediaDetailView {
         Column({ space: 22 }) {
           // 顶栏：左莹白返回按钮，右 ● Emby 服务器状态胶囊
           Row({ space: 12 }) {
-            TvPillButton({ label: '‹ 返回', primary: true, onTap: () => { this.onBack(); } })
+            TvPillButton({ label: '‹ 返回', onTap: () => { this.onBack(); } })
             if (this.statusTip.length > 0) {
               TvMetaChip({ text: this.statusTip, highlight: true })
             }
@@ -385,14 +394,18 @@ export struct TvMediaDetailView {
                         })
                           .width(72).height(72).borderRadius(36).clip(true)
                       } else {
-                        Image($r('app.media.brandmark'))
-                          .width(72).height(72).borderRadius(36).objectFit(ImageFit.Cover)
+                        Text(p.name.substring(0, 1)).fontSize(24).fontColor(TvColors.TEXT_PRIMARY)
+                          .width(72).height(72).borderRadius(36).backgroundColor(TvColors.DEEP_SURFACE).textAlign(TextAlign.Center)
                       }
                       Text(p.name).fontSize(12).fontColor(TvColors.TEXT_PRIMARY).maxLines(1)
                       if (p.role.length > 0) {
                         Text(p.role).fontSize(10.5).fontColor(TvColors.TEXT_MUTED).maxLines(1)
                       }
-                    }.width(92).alignItems(HorizontalAlign.Center)
+                    }.width(98).alignItems(HorizontalAlign.Center)
+                    .border({ width: 2, color: this.focusedPerson === p.name ? '#FFFFFF' : Color.Transparent })
+                    .borderRadius(12).focusable(true)
+                    .onFocus(() => { this.focusedPerson = p.name; })
+                    .onBlur(() => { this.focusedPerson = ''; })
                   }
                 }, (p: MpMediaServerPerson) => `${p.id}_${p.name}`)
               }

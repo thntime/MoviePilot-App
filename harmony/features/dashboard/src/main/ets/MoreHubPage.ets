@@ -200,7 +200,7 @@ export struct HarmonyMoreHubPage {
                 .fontColor([mpPrimaryText(this.isDark)])
                 .width(22)
               Text(item.title)
-                .fontSize(15.5)
+                .fontSize(16)
                 .fontColor(mpPrimaryText(this.isDark))
                 .maxLines(1)
                 .layoutWeight(1)
@@ -232,6 +232,7 @@ export struct HarmonyMoreHubPage {
     Column() {
       HarmonyPageHeader({
         title: this.t('更多'),
+        contentMaxWidth: HarmonyAdaptiveLayout.HUB_MAX_WIDTH_VP,
         primarySymbol: 'sys.symbol.gearshape',
         primaryAccessibility: this.t('设置'),
         onPrimaryClick: () => this.onSelectRoute('settings')
@@ -259,7 +260,7 @@ export struct HarmonyMoreHubPage {
                               .fontSize(21)
                               .fontColor([mpPrimaryText(this.isDark)])
                             Text(this.t(item.title))
-                              .fontSize(12.5)
+                              .fontSize(12)
                               .fontWeight(FontWeight.Medium)
                               .fontColor(mpPrimaryText(this.isDark))
                               .maxLines(1)

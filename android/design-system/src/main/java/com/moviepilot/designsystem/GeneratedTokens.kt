@@ -12,14 +12,19 @@ data class BackgroundPresetToken(
     val lightStops: List<Color>,
 )
 
-/** 预设主题强调色定义。 */
+/** 预设主题强调色定义（深浅色自适应）。 */
 data class AccentPresetToken(
     val id: String,
     val titleZh: String,
     val titleEn: String,
     val color: Color,
     val hex: String,
-)
+    val lightColor: Color = color,
+    val lightHex: String = hex,
+) {
+    /** 依据当前界面明暗选择强调色。 */
+    fun resolve(isDark: Boolean): Color = if (isDark) color else lightColor
+}
 
 /** 自适应深浅色语义色对。 */
 data class AdaptiveColorToken(
@@ -62,22 +67,22 @@ object GeneratedDesignTokens {
     )
 
     val accentPresets: List<AccentPresetToken> = listOf(
-        AccentPresetToken("violet", "星耀紫", "Starlight Violet", Color(0xFF9E7AF5), "#9E7AF5"),
-        AccentPresetToken("azure", "极光蓝", "Aurora Azure", Color(0xFF47A3FA), "#47A3FA"),
-        AccentPresetToken("emerald", "翡翠绿", "Emerald Green", Color(0xFF3DC78F), "#3DC78F"),
-        AccentPresetToken("rose", "珊瑚粉", "Coral Rose", Color(0xFFEB6B9E), "#EB6B9E"),
-        AccentPresetToken("amber", "琥珀金", "Amber Gold", Color(0xFFF2A33D), "#F2A33D"),
-        AccentPresetToken("custom", "自定义", "Custom", Color(0xFF9E7AF5), "#9E7AF5"),
+        AccentPresetToken("violet", "星耀紫", "Starlight Violet", Color(0xFF9E7AF5), "#9E7AF5", Color(0xFF6D44DC), "#6D44DC"),
+        AccentPresetToken("azure", "极光蓝", "Aurora Azure", Color(0xFF47A3FA), "#47A3FA", Color(0xFF0E62C4), "#0E62C4"),
+        AccentPresetToken("emerald", "翡翠绿", "Emerald Green", Color(0xFF3DC78F), "#3DC78F", Color(0xFF0D754A), "#0D754A"),
+        AccentPresetToken("rose", "珊瑚粉", "Coral Rose", Color(0xFFEB6B9E), "#EB6B9E", Color(0xFFBD2661), "#BD2661"),
+        AccentPresetToken("amber", "琥珀金", "Amber Gold", Color(0xFFF2A33D), "#F2A33D", Color(0xFF9E4E00), "#9E4E00"),
+        AccentPresetToken("custom", "自定义", "Custom", Color(0xFF9E7AF5), "#9E7AF5", Color(0xFF6D44DC), "#6D44DC"),
     )
 
     object Semantic {
-        val success = AdaptiveColorToken(light = Color(0xFF148A47), dark = Color(0xFF75E6A3))
-        val warning = AdaptiveColorToken(light = Color(0xFFBD6B08), dark = Color(0xFFFFCC6B))
-        val danger = AdaptiveColorToken(light = Color(0xFFCC2933), dark = Color(0xFFFF8A94))
-        val info = AdaptiveColorToken(light = Color(0xFF1A70D6), dark = Color(0xFF75C7FF))
+        val success = AdaptiveColorToken(light = Color(0xFF0E733B), dark = Color(0xFF75E6A3))
+        val warning = AdaptiveColorToken(light = Color(0xFF9A5200), dark = Color(0xFFFFCC6B))
+        val danger = AdaptiveColorToken(light = Color(0xFFC4202B), dark = Color(0xFFFF8A94))
+        val info = AdaptiveColorToken(light = Color(0xFF1560BD), dark = Color(0xFF75C7FF))
         val brand = AdaptiveColorToken(light = Color(0xFF6638C7), dark = Color(0xFFD6BDFF))
-        val pink = AdaptiveColorToken(light = Color(0xFFC22E75), dark = Color(0xFFF58FBD))
-        val cyan = AdaptiveColorToken(light = Color(0xFF0D809E), dark = Color(0xFF75D6E6))
+        val pink = AdaptiveColorToken(light = Color(0xFFBA266D), dark = Color(0xFFF58FBD))
+        val cyan = AdaptiveColorToken(light = Color(0xFF0A6C86), dark = Color(0xFF75D6E6))
         val chipFill = AdaptiveColorToken(light = Color(0x0E000000), dark = Color(0x17FFFFFF))
         val chipBorder = AdaptiveColorToken(light = Color(0x1C000000), dark = Color(0x26FFFFFF))
         val chipText = AdaptiveColorToken(light = Color(0xE0242424), dark = Color(0xDBFFFFFF))
@@ -93,10 +98,81 @@ object GeneratedDesignTokens {
         val roseGlow = AdaptiveColorToken(light = Color(0x1AB36396), dark = Color(0x1AB36396))
     }
 
+    /** 跨端统一字号阶梯（sp）。 */
+    object Typography {
+        const val DISPLAY_SP: Float = 32f
+        const val DISPLAY_LINE_HEIGHT_SP: Float = 38f
+        const val PAGETITLE_SP: Float = 26f
+        const val PAGETITLE_LINE_HEIGHT_SP: Float = 32f
+        const val PAGETITLE_COMPACT_SP: Float = 20f
+        const val METRICTITLE_SP: Float = 22f
+        const val METRICTITLE_LINE_HEIGHT_SP: Float = 28f
+        const val SUBPAGETITLE_SP: Float = 20f
+        const val SUBPAGETITLE_LINE_HEIGHT_SP: Float = 26f
+        const val SUBPAGETITLE_COMPACT_SP: Float = 18f
+        const val SHEETTITLE_SP: Float = 18f
+        const val SHEETTITLE_LINE_HEIGHT_SP: Float = 24f
+        const val SECTIONTITLE_SP: Float = 16f
+        const val SECTIONTITLE_LINE_HEIGHT_SP: Float = 22f
+        const val CARDTITLE_SP: Float = 15f
+        const val CARDTITLE_LINE_HEIGHT_SP: Float = 20f
+        const val BODY_SP: Float = 14f
+        const val BODY_LINE_HEIGHT_SP: Float = 20f
+        const val SUBHEAD_SP: Float = 13f
+        const val SUBHEAD_LINE_HEIGHT_SP: Float = 18f
+        const val CAPTION_SP: Float = 12f
+        const val CAPTION_LINE_HEIGHT_SP: Float = 16f
+        const val BADGE_SP: Float = 11f
+        const val BADGE_LINE_HEIGHT_SP: Float = 14f
+        const val MICRO_SP: Float = 10f
+        const val MICRO_LINE_HEIGHT_SP: Float = 13f
+    }
+
+    /** 跨端统一核心控件尺寸与内边距（dp/sp）。 */
+    object Controls {
+        const val BADGE_FONT_SP: Float = 11f
+        const val BADGE_LINE_HEIGHT_SP: Float = 14f
+        const val BADGE_PAD_H_DP: Float = 7f
+        const val BADGE_PAD_V_DP: Float = 2.5f
+        const val BADGE_RADIUS_DP: Float = 8f
+        const val BADGE_ICON_DP: Float = 13f
+        const val FILTER_CHIP_FONT_SP: Float = 12f
+        const val FILTER_CHIP_LINE_HEIGHT_SP: Float = 16f
+        const val FILTER_CHIP_MIN_HEIGHT_DP: Float = 32f
+        const val FILTER_CHIP_PAD_H_DP: Float = 11f
+        const val FILTER_CHIP_PAD_V_DP: Float = 5f
+        const val FILTER_CHIP_RADIUS_DP: Float = 16f
+        const val FILTER_CHIP_ICON_DP: Float = 14f
+        const val PILL_TAB_FONT_SP: Float = 13f
+        const val PILL_TAB_MIN_HEIGHT_DP: Float = 38f
+        const val PILL_TAB_COMPACT_HEIGHT_DP: Float = 34f
+        const val PILL_TAB_PAD_H_DP: Float = 14f
+        const val PILL_TAB_PAD_V_DP: Float = 7f
+        const val SEGMENTED_FONT_SP: Float = 13f
+        const val SEARCH_INPUT_FONT_SP: Float = 14f
+        const val SEARCH_ACTION_FONT_SP: Float = 13f
+        const val SEARCH_SCOPE_FONT_SP: Float = 12f
+        const val SEARCH_ACTION_HEIGHT_DP: Float = 32f
+        const val SEARCH_ICON_DP: Float = 16f
+        const val NAV_LABEL_FONT_SP: Float = 11f
+        const val NAV_COMPACT_LABEL_FONT_SP: Float = 10f
+        const val HEADER_BTN_SIZE_DP: Float = 40f
+        const val HEADER_BTN_COMPACT_SIZE_DP: Float = 36f
+        const val HEADER_ICON_SIZE_DP: Float = 20f
+        const val HEADER_ICON_COMPACT_SIZE_DP: Float = 18f
+        const val FORM_SECTION_TITLE_SP: Float = 13f
+        const val FORM_LABEL_SP: Float = 15f
+        const val FORM_VALUE_SP: Float = 14f
+        const val FORM_SUBTITLE_SP: Float = 12f
+        const val FORM_FOOTER_SP: Float = 12f
+    }
+
     val materialIcons: Map<String, String> = mapOf(
         "tab_discover" to "AutoAwesome",
+        "tab_subscribe" to "Bookmark",
         "tab_explore" to "Explore",
         "tab_dashboard" to "AccountCircle",
+        "tab_more" to "GridView",
         "tab_settings" to "Settings",
         "action_search" to "Search",
         "action_add" to "Add",

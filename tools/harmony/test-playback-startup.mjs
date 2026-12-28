@@ -29,17 +29,23 @@ const compiled = ts.transpileModule(`class PlayerHarness { ${source.slice(start,
 assert.equal(compiled.diagnostics?.length ?? 0, 0)
 
 /** 仅替换IJK、持久化和界面边界，实际执行起播方法与回调。 */
-async function harness({ resumeMs = 120000, seekFails = false } = {}) {
+async function harness({ resumeMs = 120000, seekFails = false, cachedMs = 0, serverType = '' } = {}) {
   const events = new Map()
   const calls = []
   const player = {
     /** IJK 准备时禁止自动出声，等续播位置确认后再播放。 */
     load(config, callbacks) {
       assert.equal(config.autoPlay, false)
+      events.set('error', () => callbacks.onError(1, -1))
+      events.set('mode', () => config.forceSoftwareDecode)
       events.set('stateChange', () => callbacks.onPrepared(600000))
       events.set('seekDone', callbacks.onSeekComplete)
       events.set('timeUpdate', pos => callbacks.onProgress(pos, 600000, false))
     },
+    /** 失败后关闭音频，不得在后台继续播放。 */
+    pause() {},
+    /** 模拟首帧前失败。 */
+    hasRenderedVideo() { return false },
     /** 模拟 IJK 接收或拒绝定位。 */
     seekTo(position) { calls.push(['seek', position]); return !seekFails },
     /** 记录真实起播顺序。 */
@@ -55,7 +61,7 @@ async function harness({ resumeMs = 120000, seekFails = false } = {}) {
       /** 不访问真实媒体。 */
       async open(req) { return req.url }
     },
-    PlaybackPreferencesStore: { getLocalResumeMs: () => 0, getBufferProfile: () => 'standard', getDecodeMode: () => 'hw_auto' },
+    PlaybackPreferencesStore: { getLocalResumeMs: () => cachedMs, getBufferProfile: () => 'standard', getDecodeMode: () => 'hw_auto' },
     HARMONY_SPEED_VALUES: [1],
     buildPlaybackResumeKey: () => 'synthetic-episode',
     closeLocalPlaybackFd() {},
@@ -77,7 +83,7 @@ async function harness({ resumeMs = 120000, seekFails = false } = {}) {
     speedIndex: 0,
   })
   await host.initVideoPlayer({ url: 'https://synthetic.test/episode', title: '合成剧集',
-    subtitle: '', resumePositionMs: resumeMs, subtitles: [] })
+    subtitle: '', serverType, resumePositionMs: resumeMs, subtitles: [] })
   return { host, calls, emit: (type, value) => events.get(type)(value) }
 }
 
@@ -135,4 +141,25 @@ test('直连失败退到代理时保留弹幕开关、剧集身份、分段位�
   assert.equal(result.url, request.proxyFallbackUrl)
   assert.equal(result.headers, request.proxyFallbackHeaders)
   for (const [key, value] of Object.entries(identity)) assert.equal(result[key], value, key)
+})
+
+
+test('电视和手机共用的 IJK 首帧前报错只重试一次，软解仍从断点开始', async () => {
+  const { host, calls, emit } = await harness()
+  assert.equal(emit('mode'), false)
+  emit('error')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(emit('mode'), true)
+  emit('stateChange')
+  assert.deepEqual(calls, [['seek', 120000]])
+  emit('error')
+  assert.equal(host.videoLoadFailed, true)
+})
+
+test('跨设备播完或清零后自有库从头播放，外部服务器仍可回退设备进度', async () => {
+  for (const serverType of ['local', 'other']) {
+    const { calls, emit } = await harness({ resumeMs: 0, cachedMs: 78000, serverType })
+    emit('stateChange', 'prepared')
+    assert.deepEqual(calls, serverType === 'local' ? [['play']] : [['seek', 78000]])
+  }
 })

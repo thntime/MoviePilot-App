@@ -83,6 +83,7 @@ import com.moviepilot.designsystem.NativeGlassSheet
 import com.moviepilot.designsystem.NativePosterGridSkeleton
 import com.moviepilot.designsystem.SkeletonCardStyle
 import com.moviepilot.media.MediaPlaybackRequest
+import com.moviepilot.media.resumeFromManifest
 import com.moviepilot.media.QueueTrackSpec
 import com.moviepilot.media.SubtitleTrackItem
 import com.moviepilot.rustbridge.MediaCardItem
@@ -297,7 +298,7 @@ fun MusicAlbumDetailScreen(
                     Text(
                         text = resolvedTitle,
                         color = colors.textPrimary,
-                        fontSize = if (compactHeight) 20.sp else 23.sp,
+                        fontSize = if (compactHeight) 20.sp else 22.sp,
                         fontWeight = FontWeight.ExtraBold,
                         textAlign = TextAlign.Center,
                     )
@@ -334,7 +335,7 @@ fun MusicAlbumDetailScreen(
                             Text(
                                 text = resolvedArtist,
                                 color = colors.textSecondary,
-                                fontSize = 14.5.sp,
+                                fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
                             )
                         }
@@ -446,7 +447,7 @@ fun MusicAlbumDetailScreen(
                             Text(
                                 text = if (isSubscribed) "已订阅专辑" else "订阅专辑",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 14.5.sp,
+                                fontSize = 15.sp,
                             )
                         }
                     }
@@ -470,7 +471,7 @@ fun MusicAlbumDetailScreen(
                     CinematicPanel(padding = 16.dp, showsShadow = false) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("专辑简介", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            Text(resolvedOverview, color = colors.textSecondary, fontSize = 13.5.sp, lineHeight = 21.sp)
+                            Text(resolvedOverview, color = colors.textSecondary, fontSize = 14.sp, lineHeight = 20.sp)
                         }
                     }
                 }
@@ -480,7 +481,7 @@ fun MusicAlbumDetailScreen(
             if (isLoading && detail == null) {
                 item(key = "album_tracks_skeleton") {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("曲目列表", color = colors.textPrimary, fontSize = 16.5.sp, fontWeight = FontWeight.Bold)
+                        Text("曲目列表", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         NativeCardListSkeleton(
                             style = SkeletonCardStyle.IconRow,
                             count = 6,
@@ -496,7 +497,7 @@ fun MusicAlbumDetailScreen(
                             Text(
                                 text = if (hasMultipleDiscs) "曲目列表 · Disc $discNum" else "曲目列表 (${tracks.size})",
                                 color = colors.textPrimary,
-                                fontSize = 16.5.sp,
+                                fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold,
                             )
                             CinematicPanel(padding = 0.dp, showsShadow = false) {
@@ -525,7 +526,7 @@ fun MusicAlbumDetailScreen(
                                                 Text(
                                                     text = tr.title,
                                                     color = colors.textPrimary,
-                                                    fontSize = 14.5.sp,
+                                                    fontSize = 15.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
@@ -755,7 +756,7 @@ fun MusicArtistDetailScreen(
                         CinematicPanel(padding = 16.dp, showsShadow = false) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("艺人简介", color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                                Text(detail?.overview.orEmpty(), color = colors.textSecondary, fontSize = 13.5.sp, lineHeight = 21.sp)
+                                Text(detail?.overview.orEmpty(), color = colors.textSecondary, fontSize = 14.sp, lineHeight = 20.sp)
                             }
                         }
                     }
@@ -766,7 +767,7 @@ fun MusicArtistDetailScreen(
                         Text(
                             text = "专辑作品 (${albums.size})",
                             color = colors.textPrimary,
-                            fontSize = 17.sp,
+                            fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(top = 4.dp),
                         )
@@ -805,7 +806,7 @@ fun MusicArtistDetailScreen(
                                 Text(
                                     text = album.title,
                                     color = colors.textPrimary,
-                                    fontSize = 13.5.sp,
+                                    fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -919,7 +920,7 @@ fun QuickSeriesEpisodePickerSheet(
                     mediaSourceId = manifest.mediaSourceId.orEmpty(),
                     playSessionId = manifest.playSessionId,
                     progressSyncMode = manifest.progressSyncMode,
-                    resumePositionMs = manifest.resumePositionMs.takeIf { it > 0L } ?: ep.resumePositionMs,
+                    resumePositionMs = manifest.resumeFromManifest(ep.resumePositionMs, epServer),
                     chapters = manifest.chapters,
                     subtitles = manifest.subtitles.map {
                         SubtitleTrackItem(it.subtitleId, it.title, it.language, it.url)
@@ -969,7 +970,7 @@ fun QuickSeriesEpisodePickerSheet(
                     Text(
                         text = listOfNotNull(serverName.ifBlank { null }, "选择分季与剧集直放").joinToString(" · "),
                         color = colors.textSecondary,
-                        fontSize = 12.5.sp,
+                        fontSize = 12.sp,
                     )
                 }
                 NativeAdaptivePill(
@@ -1001,7 +1002,7 @@ fun QuickSeriesEpisodePickerSheet(
                 }
             }
 
-            errorMsg?.let { Text(it, color = colors.warning, fontSize = 12.5.sp) }
+            errorMsg?.let { Text(it, color = colors.warning, fontSize = 12.sp) }
 
             if (isLoading) {
                 NativeCardListSkeleton(
@@ -1011,7 +1012,7 @@ fun QuickSeriesEpisodePickerSheet(
                     scrollable = false,
                 )
             } else if (episodes.isEmpty()) {
-                Text("未查询到该剧集可播放分集，请进入详情页查看。", color = colors.textSecondary, fontSize = 13.5.sp)
+                Text("未查询到该剧集可播放分集，请进入详情页查看。", color = colors.textSecondary, fontSize = 14.sp)
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
@@ -1033,7 +1034,7 @@ fun QuickSeriesEpisodePickerSheet(
                             Text(
                                 text = "E%02d".format(epNum),
                                 color = if (recommended) colors.accent else colors.textMuted,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                             )
                             Column(modifier = Modifier.weight(1f)) {
@@ -1046,7 +1047,7 @@ fun QuickSeriesEpisodePickerSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 if (ep.resumePositionMs > 30_000L && !ep.played) {
-                                    Text("继续观看", color = colors.accent, fontSize = 11.5.sp)
+                                    Text("继续观看", color = colors.accent, fontSize = 12.sp)
                                 }
                             }
                             if (ep.played) {

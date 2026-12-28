@@ -51,7 +51,8 @@ struct TVFlexibleString: Decodable, Sendable, Hashable {
     } else if let intVal = try? container.decode(Int64.self) {
       value = String(intVal)
     } else if let doubleVal = try? container.decode(Double.self) {
-      value = doubleVal.truncatingRemainder(dividingBy: 1) == 0
+      value =
+        doubleVal.truncatingRemainder(dividingBy: 1) == 0
         ? String(Int64(doubleVal))
         : String(doubleVal)
     } else {
@@ -172,7 +173,8 @@ struct TVMediaServerHomeItemDTO: Decodable, Sendable {
   }
 
   func toCard(fallbackServer: String?) -> TVMediaCard {
-    let resolvedID = (itemID?.value.isEmpty == false ? itemID?.value : idScalar?.value) ?? UUID().uuidString
+    let resolvedID =
+      (itemID?.value.isEmpty == false ? itemID?.value : idScalar?.value) ?? UUID().uuidString
     let resolvedServer = (server?.isEmpty == false) ? server : fallbackServer
     return TVMediaCard(
       id: "ms:\(resolvedServer ?? ""):\(resolvedID)",
@@ -214,6 +216,7 @@ struct TVMediaServerBrowsePayloadDTO: Decodable, Sendable {
 
 // MARK: - 发现 / TMDB / 订阅 DTO
 
+/// 发现和搜索共享的媒体标识，优先使用后端指定的原生来源。
 struct TVDiscoverMediaDTO: Decodable, Sendable {
   let type: String?
   let title: String?
@@ -222,6 +225,7 @@ struct TVDiscoverMediaDTO: Decodable, Sendable {
   let tmdbID: TVFlexibleString?
   let doubanID: TVFlexibleString?
   let mediaID: TVFlexibleString?
+  let mediaSource: String?
   let source: String?
   let voteAverage: Double?
   let overview: String?
@@ -233,18 +237,26 @@ struct TVDiscoverMediaDTO: Decodable, Sendable {
     case enTitle = "en_title"
     case tmdbID = "tmdb_id"
     case doubanID = "douban_id"
-    case mediaID = "mediaid_prefix"
+    case mediaID = "media_id"
+    case mediaSource = "media_source"
     case voteAverage = "vote_average"
     case posterPath = "poster_path"
     case backdropPath = "backdrop_path"
   }
 
+  /// 旧接口未返回原生标识时再尝试 TMDB 或豆瓣字段。
   func toCard() -> TVMediaCard? {
     let rawTMDB = tmdbID?.value ?? ""
     let rawDouban = doubanID?.value ?? ""
-    let resolvedSource =
-      !rawTMDB.isEmpty ? "themoviedb" : (!rawDouban.isEmpty ? "douban" : (source ?? "themoviedb"))
-    let resolvedID = !rawTMDB.isEmpty ? rawTMDB : rawDouban
+    let resolvedSource: String
+    let resolvedID: String
+    if let origin = mediaSource ?? source, !origin.isEmpty, let id = mediaID?.value, !id.isEmpty {
+      resolvedSource = origin
+      resolvedID = id
+    } else {
+      resolvedSource = rawTMDB.isEmpty ? "douban" : "themoviedb"
+      resolvedID = rawTMDB.isEmpty ? rawDouban : rawTMDB
+    }
     guard !resolvedID.isEmpty else { return nil }
     let mType = (type?.isEmpty == false) ? type! : "电影"
     return TVMediaCard(
@@ -352,7 +364,8 @@ struct TVSubscribeItem: Decodable, Identifiable, Hashable, Sendable {
   }
 
   var targetMediaCard: TVMediaCard? {
-    let mSource = mediaSource ?? (tmdbID != nil ? "themoviedb" : (doubanID != nil ? "douban" : "themoviedb"))
+    let mSource =
+      mediaSource ?? (tmdbID != nil ? "themoviedb" : (doubanID != nil ? "douban" : "themoviedb"))
     let mID =
       mediaID?.value.isEmpty == false
       ? mediaID!.value
@@ -528,9 +541,12 @@ struct TVPlaybackChapter: Codable, Hashable, Sendable {
   let startMs: Int
   let title: String?
   let imageUrl: String?
+  /// V3 的拖动采样标记，兼容旧版省略或返回空值。
+  var previewOnly: Bool?
 
   enum CodingKeys: String, CodingKey {
     case title
+    case previewOnly = "preview_only"
     case startMs = "start_ms"
     case imageUrl = "image_url"
   }
@@ -559,17 +575,20 @@ private struct TVPlaybackRouteDTO: Decodable, Sendable {
     let fields = try decoder.container(keyedBy: CodingKeys.self)
     kind = try fields.decode(PlaybackRouteKind.self, forKey: .kind)
     url = try fields.decode(String.self, forKey: .url)
-    probeURL = try fields.decodeIfPresent(String.self, forKey: .probeURL)
+    probeURL =
+      try fields.decodeIfPresent(String.self, forKey: .probeURL)
       ?? fields.decodeIfPresent(String.self, forKey: .oldProbeURL)
     headers = try fields.decodeIfPresent([String: String].self, forKey: .headers)
     priority = try fields.decodeIfPresent(Int.self, forKey: .priority)
-    requiresSameOriginAuth = try fields.decodeIfPresent(Bool.self, forKey: .requiresSameOriginAuth)
+    requiresSameOriginAuth =
+      try fields.decodeIfPresent(Bool.self, forKey: .requiresSameOriginAuth)
       ?? fields.decodeIfPresent(Bool.self, forKey: .oldRequiresSameOriginAuth)
   }
 
   /// 为 TV 的视频和音乐播放器生成统一候选对象。
   var candidate: PlaybackRouteCandidate {
-    PlaybackRouteCandidate(kind: kind, url: url, probeUrl: probeURL, headers: headers ?? [:],
+    PlaybackRouteCandidate(
+      kind: kind, url: url, probeUrl: probeURL, headers: headers ?? [:],
       priority: priority ?? 100, requiresSameOriginAuth: requiresSameOriginAuth ?? false)
   }
 }
@@ -608,6 +627,31 @@ struct TVStreamInfoDTO: Decodable, Sendable {
   let year: Int?
   let tmdbID: String?
   let fileName: String?
+
+  /// 只把真实章节交给遥控器、章节栏和片头片尾识别，空列表允许播放器接管。
+  var navigationChapters: [TVPlaybackChapter] {
+    (chapters ?? []).filter {
+      $0.startMs >= 0
+        && !PlaybackChapterPolicy.isPreview(
+          serverType: serverType, startMs: $0.startMs, title: $0.title, previewOnly: $0.previewOnly)
+    }.sorted { $0.startMs < $1.startMs }
+  }
+
+  /// 本地取帧失败时，只向已登录实例的章节图接口请求当前拖动位置的预览。
+  func previewImageURL(at positionMs: Int, address: ServerAddress) -> URL? {
+    guard serverType == "local",
+      let point = chapters?.filter({ $0.startMs >= 0 && $0.startMs <= positionMs })
+        .max(by: { $0.startMs < $1.startMs }),
+      let raw = point.imageUrl,
+      let candidate = URL(string: raw, relativeTo: address.url)?.absoluteURL,
+      candidate.user == nil, candidate.password == nil, candidate.fragment == nil
+    else { return nil }
+    let url = address.rebasingInstanceAPIURL(candidate)
+    guard address.contains(url),
+      url.path == address.url.appendingPathComponent("api/v1/mediaserver/chapter-image").path
+    else { return nil }
+    return url
+  }
 
   enum CodingKeys: String, CodingKey {
     case server, title, chapters, subtitles, year
@@ -673,14 +717,17 @@ struct TVSubtitleOptionDTO: Decodable, Identifiable, Sendable {
   init(from decoder: Decoder) throws {
     let values = try decoder.container(keyedBy: CodingKeys.self)
     url = try values.decodeIfPresent(String.self, forKey: .url)
-    id = try values.decodeIfPresent(String.self, forKey: .subtitleID)
+    id =
+      try values.decodeIfPresent(String.self, forKey: .subtitleID)
       ?? values.decodeIfPresent(String.self, forKey: .id) ?? url ?? ""
-    label = try values.decodeIfPresent(String.self, forKey: .title)
+    label =
+      try values.decodeIfPresent(String.self, forKey: .title)
       ?? values.decodeIfPresent(String.self, forKey: .label)
     language = try values.decodeIfPresent(String.self, forKey: .language)
   }
 }
 
+/// 保存本次播放请求及跨集的画质选择。
 struct TVPlaybackRequest: Identifiable, Sendable {
   let id = UUID()
   let itemID: String
@@ -691,8 +738,10 @@ struct TVPlaybackRequest: Identifiable, Sendable {
   let queue: [TVPlaybackQueueItem]
   let currentIndex: Int
   let startPositionMs: Int
+  var edition: PlaybackEdition? = nil
 }
 
+/// 续播时间属于单个条目，换集时不能沿用上一集的断点。
 struct TVPlaybackQueueItem: Identifiable, Hashable, Sendable {
   let id: String
   let itemID: String
@@ -700,6 +749,7 @@ struct TVPlaybackQueueItem: Identifiable, Hashable, Sendable {
   let title: String
   let subtitle: String?
   let artworkURL: String?
+  var startPositionMs: Int = 0
 }
 
 // MARK: - Top Shelf 共享快照模型

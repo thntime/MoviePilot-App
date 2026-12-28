@@ -18,6 +18,34 @@ import org.junit.Test
 
 /** 验证嵌套 STRM 保留真实文件类型，探测只取必要的区间。 */
 class RemoteBlurayTest {
+    /** 真实菜单背景独立于正片，不承接进度、字幕和分集队列。 */
+    @Test
+    fun menuBackgroundDoesNotReportOrAdvanceMovie() {
+        val movie = MediaPlaybackRequest(url = "http://127.0.0.1/disc", title = "合成盘",
+            server = "MoviePilot Local", itemId = "movie", mediaSourceId = "cut", playSessionId = "session",
+            isBlurayDisc = true, blurayMainFeature = true, resumePositionMs = 7000L)
+        val menu = movie.copy(queue = listOf(movie)).asMenuBackground()
+        assertTrue(menu.blurayMenuMode)
+        assertTrue(menu.isSupplementalDiscTitle)
+        assertFalse(menu.canAdvanceEpisodes)
+        assertTrue(menu.itemId.isEmpty())
+        assertTrue(menu.queue.isEmpty())
+        assertNull(menu.playSessionId)
+        assertEquals(0L, menu.initialPositionMsOverride)
+    }
+
+    /** 总时限已过的菜单初始化不应再启动网络请求。 */
+    @Test
+    fun expiredMenuReaderSkipsNetwork() {
+        MockWebServer().use { site ->
+            val reader = HttpIsoReader(OkHttpClient(), site.url("/disc.iso").toString())
+            reader.openingDeadlineNs = System.nanoTime() - 1
+            assertFalse(reader.probe())
+            assertEquals(0, site.requestCount)
+            reader.close()
+        }
+    }
+
     /** 文件名大小写、转义路径和签名参数分别处理。 */
     @Test
     fun discPathExcludesQuery() {
@@ -108,6 +136,84 @@ class RemoteBlurayTest {
                 val request = site.takeRequest()
                 assertEquals("/video/child/part.ts?ticket=x", request.path)
                 assertEquals("disc", request.getHeader("X-Test"))
+            }
+        }
+    }
+
+    /** 本地库转换清单地址没有扩展名，分段必须继续携带同源认证且不能被当作主清单。 */
+    @Test
+    fun localConversionWithoutExtension() {
+        MockWebServer().use { site ->
+            val path = "/stream?itemid=film&media_source_id=one_720"
+            val url = site.url(path).toString()
+            site.enqueue(MockResponse().setBody("#EXTM3U\n#EXTINF:6.0,\n$path&segment=0.ts\n"))
+            site.enqueue(MockResponse().setBody("payload"))
+            val client = PlaybackHttpDataSource.createOkHttpClient(url, mapOf("Authorization" to "test"), false)
+            LoopbackAuthProxy(client, url, mainPlaylist = true).use { proxy ->
+                assertTrue(proxy.streamUrl.endsWith(".m3u8"))
+                val segment = URL(proxy.streamUrl).readText().trim().substringAfterLast('\n')
+                assertTrue(segment.endsWith(".ts"))
+                assertEquals("payload", URL(segment).readText())
+                assertEquals("test", site.takeRequest().getHeader("Authorization"))
+                val part = site.takeRequest()
+                assertEquals("$path&segment=0.ts", part.path)
+                assertEquals("test", part.getHeader("Authorization"))
+            }
+        }
+    }
+
+    /** 本地自适应码率的两层无后缀清单必须完整改写；只有具体分片转发 Range。 */
+    @Test fun localAdaptivePlaylistsAndSegments() {
+        MockWebServer().use { site ->
+            val id = "abcdef0123456789".repeat(2)
+            val path = "/proxy/api/v1/mediaserver/stream?itemid=film&server=MoviePilot+Local&media_source_id=" + id + "_auto"
+            val relative = "stream?" + path.substringAfter('?')
+            val url = site.url(path).toString()
+            val master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n$relative&quality=720.m3u8\n" +
+                "#EXT-X-STREAM-INF:BANDWIDTH=500\n$relative&quality=480.m3u8\n"
+            site.enqueue(MockResponse().setBody(master))
+            val client = PlaybackHttpDataSource.createOkHttpClient(url, mapOf("Authorization" to "test"), false)
+            LoopbackAuthProxy(client, url).use { proxy ->
+                assertTrue(proxy.streamUrl.endsWith(".m3u8"))
+                val children = URL(proxy.streamUrl).readText().lines().filter { it.startsWith("http") }
+                assertEquals(2, children.size)
+                assertEquals("test", site.takeRequest().getHeader("Authorization"))
+                listOf("720", "480").forEachIndexed { index, quality ->
+                    val child = children[index]
+                    assertTrue(child.startsWith("http://127.0.0.1:") && child.endsWith(".m3u8"))
+                    assertFalse(child.contains("media_source_id"))
+                    site.enqueue(MockResponse().setBody("#EXTM3U\n#EXTINF:6,\n$relative&quality=$quality.m3u8&segment=0.ts\n"))
+                    val part = URL(child).openConnection().apply { setRequestProperty("Range", "bytes=0-1") }
+                        .getInputStream().bufferedReader().use { it.readText().trim().substringAfterLast('\n') }
+                    assertTrue(part.startsWith("http://127.0.0.1:") && part.endsWith(".ts"))
+                    val manifest = site.takeRequest()
+                    assertEquals("$path&quality=$quality.m3u8", manifest.path)
+                    assertEquals("test", manifest.getHeader("Authorization"))
+                    assertNull(manifest.getHeader("Range"))
+                    site.enqueue(MockResponse().setBody("segment"))
+                    assertEquals("segment", URL(part).openConnection().apply { setRequestProperty("Range", "bytes=0-6") }
+                        .getInputStream().bufferedReader().use { it.readText() })
+                    val request = site.takeRequest()
+                    assertEquals("$path&quality=$quality.m3u8&segment=0.ts", request.path)
+                    assertEquals("test", request.getHeader("Authorization"))
+                    assertEquals("bytes=0-6", request.getHeader("Range"))
+                }
+            }
+        }
+    }
+
+    /** 清单不得将同源凭据或子清单代理转交到另一端口。 */
+    @Test fun refusesForeignAdaptiveChild() {
+        MockWebServer().use { origin ->
+            MockWebServer().use { foreign ->
+                val child = foreign.url("/api/v1/mediaserver/stream?quality=720.m3u8")
+                origin.enqueue(MockResponse().setBody("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000\n$child\n"))
+                val url = origin.url("/api/v1/mediaserver/stream").toString()
+                val client = PlaybackHttpDataSource.createOkHttpClient(url, mapOf("Authorization" to "test"), false)
+                LoopbackAuthProxy(client, url, mainPlaylist = true).use { proxy ->
+                    assertTrue(runCatching { URL(proxy.streamUrl).readText() }.isFailure)
+                    assertEquals(0, foreign.requestCount)
+                }
             }
         }
     }
