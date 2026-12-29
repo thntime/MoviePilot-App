@@ -630,126 +630,197 @@ struct NativeV2RootView: View {
     }
   }
 
-  /// 一屏均衡登录页：留足输入框与组间呼吸空间，通过上下弹性留白让表单落于视觉黄金位，并在键盘弹出或大字号下平滑滚动。
+  /// 极简居中主视觉登录页：上半区以无框通透的 MoviePilot 品牌图标、标题标语与轻盈实例胶囊自然承托视觉重心，下方紧接凭据卡片与操作区。
   private var loginScreen: some View {
     GeometryReader { proxy in
-      ScrollViewReader { scroll in
-        ScrollView(.vertical, showsIndicators: false) {
-          VStack(alignment: .leading, spacing: 0) {
-            Spacer(minLength: 12)
-              .layoutPriority(0)
+      let isCompactHeight = proxy.size.height < 720
+      ZStack(alignment: .top) {
+        loginHeroAmbientBackdrop(compact: isCompactHeight)
 
-            loginHeader
-              .id("native-v2-top")
+        ScrollViewReader { scroll in
+          ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .center, spacing: 0) {
+              loginHeroHeader(compact: isCompactHeight)
+                .id("native-v2-top")
+                .padding(.top, isCompactHeight ? 10 : 28)
 
-            if model.messageKey != nil || model.busy {
-              loginStatusArea
-                .padding(.top, 18)
+              if model.messageKey != nil || model.busy {
+                loginStatusArea
+                  .padding(.top, 18)
+              }
+
+              loginCredentialCard
+                .padding(.top, isCompactHeight ? 20 : 28)
+
+              loginPreferenceStrip
+                .padding(.top, 12)
+
+              loginActionsArea
+                .padding(.top, 16)
+
+              if model.hasActiveCloudflareSession || model.cloudflareChallengeDetected
+                || model.cloudflareAuthenticating
+              {
+                loginCloudflareStrip
+                  .padding(.top, 14)
+              }
+
+              Text(L10n.text("密码仅在本机安全保存，验证码不会保存。"))
+                .font(.caption)
+                .foregroundStyle(.secondary.opacity(0.85))
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, 16)
+                .padding(.horizontal, 4)
+
+              Spacer(minLength: 24)
             }
-
-            loginCredentialCard
-              .padding(.top, 26)
-
-            loginPreferenceStrip
-              .padding(.top, 12)
-
-            loginActionsArea
-              .padding(.top, 18)
-
-            if model.hasActiveCloudflareSession || model.cloudflareChallengeDetected
-              || model.cloudflareAuthenticating
-            {
-              loginCloudflareStrip
-                .padding(.top, 14)
-            }
-
-            Text(L10n.text("密码仅在本机安全保存，验证码不会保存。"))
-              .font(.caption)
-              .foregroundStyle(.secondary.opacity(0.85))
-              .frame(maxWidth: .infinity, alignment: .center)
-              .padding(.top, 16)
-              .padding(.horizontal, 4)
-
-            Spacer(minLength: 28)
+            .frame(maxWidth: 440, alignment: .center)
+            .frame(
+              minHeight: proxy.size.height.isFinite ? max(proxy.size.height - 20, 0) : 0,
+              alignment: .top
+            )
+            .padding(.horizontal, 22)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity)
           }
-          .frame(maxWidth: 440, alignment: .leading)
-          .frame(
-            minHeight: proxy.size.height.isFinite ? max(proxy.size.height - 20, 0) : 0,
-            alignment: .top
-          )
-          .padding(.horizontal, 22)
-          .padding(.top, 8)
-          .padding(.bottom, 12)
-          .frame(maxWidth: .infinity)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .onChange(of: authenticated) { _ in
-          if showingEntryForm { scroll.scrollTo("native-v2-top", anchor: .top) }
-        }
-        .onChange(of: model.form) { _ in
-          if showingEntryForm { scroll.scrollTo("native-v2-top", anchor: .top) }
+          .scrollDismissesKeyboard(.interactively)
+          .onChange(of: authenticated) { _ in
+            if showingEntryForm { scroll.scrollTo("native-v2-top", anchor: .top) }
+          }
+          .onChange(of: model.form) { _ in
+            if showingEntryForm { scroll.scrollTo("native-v2-top", anchor: .top) }
+          }
         }
       }
     }
   }
 
-  /// 紧凑登录页眉：徽标、标题与当前实例地址胶囊层次分明且保留适度呼吸感。
-  private var loginHeader: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 13) {
+  /// 极简顶部柔和氛围光：自然延伸至状态栏后方，衬托品牌图标的通透层次，无任何多余线条或框体。
+  private func loginHeroAmbientBackdrop(compact: Bool) -> some View {
+    let height: CGFloat = compact ? 230 : 300
+    let accent = appearance.accentColor
+    return RadialGradient(
+      stops: [
+        .init(color: accent.opacity(colorScheme == .light ? 0.14 : 0.24), location: 0.0),
+        .init(color: accent.opacity(colorScheme == .light ? 0.05 : 0.08), location: 0.52),
+        .init(color: Color.clear, location: 1.0),
+      ],
+      center: UnitPoint(x: 0.5, y: 0.26),
+      startRadius: 10,
+      endRadius: compact ? 180 : 240
+    )
+    .frame(maxWidth: .infinity)
+    .frame(height: height)
+    .ignoresSafeArea(edges: .top)
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+
+  /// 极简登录页眉：直接呈现无灰底遮罩的明亮 LaunchMark 矢量标志、居中品牌标题、一句标语与轻盈实例胶囊。
+  private func loginHeroHeader(compact: Bool) -> some View {
+    let logoSize: CGFloat = compact ? 70 : 86
+    let accent = appearance.accentColor
+
+    return VStack(spacing: compact ? 12 : 16) {
+      ZStack {
+        Circle()
+          .fill(
+            RadialGradient(
+              colors: [
+                accent.opacity(colorScheme == .light ? 0.22 : 0.34),
+                accent.opacity(colorScheme == .light ? 0.06 : 0.10),
+                Color.clear,
+              ],
+              center: .center,
+              startRadius: 6,
+              endRadius: logoSize * 0.85
+            )
+          )
+          .frame(width: logoSize * 1.7, height: logoSize * 1.7)
+
         Image("LaunchMark")
           .resizable()
           .scaledToFit()
-          .frame(width: 44, height: 44)
-          .accessibilityHidden(true)
+          .frame(width: logoSize, height: logoSize)
+          .brightness(colorScheme == .light ? 0.02 : 0.06)
+          .saturation(1.08)
+          .shadow(
+            color: accent.opacity(colorScheme == .light ? 0.22 : 0.38),
+            radius: 18,
+            x: 0,
+            y: 6
+          )
+      }
+      .frame(width: logoSize, height: logoSize)
+      .accessibilityHidden(true)
 
-        VStack(alignment: .leading, spacing: 2) {
-          Text(L10n.text("登录"))
-            .font(.title.weight(.bold))
-            .tracking(-0.4)
-            .foregroundStyle(.primary)
-            .accessibilityAddTraits(.isHeader)
+      VStack(spacing: 6) {
+        Text("MoviePilot")
+          .font(.system(size: compact ? 26 : 30, weight: .bold))
+          .tracking(-0.5)
+          .foregroundStyle(.primary)
+          .accessibilityAddTraits(.isHeader)
 
-          Text("MoviePilot")
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.secondary)
-        }
+        Text(L10n.text("你的媒体世界，随时连接。"))
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.center)
+          .fixedSize(horizontal: false, vertical: true)
       }
 
       if let addressText = model.selected?.address.url.absoluteString {
-        Button {
-          model.changeServer()
-        } label: {
-          HStack(spacing: 7) {
-            Circle()
-              .fill(NativeTheme.success)
-              .frame(width: 7, height: 7)
-            Text(addressText)
-              .font(.caption.monospaced().weight(.medium))
-              .foregroundStyle(.primary.opacity(0.88))
-              .lineLimit(1)
-              .truncationMode(.middle)
-              .accessibilityIdentifier("native-v2-server")
-            Image(systemName: "arrow.triangle.2.circlepath")
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(.secondary)
-          }
-          .padding(.horizontal, 12)
-          .padding(.vertical, 7)
-          .background {
-            Capsule()
-              .fill(NativeTheme.chipFill)
-              .overlay {
-                Capsule().strokeBorder(NativeTheme.chipBorder, lineWidth: 0.7)
-              }
-          }
-          .padding(.vertical, 2)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
+        loginServerPill(addressText: addressText)
+          .padding(.top, 2)
       }
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity)
+  }
+
+  /// 轻盈单行实例地址胶囊：以状态圆点、等宽完整地址与切换图标直达服务切换，不额外叠加厚重卡片。
+  private func loginServerPill(addressText: String) -> some View {
+    let statusTint: Color =
+      model.cloudflareChallengeDetected
+      ? NativeTheme.warning
+      : (model.busy ? appearance.accentColor : NativeTheme.success)
+
+    return Button {
+      model.changeServer()
+    } label: {
+      HStack(spacing: 8) {
+        if model.busy {
+          ProgressView()
+            .controlSize(.mini)
+            .tint(statusTint)
+        } else {
+          Circle()
+            .fill(statusTint)
+            .frame(width: 7, height: 7)
+        }
+
+        Text(addressText)
+          .font(.footnote.monospaced().weight(.medium))
+          .foregroundStyle(.primary.opacity(0.90))
+          .lineLimit(1)
+          .truncationMode(.middle)
+          .accessibilityIdentifier("native-v2-server")
+
+        Image(systemName: "arrow.triangle.2.circlepath")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(.secondary)
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 8)
+      .background {
+        Capsule()
+          .fill(NativeTheme.chipFill)
+          .overlay {
+            Capsule().strokeBorder(NativeTheme.chipBorder, lineWidth: 0.7)
+          }
+      }
+      .frame(minHeight: 44)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
   }
 
   /// 紧凑内联提示与连接进度条，仅在有反馈或请求进行时出现。

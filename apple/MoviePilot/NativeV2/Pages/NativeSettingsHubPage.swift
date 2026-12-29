@@ -3118,6 +3118,7 @@ struct NativeMediaServersManagePage: View {
   @EnvironmentObject private var policyStore: NativeGlobalUserPolicyStore
   let session: NativeSession
 
+  @State private var localSettings = false
   @State private var items: [NativeMediaServerConf] = []
   @State private var isLoading = false
   @State private var hasLoaded = false
@@ -3145,6 +3146,33 @@ struct NativeMediaServersManagePage: View {
               }
             }
           }
+          Button {
+            localSettings = true
+          } label: {
+            CinematicPanel(padding: 0) {
+              HStack(spacing: 13) {
+                NativeBrandIcon(kind: .mediaServer, type: "local", size: 40, cornerRadius: 11)
+                VStack(alignment: .leading, spacing: 4) {
+                  Text(L10n.text("本地媒体库"))
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                  Text("直接浏览和播放已授权的服务器影视目录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                  .font(.footnote.weight(.semibold))
+                  .foregroundStyle(.secondary.opacity(0.55))
+              }
+              .padding(.horizontal, 16)
+              .padding(.vertical, 14)
+              .contentShape(Rectangle())
+            }
+          }
+          .buttonStyle(.plain)
+          .sheet(isPresented: $localSettings) { NativeLocalLibraries(session: session) }
           if isLoading && items.isEmpty {
             NativeCardListSkeletonView(count: 3, style: .groupedIconList)
               .transition(.opacity)
@@ -4882,5 +4910,407 @@ private struct NativeBindingCodeData: Decodable, Sendable {
   private enum CodingKeys: String, CodingKey {
     case code
     case expiresAt = "expires_at"
+  }
+}
+
+/// 目录授权或本地库开关发生变化后，通知已加载的发现页重新核对当前会话。
+extension Notification.Name {
+  static let moviePilotLocalLibrariesDidChange = Notification.Name(
+    "MoviePilot.LocalLibrariesDidChange")
+}
+
+/// 本地库管理的单库载荷，新建目录时使用空编号。
+struct LocalFolderDraft: Codable, Identifiable, Sendable {
+  var id = ""
+  var name = ""
+  var root = ""
+  var storage: String?
+  var users: [Int] = []
+  var mergeGroup = ""
+  var convert = false
+  var allowedRatings: [String: [String]] = [:]
+  var revision: String?
+  var action: String?
+
+  /// 服务器沿用原有目录文件的下划线字段名。
+  private enum CodingKeys: String, CodingKey {
+    case id, name, root, storage, users, convert, revision, action
+    case mergeGroup = "merge_group"
+    case allowedRatings = "allowed_ratings"
+  }
+}
+
+/// 服务器返回的成员和目录快照，仅在管理员打开弹窗时驻留内存。
+struct LocalFolderSnapshot: Decodable, Sendable {
+  let revision: String
+  let members: [String: String]
+  let enabled: Bool?
+  let folders: [LocalFolderDraft]
+  let storages: [String: String]?
+
+  /// 旧服务未返回开关时，只要存在目录就允许刷新。
+  var active: Bool { enabled != false && !folders.isEmpty }
+
+  /// 开关操作只发送目标值和配置版本，不传输目录、路径或成员名单。
+  func switchBody(enabled: Bool) throws -> Data {
+    /// 服务端按修订号校验的一次开关操作。
+    struct Command: Encodable {
+      let action = "set_enabled"
+      let revision: String
+      let enabled: Bool
+    }
+    return try JSONEncoder().encode(Command(revision: revision, enabled: enabled))
+  }
+
+  /// 仅在目录来自远端存储时显示账号，避免把不同实例的相同路径混淆。
+  func folderLabel(_ row: LocalFolderDraft) -> String {
+    guard let key = row.storage, key != "local" else { return row.root }
+    return (storages?[key] ?? "存储不可用") + " · " + row.root
+  }
+}
+
+/// 复用管理会话访问本地媒体库，不在手机上选择或删除服务器文件。
+@MainActor
+private struct NativeLocalLibraries: View {
+  let session: NativeSession
+  @Environment(\.dismiss) private var dismiss
+  @State private var snapshot: LocalFolderSnapshot?
+  @State private var pendingEnabled: Bool?
+  @State private var draft = LocalFolderDraft()
+  @State private var editing = false
+  @State private var busy = false
+  @State private var confirm = false
+  @State private var message: String?
+  @State private var notice: String?
+  @State private var ratings: [String: String] = [:]
+
+  /// 库目录绑定精确实例。切换存储后不沿用上个实例的路径和转码设置。
+  private var storageSelection: Binding<String> {
+    Binding(
+      get: { draft.storage ?? "local" },
+      set: { key in
+        guard key != (draft.storage ?? "local") else { return }
+        draft.storage = key
+        draft.root = ""
+        draft.convert = false
+      })
+  }
+
+  /// 旧版快照没有存储字段，继续按服务器本机路径编辑。
+  private var isLocal: Bool { (draft.storage ?? "local") == "local" }
+
+  /// 移除的实例仍可从媒体库中删除，禁止误存到另一个同类型账号。
+  private var storageAvailable: Bool { isLocal || snapshot?.storages?[draft.storage ?? ""] != nil }
+
+  /// 按成员编号稳定排序，避免编辑过程中输入框错位。
+  private var sortedMemberKeys: [String] {
+    (snapshot?.members.keys ?? [:].keys).sorted { (Int($0) ?? Int.max) < (Int($1) ?? Int.max) }
+  }
+
+  /// 保存前确保存储、名称和目录都已选择。
+  private var canSaveDraft: Bool {
+    !busy && storageAvailable
+      && !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && !draft.root.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        if let message {
+          Section {
+            Label(message, systemImage: "exclamationmark.triangle.fill")
+              .foregroundStyle(.red)
+              .font(.subheadline)
+            Button("重新读取") { Task { await perform(preserveDraft: editing) } }
+          }
+        }
+        if let notice, !editing {
+          Section {
+            Label(notice, systemImage: "checkmark.circle.fill")
+              .foregroundStyle(NativeTheme.success)
+              .font(.subheadline)
+          }
+        }
+        if busy {
+          Section {
+            HStack(spacing: 10) {
+              ProgressView()
+              Text("正在同步配置…")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+        if let snapshot {
+          if editing {
+            Section {
+              TextField("库名称", text: $draft.name)
+              if !isLocal || snapshot.storages?.isEmpty == false {
+                Picker("媒体库存储", selection: storageSelection) {
+                  Text("本地").tag("local")
+                  ForEach((snapshot.storages ?? [:]).keys.sorted(), id: \.self) { key in
+                    Text(snapshot.storages?[key] ?? key).tag(key)
+                  }
+                  if !storageAvailable { Text("存储不可用").tag(draft.storage ?? "") }
+                }
+              }
+              TextField(isLocal ? "服务器绝对路径（如 /media/movies）" : "存储目录（如 /Movies）", text: $draft.root)
+                .disabled(!storageAvailable)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.body.monospaced())
+            } header: {
+              Text("基本信息")
+            } footer: {
+              Text(isLocal ? "填写服务器可读的绝对路径，建议只读挂载。" : "填写存储内的子目录，播放时通过 MP 读取原文件。")
+            }
+
+            Section {
+              TextField("合并组（可选）", text: $draft.mergeGroup)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+              if isLocal { Toggle("允许按需转码", isOn: $draft.convert) }
+            } header: {
+              Text(isLocal ? "版本合并与转码" : "版本合并")
+            } footer: {
+              Text("合并组仅支持字母、数字、下划线和短横线。")
+              if isLocal { Text("开启转码后，在设备不支持原画时提供兼容流。") }
+            }
+
+            if !sortedMemberKeys.isEmpty {
+              Section {
+                ForEach(sortedMemberKeys, id: \.self) { key in
+                  if let id = Int(key) {
+                    Toggle(snapshot.members[key] ?? key, isOn: member(id))
+                    if draft.users.contains(id) {
+                      Toggle("限制观看分级", isOn: restriction(key))
+                        .padding(.leading, 16)
+                      if ratings[key] != nil {
+                        TextField(
+                          "允许的分级，例如 G, PG, PG-13",
+                          text: Binding(get: { ratings[key] ?? "" }, set: { ratings[key] = $0 })
+                        )
+                        .autocorrectionDisabled()
+                        .padding(.leading, 16)
+                      }
+                    }
+                  }
+                }
+              } header: {
+                Text("授权成员")
+              } footer: {
+                Text("默认仅管理员可见。限制分级时，空名单会隐藏全部影片。")
+              }
+            }
+
+            if !draft.id.isEmpty {
+              Section {
+                Button("移除媒体库", role: .destructive) { confirm = true }
+                  .confirmationDialog(
+                    "只移除配置，保留视频和观看记录。", isPresented: $confirm, titleVisibility: .visible
+                  ) {
+                    Button("移除", role: .destructive) { Task { await perform("remove") } }
+                  }
+              }
+            }
+          } else {
+            if let enabled = snapshot.enabled {
+              Section {
+                Toggle(
+                  "启用本地媒体库",
+                  isOn: Binding(
+                    get: { pendingEnabled ?? enabled },
+                    set: { value in
+                      guard !busy, pendingEnabled == nil, value != enabled else { return }
+                      pendingEnabled = value
+                      Task { await perform("set_enabled") }
+                    }))
+              } footer: {
+                Text("开启并添加目录后，授权成员可见媒体库菜单。关闭后保留目录和观看记录。")
+              }
+            }
+            if snapshot.folders.isEmpty {
+              Section {
+                VStack(alignment: .leading, spacing: 6) {
+                  Label("尚未配置本地媒体库", systemImage: "folder.badge.plus")
+                    .font(.headline)
+                  Text("添加本机或已接入存储中的影视目录。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+              }
+            } else {
+              Section("已配置的媒体库 (\(snapshot.folders.count))") {
+                ForEach(snapshot.folders) { row in
+                  Button {
+                    edit(row)
+                  } label: {
+                    HStack(spacing: 12) {
+                      Image(systemName: "folder.fill.badge.play")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 28)
+                      VStack(alignment: .leading, spacing: 4) {
+                        Text(row.name)
+                          .font(.body.weight(.semibold))
+                          .foregroundStyle(.primary)
+                        Text(snapshot.folderLabel(row))
+                          .font(.caption.monospaced())
+                          .foregroundStyle(.secondary)
+                          .lineLimit(1)
+                        HStack(spacing: 6) {
+                          Text(row.users.isEmpty ? "仅管理员" : "\(row.users.count) 位成员")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                          if row.convert {
+                            Text("· 允许转码")
+                              .font(.caption2.weight(.medium))
+                              .foregroundStyle(NativeTheme.success)
+                          }
+                          if !row.mergeGroup.isEmpty {
+                            Text("· 组 \(row.mergeGroup)")
+                              .font(.caption2.weight(.medium))
+                              .foregroundStyle(.secondary)
+                          }
+                        }
+                      }
+                      Spacer()
+                      Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary.opacity(0.6))
+                    }
+                    .padding(.vertical, 2)
+                  }
+                }
+              }
+            }
+
+            Section {
+              Button {
+                edit(LocalFolderDraft())
+              } label: {
+                Label("添加媒体库", systemImage: "plus.circle.fill")
+              }
+              if snapshot.active {
+                Button {
+                  Task { await perform("refresh") }
+                } label: {
+                  Label("刷新索引", systemImage: "arrow.clockwise")
+                }
+              }
+            }
+          }
+        }
+      }
+      .disabled(busy)
+      .navigationTitle(editing ? (draft.id.isEmpty ? "添加媒体库" : "编辑媒体库") : "本地媒体库")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button(editing ? "取消" : "关闭") {
+            if editing {
+              editing = false
+              message = nil
+            } else {
+              dismiss()
+            }
+          }.disabled(busy)
+        }
+        if editing {
+          ToolbarItem(placement: .confirmationAction) {
+            Button("保存") { Task { await perform("save") } }
+              .disabled(!canSaveDraft)
+          }
+        }
+      }
+    }
+    .interactiveDismissDisabled(busy || editing)
+    .task { await perform() }
+  }
+
+  /// 复制原始名单，保留“启用但无允许分级”的限制。
+  private func edit(_ row: LocalFolderDraft) {
+    draft = row
+    ratings = row.allowedRatings.mapValues { $0.joined(separator: ", ") }
+    message = nil
+    notice = nil
+    editing = true
+  }
+
+  /// 取消成员勾选时保留草稿，提交时只发送仍被选中的成员。
+  private func member(_ id: Int) -> Binding<Bool> {
+    Binding(
+      get: { draft.users.contains(id) },
+      set: { enabled in
+        draft.users.removeAll { $0 == id }
+        if enabled { draft.users.append(id) }
+      })
+  }
+
+  /// 分级开关与允许值列表独立，避免清空输入框后意外放开访问。
+  private func restriction(_ key: String) -> Binding<Bool> {
+    Binding(get: { ratings[key] != nil }, set: { ratings[key] = $0 ? "" : nil })
+  }
+
+  /// 携带原始配置版本，冲突或写入失败后保留正在编辑的内容。
+  private func perform(_ action: String? = nil, preserveDraft: Bool = false) async {
+    guard !busy, action == nil || snapshot != nil else { return }
+    busy = true
+    notice = nil
+    defer {
+      pendingEnabled = nil
+      busy = false
+    }
+    do {
+      var body: Data?
+      if action == "set_enabled" {
+        guard let pendingEnabled, let snapshot else { return }
+        body = try snapshot.switchBody(enabled: pendingEnabled)
+      } else if let action, let snapshot {
+        var row = action == "refresh" ? LocalFolderDraft() : draft
+        row.name = row.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        row.root = row.root.trimmingCharacters(in: .whitespacesAndNewlines)
+        row.mergeGroup = row.mergeGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+        row.action = action
+        row.revision = snapshot.revision
+        row.users = row.users.filter { snapshot.members[String($0)] != nil }
+        row.allowedRatings = ratings.filter { row.users.contains(Int($0.key) ?? -1) }
+          .mapValues {
+            $0.components(separatedBy: CharacterSet(charactersIn: ",，")).map {
+              $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+          }
+        body = try JSONEncoder().encode(row)
+      }
+      let ep = try APIEndpoint(
+        path: ["mediaserver", "local-libraries"], method: body == nil ? .get : .post, body: body)
+      snapshot = try await session.request(
+        ep, as: LocalFolderSnapshot.self, requiring: .init(category: .admin)
+      ).value
+      NativePageDataCache.shared.remove("mediaserver|clients", session: session)
+      NativePageDataCache.shared.remove(
+        "mediaserver|sync-libraries|\(LocalPlaybackOutbox.server)", session: session)
+      if action != nil && action != "refresh" {
+        NativeMediaLibraryStatusStore.shared.clearAll()
+        NotificationCenter.default.post(name: .moviePilotLocalLibrariesDidChange, object: nil)
+      }
+      if !preserveDraft {
+        editing = false
+      }
+      message = nil
+      if action == "refresh" {
+        notice = "已提交索引刷新请求。"
+      } else if action == "save" {
+        notice = "媒体库配置已保存。"
+      } else if action == "remove" {
+        notice = "已移除媒体库配置。"
+      }
+    } catch APIError.httpStatus(409) {
+      message = "配置已更改，请重新读取。"
+    } catch {
+      message = action == nil ? "无法读取本地媒体库，请检查管理员权限和后端版本。" : "操作失败，请检查目录、成员和合并组。"
+    }
   }
 }

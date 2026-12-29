@@ -2,6 +2,7 @@ package com.moviepilot.feature.auth
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -73,6 +74,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -81,6 +83,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -660,24 +663,40 @@ fun LoginScreen(
         passkeySupported = supported
     }
 
-    /** 当前提交实例的可见入口，切换时先撤销页面认证。 */
+    /** 轻盈单行实例地址胶囊，点击直接切换服务。 */
     @Composable
-    fun ServerStatusChip() {
+    fun ServerStatusPill() {
+        val statusTint = when {
+            cfChallengeDetected -> colors.warning
+            loading || passkeyLoading || cfAuthBusy -> colors.accent
+            else -> colors.success
+        }
         Row(
             modifier = Modifier
+                .heightIn(min = 38.dp)
                 .clip(CircleShape)
                 .background(colors.chipFill)
                 .border(0.7.dp, colors.chipBorder, CircleShape)
                 .clickable(onClick = switchServer)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(colors.success))
+            if (loading || passkeyLoading || cfAuthBusy) {
+                CircularProgressIndicator(
+                    color = statusTint,
+                    strokeWidth = 1.8.dp,
+                    modifier = Modifier.size(12.dp),
+                )
+            } else {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(statusTint))
+            }
             Text(
                 text = serverUrl,
-                color = colors.textSecondary,
-                fontSize = 12.sp,
+                color = colors.textPrimary.copy(alpha = 0.90f),
+                fontSize = 13.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -685,8 +704,8 @@ fun LoginScreen(
             Icon(
                 Icons.Outlined.Refresh,
                 contentDescription = moviePilotText("切换实例"),
-                tint = colors.textMuted,
-                modifier = Modifier.size(13.dp),
+                tint = colors.textSecondary,
+                modifier = Modifier.size(14.dp),
             )
         }
     }
@@ -993,118 +1012,108 @@ fun LoginScreen(
     }
 
     val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val isCompactHeight = cfg.screenHeightDp < 720
     if (isShortWideLandscape) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(safeInsets)
-                .imePadding()
-                .padding(horizontal = 24.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CinematicCircleButton(
-                    icon = Icons.Outlined.Dns,
-                    contentDescription = moviePilotText("切换服务"),
-                    onClick = switchServer,
-                    modifier = Modifier,
-                    size = 38.dp,
-                )
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    Text(moviePilotText("登录"), color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                }
-                AuthLanguageButton(size = 38.dp)
-            }
-            Row(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(
-                    modifier = Modifier.weight(0.42f).fillMaxHeight(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    BrandHeaderBlock(compact = true)
-                    Spacer(Modifier.height(10.dp))
-                    ServerStatusChip()
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(0.58f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState()),
-                    contentAlignment = Alignment.TopCenter,
-                ) {
-                    LoginFormColumn()
-                }
-            }
-        }
-    } else {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(safeInsets)
-                .imePadding(),
-        ) {
-            val minScreenHeight = maxHeight
+        Box(modifier = Modifier.fillMaxSize()) {
+            LoginHeroAmbientBackdrop(compact = true)
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = minScreenHeight)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .fillMaxSize()
+                    .windowInsetsPadding(safeInsets)
+                    .imePadding()
+                    .padding(horizontal = 24.dp),
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 6.dp),
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     CinematicCircleButton(
                         icon = Icons.Outlined.Dns,
                         contentDescription = moviePilotText("切换服务"),
                         onClick = switchServer,
                         modifier = Modifier,
+                        size = 38.dp,
                     )
-                    AuthLanguageButton()
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        Text(moviePilotText("登录"), color = colors.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    AuthLanguageButton(size = 38.dp)
                 }
-
-                Spacer(Modifier.weight(0.5f).heightIn(min = 12.dp))
-
+                Row(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(0.42f).fillMaxHeight(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        LoginHeroHeader(compact = true)
+                        Spacer(Modifier.height(12.dp))
+                        ServerStatusPill()
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(0.58f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        LoginFormColumn()
+                    }
+                }
+            }
+        }
+    } else {
+        Box(modifier = Modifier.fillMaxSize()) {
+            LoginHeroAmbientBackdrop(compact = isCompactHeight)
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(safeInsets)
+                    .imePadding(),
+            ) {
+                val minScreenHeight = maxHeight
                 Column(
-                    modifier = Modifier.widthIn(max = 440.dp).fillMaxWidth().padding(bottom = 26.dp),
-                    horizontalAlignment = Alignment.Start,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = minScreenHeight)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(13.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        NativeBrandDrawable(drawableName = "brandmark", size = 44.dp, cornerRadius = 12.dp)
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = moviePilotText("登录"),
-                                color = colors.textPrimary,
-                                fontSize = 26.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "MoviePilot",
-                                color = colors.textMuted,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
+                        CinematicCircleButton(
+                            icon = Icons.Outlined.Dns,
+                            contentDescription = moviePilotText("切换服务"),
+                            onClick = switchServer,
+                            modifier = Modifier,
+                        )
+                        AuthLanguageButton()
                     }
-                    ServerStatusChip()
+
+                    Spacer(Modifier.height(if (isCompactHeight) 10.dp else 26.dp))
+
+                    Column(
+                        modifier = Modifier.widthIn(max = 440.dp).fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        LoginHeroHeader(compact = isCompactHeight)
+                        Spacer(Modifier.height(14.dp))
+                        ServerStatusPill()
+                    }
+
+                    Spacer(Modifier.height(if (isCompactHeight) 20.dp else 28.dp))
+
+                    LoginFormColumn()
+
+                    Spacer(Modifier.weight(1f).heightIn(min = 24.dp))
                 }
-
-                LoginFormColumn()
-
-                Spacer(Modifier.weight(1f).heightIn(min = 24.dp))
             }
         }
     }
@@ -1219,6 +1228,78 @@ private fun CompactCloudflareStatusStrip(
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             )
         }
+    }
+}
+
+/** 极简顶部柔和氛围光：自然延伸至状态栏后方，衬托品牌图标的通透层次。 */
+@Composable
+private fun LoginHeroAmbientBackdrop(compact: Boolean) {
+    val colors = LocalMoviePilotColors.current
+    val height = if (compact) 230.dp else 296.dp
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(height),
+    ) {
+        val center = Offset(size.width * 0.5f, size.height * 0.26f)
+        val radius = maxOf(size.width * 0.68f, size.height * 0.90f)
+        drawRect(
+            brush = Brush.radialGradient(
+                colorStops = arrayOf(
+                    0.0f to colors.accent.copy(alpha = if (colors.isDark) 0.24f else 0.14f),
+                    0.52f to colors.accent.copy(alpha = if (colors.isDark) 0.08f else 0.05f),
+                    1.0f to Color.Transparent,
+                ),
+                center = center,
+                radius = radius,
+            ),
+        )
+    }
+}
+
+/** 极简居中登录品牌页眉：去噪无框，直接呈现饱满鲜明的品牌图标、主标题与一句标语。 */
+@Composable
+private fun LoginHeroHeader(compact: Boolean) {
+    val colors = LocalMoviePilotColors.current
+    val logoSize = if (compact) 70.dp else 84.dp
+    val logoCorner = if (compact) 18.dp else 22.dp
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(logoSize)
+                .shadow(
+                    elevation = if (compact) 16.dp else 22.dp,
+                    shape = RoundedCornerShape(logoCorner),
+                    ambientColor = colors.accent,
+                    spotColor = colors.accent,
+                )
+                .clip(RoundedCornerShape(logoCorner)),
+            contentAlignment = Alignment.Center,
+        ) {
+            NativeBrandDrawable(
+                drawableName = "brandmark",
+                size = logoSize,
+                cornerRadius = logoCorner,
+            )
+        }
+        Spacer(Modifier.height(if (compact) 12.dp else 16.dp))
+        Text(
+            text = "MoviePilot",
+            color = colors.textPrimary,
+            fontSize = if (compact) 22.sp else 26.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.4).sp,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = moviePilotText("你的媒体世界，随时连接。"),
+            color = colors.textSecondary,
+            fontSize = 14.sp,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

@@ -40,8 +40,10 @@ function harness() {
 const pageSource = fs.readFileSync(path.join(root,
   'harmony/features/discover/src/main/ets/DiscoverPages.ets'), 'utf8')
 const componentSource = pageSource.slice(pageSource.indexOf('export struct HarmonyMediaServerLibraryPage {'))
-// 只剥离 ArkUI 装饰器和声明式 build，实际执行页面的生命周期、刷新与触底方法。
-const pageLogic = componentSource.slice(0, componentSource.indexOf('  build() {'))
+// 右上角菜单的 @Builder 可能先于 build，普通 TypeScript 只编译声明式界面之前的页面逻辑。
+const viewStart = componentSource.search(/^  (?:@Builder\b|build\(\) \{)/m)
+assert.ok(viewStart > 0, '未找到媒体库页面的声明式界面')
+const pageLogic = componentSource.slice(0, viewStart)
   .replace('export struct HarmonyMediaServerLibraryPage', 'export class HarmonyMediaServerLibraryPage')
   .replace(/@(StorageLink|StorageProp|Watch)\([^)]*\)\s*/g, '')
   .replace(/@(Prop|State)\s*/g, '') + '}\n'
@@ -56,13 +58,19 @@ function libraryPage(repo, libraries = [{ id: 'tv', name: '合成剧集库', typ
   const exports = {}
   const scrolls = []
   repo.accountStorageScope = () => 'synthetic-account'
+  const selections = new Map()
   vm.runInNewContext(compiledPage.outputText, {
     exports, MoviePilotRepository: { shared: () => repo, allowsMediaType: type => !["音乐", "music", "audio"].includes(String(type).toLowerCase()) || repo.musicEnabled !== false },
     Scroller: class { scrollToIndex(index) { scrolls.push(index) } },
     ScrollAlign: { START: 0 },
     setTimeout, clearTimeout,
     harmonyText: (_locale, _context, key) => key,
-    MediaServerLibraryPreferenceStore: { restore: () => ({ sort: 'DateCreated', genre: '' }) },
+    librarySources: rows => Array.from(new Set(rows.map(row => row.serverName).filter(Boolean))),
+    MediaServerLibraryPreferenceStore: {
+      restore: () => ({ sort: 'DateCreated', genre: '' }),
+      selection: (_ctx, scope, server) => selections.get(`${scope}:${server}`) ?? '',
+      saveSelection: (_ctx, scope, server, id) => { selections.set(`${scope}:${server}`, id) },
+    },
   })
   const page = new exports.HarmonyMediaServerLibraryPage()
   page.getUIContext = () => ({
@@ -200,6 +208,41 @@ test('续页失败保留海报和偏移，显式重试后继续；未提交搜�
   assert.equal(page.items.length, 96)
   assert.equal(page.loadMoreFailed, false)
   assert.deepEqual(offsets, [0, 48, 48])
+})
+
+test('旧分库未返回类型或类型为空时，媒体库菜单使用服务器名称', () => {
+  const { repo } = harness()
+  const local = 'MoviePilot Local'
+  const page = libraryPage(repo, [{ id: 'film', serverName: local }])
+  page.activeServer = local
+  page.allLibraries = page.libraries
+  assert.equal(page.resolvedActiveServerType(), local)
+  page.libraries = []
+  assert.equal(page.resolvedActiveServerType(), local)
+  page.allLibraries[0].serverType = ''
+  assert.equal(page.resolvedActiveServerType(), local)
+})
+
+test('右上角从同编号外部库切回本地时，图标和分页查询都使用本地来源', async () => {
+  const { repo } = harness()
+  const local = 'MoviePilot Local'
+  repo.fetchMediaServerLibraries = async () => [
+    { id: 'same', name: '电影', type: '电影', serverName: 'Home', serverType: 'plex' },
+    { id: 'same', name: '电影', type: '电影', serverName: local, serverType: 'local' },
+  ]
+  const requests = []
+  repo.get = async (_segments, query) => {
+    requests.push(query.server)
+    return libraryResponse(query, 2)
+  }
+  const page = libraryPage(repo)
+  page.initialServerName = 'Home'
+  await page.initLibraries()
+  assert.equal(page.resolvedActiveServerType(), 'plex')
+  await page.selectServer(local)
+  assert.equal(page.resolvedActiveServerType(), 'local')
+  assert.deepEqual(requests, ['Home', local])
+  assert.deepEqual(Array.from(page.items, item => item.serverName), [local, local])
 })
 
 test('切换页面后忽略未完成首屏，相同库编号按实际服务器定位', async () => {
@@ -670,6 +713,16 @@ function discoveryPages(repo) {
   return { home: new exports.HarmonyDiscoverPage(), grid, key: exports.discoverMediaKey, poster: exports.discoverPosterKey }
 }
 
+test('发现页切换菜单对旧分库回退到来源名称，仍优先显示已知类型', () => {
+  const { repo } = harness()
+  const { home } = discoveryPages(repo)
+  const local = 'MoviePilot Local'
+  home.libraries = [{ serverName: local }, { serverName: 'Home', serverType: 'plex' }]
+  assert.equal(home.librarySourceType(local), local)
+  assert.equal(home.librarySourceType('Home'), 'plex')
+  assert.equal(home.librarySourceType('Other'), 'Other')
+})
+
 test('发现页并行刷新只读取一次媒体服务器和绑定，跨服务器同号条目保留正确的身份', async () => {
   const { repo } = harness()
   let clients = 0
@@ -739,4 +792,37 @@ test('收藏全部按页加载、跨服务器去重、失败重试，刷新后�
   await stale
   assert.equal(grid.items.length, 0)
   assert.equal(grid.loadingMore, false)
+})
+
+test('智慧屏发现详情使用当前成员的条目和来源，撤权后仍保留订阅', async () => {
+  const source = fs.readFileSync(path.join(root, 'harmony/tv_entry/src/main/ets/tv/TvMediaDetailView.ets'), 'utf8')
+  const logic = source.slice(source.indexOf('export struct TvMediaDetailView'), source.indexOf('  build() {'))
+    .replace('export struct TvMediaDetailView', 'export class TvMediaDetailView')
+    .replace(/@(Prop|Link|State)\s*/g, '') + '}\n'
+  const compiled = ts.transpileModule(logic, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+    reportDiagnostics: true,
+  })
+  assert.equal(compiled.diagnostics?.length ?? 0, 0)
+  const { repo } = harness()
+  repo.resolveCanonicalMediaIdentity = () => ({ mediaSource: 'themoviedb', rawMediaId: '92' })
+  let visible = true
+  repo.postJson = async (parts, payload) => {
+    assert.equal(parts.join('/'), 'media/status')
+    assert.equal(JSON.parse(payload)[0].media_id, '92')
+    const data = [visible ? { item_id: 'tv-1', server: 'MoviePilot Local', subscribed: true } : { subscribed: true }]
+    return { status: 200, body: JSON.stringify({ success: true, data }) }
+  }
+  const exports = {}
+  vm.runInNewContext(compiled.outputText, { exports, MoviePilotRepository: { shared: () => repo } })
+  const screen = new exports.TvMediaDetailView()
+  screen.fallbackMedia = { title: '测试剧集', type: '电视剧', year: '2026' }
+  await screen.loadDetail()
+  assert.equal(screen.libraryItemId, 'tv-1')
+  assert.equal(screen.libraryServer, 'MoviePilot Local')
+  visible = false
+  await screen.loadDetail()
+  assert.equal(screen.libraryItemId, '')
+  assert.equal(screen.libraryServer, '')
+  assert.equal(screen.isSubscribed, true)
 })

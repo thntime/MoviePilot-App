@@ -828,26 +828,115 @@ export struct HarmonyLoginPage {
     })
   }
 
+  /** 判断当前窗口是否为紧凑高度竖屏。 */
+  private isCompactHeight(): boolean {
+    return this.windowHeightVp > 0 && this.windowHeightVp < 720;
+  }
+
+  /** 根据认证与网关状态返回实例状态色。 */
+  private serverStatusTint(): string {
+    if (this.cfChallengeDetected) {
+      return GeneratedDesignTokens.semanticColor('warning', this.isDark);
+    }
+    if (this.loading || this.passkeyLoading || this.cfBusy) {
+      return this.accentHex;
+    }
+    return GeneratedDesignTokens.semanticColor('success', this.isDark);
+  }
+
+  /** 极简顶部柔和氛围光：自然延伸至状态栏后方，衬托品牌图标的通透层次。 */
+  @Builder
+  private loginHeroAmbientBackdropBuilder(compact: boolean) {
+    Column()
+      .width('100%')
+      .height(compact ? 230 : 296)
+      .radialGradient({
+        center: ['50%', '26%'],
+        radius: compact ? 185 : 245,
+        colors: [
+          [HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '3D' : '24'), 0.0],
+          [HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '14' : '0D'), 0.52],
+          ['#00000000', 1.0]
+        ]
+      })
+      .hitTestBehavior(HitTestMode.None)
+  }
+
+  /** 极简居中登录品牌页眉：去灰底与多余装饰，直接呈现明亮通透的 LaunchMark 标志、主标题与一句标语。 */
+  @Builder
+  private loginHeroHeaderBuilder(compact: boolean) {
+    Column({ space: compact ? 12 : 16 }) {
+      Stack({ alignContent: Alignment.Center }) {
+        Column()
+          .width(compact ? 116 : 140)
+          .height(compact ? 116 : 140)
+          .borderRadius(compact ? 58 : 70)
+          .radialGradient({
+            center: ['50%', '50%'],
+            radius: compact ? 58 : 70,
+            colors: [
+              [HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '52' : '33'), 0.0],
+              [HarmonyAppearanceStore.withAlpha(this.accentHex, this.isDark ? '17' : '0F'), 0.55],
+              ['#00000000', 1.0]
+            ]
+          })
+
+        Image($r('app.media.launchmark'))
+          .width(compact ? 70 : 86)
+          .height(compact ? 70 : 86)
+          .objectFit(ImageFit.Contain)
+      }
+      .width(compact ? 70 : 86)
+      .height(compact ? 70 : 86)
+
+      Column({ space: 6 }) {
+        Text('MoviePilot')
+          .fontSize(compact ? 22 : 26)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(mpPrimaryText(this.isDark))
+
+        Text(harmonyText(this.locale, this.getUIContext(), '你的媒体世界，随时连接。'))
+          .fontSize(14)
+          .fontColor(mpSecondaryText(this.isDark))
+          .textAlign(TextAlign.Center)
+      }
+      .alignItems(HorizontalAlign.Center)
+    }
+    .alignItems(HorizontalAlign.Center)
+    .width('100%')
+  }
+
+  /** 轻盈单行实例地址胶囊：以状态圆点、完整地址与切换图标直达服务切换。 */
   @Builder
   serverPillBuilder() {
-    Row({ space: 7 }) {
-      Circle({ width: 7, height: 7 })
-        .fill(GeneratedDesignTokens.semanticColor('success', this.isDark))
+    Row({ space: 8 }) {
+      if (this.loading || this.passkeyLoading || this.cfBusy) {
+        LoadingProgress()
+          .width(12)
+          .height(12)
+          .color(this.serverStatusTint())
+      } else {
+        Column()
+          .width(7)
+          .height(7)
+          .borderRadius(3.5)
+          .backgroundColor(this.serverStatusTint())
+      }
       Text(this.serverUrl)
-        .fontSize(12)
+        .fontSize(13)
         .fontWeight(FontWeight.Medium)
-        .fontColor(mpSecondaryText(this.isDark))
+        .fontColor(mpPrimaryText(this.isDark))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .constraintSize({ maxWidth: 260 })
       SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-        .fontSize(12)
-        .fontColor([HarmonyThemeColors.mutedText(this.isDark)])
+        .fontSize(13)
+        .fontColor([mpSecondaryText(this.isDark)])
     }
-    .padding({ left: 12, right: 12, top: 6, bottom: 6 })
-    .borderRadius(16)
+    .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+    .borderRadius(18)
     .backgroundColor(GeneratedDesignTokens.semanticColor('chipFill', this.isDark))
-    .border({ width: 0.7, color: GeneratedDesignTokens.semanticColor('chipBorder', this.isDark), radius: 16 })
+    .border({ width: 0.7, color: GeneratedDesignTokens.semanticColor('chipBorder', this.isDark), radius: 18 })
     .accessibilityText(harmonyText(this.locale, this.getUIContext(), '切换服务地址'))
     .onClick(() => { this.cancelPasskeyAuthentication(); this.onSwitchServer(); })
   }
@@ -1351,154 +1440,135 @@ export struct HarmonyLoginPage {
   }
 
   build() {
-    Column() {
-      // 固定贴顶导航栏（动态避让顶部状态栏与左右摄像头挖孔）
-      Row() {
-        Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.chevron_backward'))
-            .fontSize(14)
-            .fontColor([mpPrimaryText(this.isDark)])
-          Text(harmonyText(this.locale, this.getUIContext(), '切换'))
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(mpPrimaryText(this.isDark))
-        }
-        .width(66)
-        .height(36)
-        .justifyContent(FlexAlign.Center)
-        .borderRadius(18)
-        .attributeModifier(new HarmonySurfaceModifier(this.isDark, 'pill', 18, this.accentHex, true, this.dynamicLight))
-        .accessibilityText(harmonyText(this.locale, this.getUIContext(), '切换服务地址'))
-        .onClick(() => { this.cancelPasskeyAuthentication(); this.onSwitchServer(); })
+    Stack({ alignContent: Alignment.Top }) {
+      this.loginHeroAmbientBackdropBuilder(this.isShortLandscape() || this.isCompactHeight())
 
-        if (this.isShortLandscape()) {
-          Text(harmonyText(this.locale, this.getUIContext(), '登录'))
-            .fontSize(18)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(mpPrimaryText(this.isDark))
-            .layoutWeight(1)
-            .textAlign(TextAlign.Center)
-        } else {
-          Blank().layoutWeight(1)
-        }
+      Column() {
+        // 固定贴顶导航栏（动态避让顶部状态栏与左右摄像头挖孔）
+        Row() {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.chevron_backward'))
+              .fontSize(14)
+              .fontColor([mpPrimaryText(this.isDark)])
+            Text(harmonyText(this.locale, this.getUIContext(), '切换'))
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(mpPrimaryText(this.isDark))
+          }
+          .width(66)
+          .height(36)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(18)
+          .attributeModifier(new HarmonySurfaceModifier(this.isDark, 'pill', 18, this.accentHex, true, this.dynamicLight))
+          .accessibilityText(harmonyText(this.locale, this.getUIContext(), '切换服务地址'))
+          .onClick(() => { this.cancelPasskeyAuthentication(); this.onSwitchServer(); })
 
-        Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.worldclock'))
-            .fontSize(13)
-            .fontColor([mpPrimaryText(this.isDark)])
-          Text(harmonyLocaleOption(this.locale).shortLabel)
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(mpPrimaryText(this.isDark))
-        }
-        .width(66)
-        .height(36)
-        .justifyContent(FlexAlign.Center)
-        .borderRadius(18)
-        .attributeModifier(new HarmonySurfaceModifier(this.isDark, 'pill', 18, this.accentHex, true, this.dynamicLight))
-        .accessibilityText(harmonyText(this.locale, this.getUIContext(), '切换界面语言'))
-        .onClick(() => { this.showLangSheet = true; })
-      }
-      .width('100%')
-      .padding({
-        left: 16 + this.safeLeftVp,
-        right: 16 + this.safeRightVp,
-        top: Math.max(10, this.safeTopVp + 4),
-        bottom: this.isShortLandscape() ? 4 : 8
-      })
-
-      if (this.isShortLandscape()) {
-        Row({ space: 24 }) {
-          Column({ space: 8 }) {
-            Image($r('app.media.launchmark'))
-              .width(66)
-              .height(66)
-
-            Text('MoviePilot')
-              .fontSize(22)
+          if (this.isShortLandscape()) {
+            Text(harmonyText(this.locale, this.getUIContext(), '登录'))
+              .fontSize(18)
               .fontWeight(FontWeight.Bold)
               .fontColor(mpPrimaryText(this.isDark))
-
-            this.serverPillBuilder()
+              .layoutWeight(1)
+              .textAlign(TextAlign.Center)
+          } else {
+            Blank().layoutWeight(1)
           }
-          .width(228)
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .alignItems(HorizontalAlign.Center)
 
-          Scroll() {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.worldclock'))
+              .fontSize(13)
+              .fontColor([mpPrimaryText(this.isDark)])
+            Text(harmonyLocaleOption(this.locale).shortLabel)
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(mpPrimaryText(this.isDark))
+          }
+          .width(66)
+          .height(36)
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(18)
+          .attributeModifier(new HarmonySurfaceModifier(this.isDark, 'pill', 18, this.accentHex, true, this.dynamicLight))
+          .accessibilityText(harmonyText(this.locale, this.getUIContext(), '切换界面语言'))
+          .onClick(() => { this.showLangSheet = true; })
+        }
+        .width('100%')
+        .padding({
+          left: 16 + this.safeLeftVp,
+          right: 16 + this.safeRightVp,
+          top: Math.max(10, this.safeTopVp + 4),
+          bottom: this.isShortLandscape() ? 4 : 6
+        })
+
+        if (this.isShortLandscape()) {
+          Row({ space: 24 }) {
             Column({ space: 12 }) {
+              this.loginHeroHeaderBuilder(true)
+              this.serverPillBuilder()
+            }
+            .width(248)
+            .height('100%')
+            .justifyContent(FlexAlign.Center)
+            .alignItems(HorizontalAlign.Center)
+
+            Scroll() {
+              Column({ space: 12 }) {
+                this.loginFormBodyBuilder()
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Center)
+              .padding({ top: 6, bottom: Math.max(20, this.safeBottomVp + 12) })
+            }
+            .scrollBar(BarState.Off)
+            .layoutWeight(1)
+            .height('100%')
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .padding({ left: 20 + this.safeLeftVp, right: 20 + this.safeRightVp })
+        } else {
+          Scroll() {
+            Column({ space: 0 }) {
+              Column({ space: 14 }) {
+                this.loginHeroHeaderBuilder(this.isCompactHeight())
+                this.serverPillBuilder()
+              }
+              .width('100%')
+              .constraintSize({ maxWidth: 440 })
+              .alignItems(HorizontalAlign.Center)
+              .margin({
+                top: this.isCompactHeight() ? 10 : 26,
+                bottom: this.isCompactHeight() ? 20 : 28
+              })
+
               this.loginFormBodyBuilder()
             }
             .width('100%')
             .alignItems(HorizontalAlign.Center)
-            .padding({ top: 6, bottom: Math.max(20, this.safeBottomVp + 12) })
+            .padding({
+              left: 22 + this.safeLeftVp,
+              right: 22 + this.safeRightVp,
+              bottom: Math.max(28, this.safeBottomVp + 18)
+            })
           }
           .scrollBar(BarState.Off)
           .layoutWeight(1)
-          .height('100%')
-        }
-        .width('100%')
-        .layoutWeight(1)
-        .padding({ left: 20 + this.safeLeftVp, right: 20 + this.safeRightVp })
-      } else {
-        Scroll() {
-          Column({ space: 0 }) {
-            Column({ space: 12 }) {
-              Row({ space: 13 }) {
-                Image($r('app.media.launchmark'))
-                  .width(44)
-                  .height(44)
-
-                Column({ space: 2 }) {
-                  Text(harmonyText(this.locale, this.getUIContext(), '登录'))
-                    .fontSize(26)
-                    .fontWeight(FontWeight.Bold)
-                    .fontColor(mpPrimaryText(this.isDark))
-                  Text('MoviePilot')
-                    .fontSize(14)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(mpSecondaryText(this.isDark))
-                }
-                .alignItems(HorizontalAlign.Start)
-              }
-
-              this.serverPillBuilder()
-            }
-            .width('100%')
-            .constraintSize({ maxWidth: 440 })
-            .alignItems(HorizontalAlign.Start)
-            .margin({
-              top: Math.max(28, Math.round(this.windowHeightVp * 0.06)),
-              bottom: 26
-            })
-
-            this.loginFormBodyBuilder()
-          }
           .width('100%')
-          .alignItems(HorizontalAlign.Center)
-          .padding({
-            left: 22 + this.safeLeftVp,
-            right: 22 + this.safeRightVp,
-            bottom: Math.max(28, this.safeBottomVp + 18)
-          })
         }
-        .scrollBar(BarState.Off)
-        .layoutWeight(1)
-        .width('100%')
+
+        Blank().width(0).height(0).bindSheet($$this.showLangSheet, this.languageSheetBuilder(), HarmonyDynamicLight.sheetOptions(this.isDark, {
+          detents: (this.windowHeightVp > 0 && this.windowHeightVp < 500)
+            ? [SheetSize.LARGE]
+            : [SheetSize.FIT_CONTENT, SheetSize.MEDIUM],
+          preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
+          blurStyle: BlurStyle.COMPONENT_THIN,
+          dragBar: true,
+          showClose: false,
+          backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
+        }))
+
       }
-
-      Blank().width(0).height(0).bindSheet($$this.showLangSheet, this.languageSheetBuilder(), HarmonyDynamicLight.sheetOptions(this.isDark, {
-        detents: (this.windowHeightVp > 0 && this.windowHeightVp < 500)
-          ? [SheetSize.LARGE]
-          : [SheetSize.FIT_CONTENT, SheetSize.MEDIUM],
-        preferType: HarmonyAdaptiveLayout.sheetPreferType(this.windowWidthVp),
-        blurStyle: BlurStyle.COMPONENT_THIN,
-        dragBar: true,
-        showClose: false,
-        backgroundColor: HarmonyThemeColors.overlayFallback(this.isDark)
-      }))
-
+      .width('100%')
+      .height('100%')
     }
     .width('100%')
     .height('100%')

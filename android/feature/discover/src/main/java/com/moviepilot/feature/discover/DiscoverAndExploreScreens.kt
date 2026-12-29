@@ -64,6 +64,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -168,6 +169,7 @@ import com.moviepilot.media.SubtitleTrackItem
 import com.moviepilot.rustbridge.ContinueWatchingItem
 import com.moviepilot.rustbridge.DiscoverSessionSnapshot
 import com.moviepilot.rustbridge.ExploreSessionSnapshot
+import com.moviepilot.rustbridge.LOCAL_LIBRARY
 import com.moviepilot.rustbridge.MediaCardItem
 import com.moviepilot.rustbridge.MediaRatingBadgeDto
 import com.moviepilot.rustbridge.MediaSearchSourceDto
@@ -616,19 +618,21 @@ fun DiscoverScreen(
                 }
             },
         )
-        HorizontalDivider()
-        DropdownMenuItem(
-            text = { Text(discoverStrings.text("删除"), color = colors.danger) },
-            leadingIcon = {
-                Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger)
-            },
-            onClick = {
-                dismiss()
-                if (server.isNotBlank() && itemId.isNotBlank()) {
-                    pendingDeleteServerCard = Triple(server, itemId, title)
-                }
-            },
-        )
+        if (server != LOCAL_LIBRARY) {
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text(discoverStrings.text("删除"), color = colors.danger) },
+                leadingIcon = {
+                    Icon(Icons.Rounded.Delete, contentDescription = null, tint = colors.danger)
+                },
+                onClick = {
+                    dismiss()
+                    if (server.isNotBlank() && itemId.isNotBlank()) {
+                        pendingDeleteServerCard = Triple(server, itemId, title)
+                    }
+                },
+            )
+        }
     }
 
     /** 详情入口与快捷订阅菜单，仅读回当前订阅后进入编辑。 */
@@ -765,6 +769,16 @@ fun DiscoverScreen(
                 val loadedLatest = latestDef.await()
                 favoritesDef.await()
                 val loadedLibraries = libsDef.await()
+                // 关闭服务或撤权后移除旧会话留下的本地内容，外部库沿用原有空响应处理。
+                val hasLocalContent = mediaLibraries.any { it.server == LOCAL_LIBRARY } ||
+                    latestItems.any { it.serverName == LOCAL_LIBRARY } || continueItems.any { it.server == LOCAL_LIBRARY }
+                if (hasLocalContent && (loadedLatest.isEmpty() || loadedLibraries.isEmpty()) &&
+                    repository.fetchMediaServerClients().none { it.name == LOCAL_LIBRARY }
+                ) {
+                    latestItems = latestItems.filterNot { it.serverName == LOCAL_LIBRARY }
+                    mediaLibraries = mediaLibraries.filterNot { it.server == LOCAL_LIBRARY }
+                    continueItems = continueItems.filterNot { it.server == LOCAL_LIBRARY }
+                }
                 if (loadedLatest.isNotEmpty()) latestItems = loadedLatest
                 if (loadedLibraries.isNotEmpty()) mediaLibraries = loadedLibraries
                 if (continueDef != null) continueItems = continueDef.await()
@@ -781,7 +795,7 @@ fun DiscoverScreen(
         if (trending.isEmpty()) {
             loadAll()
         } else if (invalidated || System.currentTimeMillis() - mediaSyncedAtMs > MEDIA_CONTENT_STALE_MS) {
-            syncMediaContent()
+            syncMediaContent(includeContinueWatching = invalidated)
         }
     }
 
@@ -873,6 +887,15 @@ fun DiscoverScreen(
     val visibleLatestItems = latestItems.filter { repository.allowsMediaType(it.type) }
     val visibleFavoriteItems = favoriteItems.filter { repository.allowsMediaType(it.type) }
     val visibleMediaLibraries = mediaLibraries.filter { repository.allowsMediaType(it.type) && (musicFeatureEnabled || it.serverType.lowercase() != "navidrome") }
+    val librarySources = visibleMediaLibraries.map { it.server }.filter { it.isNotBlank() }.distinct()
+    val librarySession by repository.session.collectAsState()
+    val libraryPreferences = remember(context) { MediaServerLibraryPreferenceStore(context.applicationContext) }
+    val librarySourceKey = remember(repository, librarySession) {
+        libraryPreferences.key((librarySession as? SessionState.Authenticated)?.let(repository::playbackStorageKey), "", "")
+    }
+    var librarySource by remember(librarySourceKey) { mutableStateOf(libraryPreferences.selection(librarySourceKey)) }
+    val activeLibrarySource = librarySource.takeIf { it in librarySources }.orEmpty()
+    val filteredLibraries = visibleMediaLibraries.filter { activeLibrarySource.isEmpty() || it.server == activeLibrarySource }
     val heroItems = trending.take(6)
     val pagerState = rememberPagerState(pageCount = { heroItems.size.coerceAtLeast(1) })
 
@@ -1348,7 +1371,12 @@ fun DiscoverScreen(
                                                                     size = 15.dp,
                                                                     cornerRadius = 4.dp,
                                                                 )
-                                                                Text(cw.server, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                                                Text(
+                                                                    mediaLibraryServerLabel(cw.server, moviePilotText("本地")),
+                                                                    color = Color.White,
+                                                                    fontSize = 10.sp,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                )
                                                             }
                                                         }
                                                         if (blurayPresence.containsKey(cwKey)) {
@@ -1757,31 +1785,147 @@ fun DiscoverScreen(
                                 }
                             }
 
-                            "libraries" -> if (visibleMediaLibraries.isNotEmpty()) {
+                            "libraries" -> if (filteredLibraries.isNotEmpty()) {
                                 item(key = "mod_libraries") {
-                                    val firstLib = visibleMediaLibraries.first()
+                                    val firstLib = filteredLibraries.first()
+                                    val showingAllServers = activeLibrarySource.isEmpty() && librarySources.size > 1
+                                    var serverMenuExpanded by remember { mutableStateOf(false) }
+                                    fun resolveSourceType(server: String): String =
+                                        visibleMediaLibraries.firstOrNull { it.server == server }
+                                            ?.serverType?.ifBlank { server } ?: server
                                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        NativeSectionHeader(
-                                            title = moviePilotText("我的媒体库"),
-                                            subtitle = firstLib.server,
-                                            subtitleLeading = if (firstLib.server.isNotBlank()) {
-                                                {
-                                                    NativeEntityLogo(
-                                                        kind = "mediaserver",
-                                                        value = firstLib.serverType.ifBlank { firstLib.server },
-                                                        size = 16.dp,
-                                                        cornerRadius = 4.dp,
-                                                    )
+                                        if (librarySources.size > 1) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = margin)
+                                                    .heightIn(min = 44.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                            ) {
+                                                Text(
+                                                    text = moviePilotText("我的媒体库"),
+                                                    color = colors.textPrimary,
+                                                    style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                )
+                                                Box {
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .clip(CircleShape)
+                                                            .background(colors.surfaceContainerHigh)
+                                                            .border(0.7.dp, colors.chipBorder, CircleShape)
+                                                            .clickable { serverMenuExpanded = true }
+                                                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        if (showingAllServers) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Dns,
+                                                                contentDescription = null,
+                                                                tint = colors.textSecondary,
+                                                                modifier = Modifier.size(15.dp),
+                                                            )
+                                                        } else {
+                                                            NativeEntityLogo(
+                                                                kind = "mediaserver",
+                                                                value = resolveSourceType(activeLibrarySource),
+                                                                size = 16.dp,
+                                                                cornerRadius = 4.dp,
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = if (showingAllServers) moviePilotText("全部")
+                                                            else mediaLibraryServerLabel(activeLibrarySource, moviePilotText("本地")),
+                                                            color = colors.textPrimary,
+                                                            fontSize = 13.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                        )
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                                            contentDescription = moviePilotText("切换媒体服务器"),
+                                                            tint = colors.textSecondary,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                    }
+                                                    DropdownMenu(
+                                                        expanded = serverMenuExpanded,
+                                                        onDismissRequest = { serverMenuExpanded = false },
+                                                    ) {
+                                                        (listOf("") + librarySources).forEach { server ->
+                                                            val selected = server == activeLibrarySource
+                                                            DropdownMenuItem(
+                                                                text = {
+                                                                    Text(
+                                                                        text = if (server.isEmpty()) moviePilotText("全部")
+                                                                        else mediaLibraryServerLabel(server, moviePilotText("本地")),
+                                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                                    )
+                                                                },
+                                                                leadingIcon = {
+                                                                    if (server.isEmpty()) {
+                                                                        Icon(
+                                                                            imageVector = Icons.Rounded.Dns,
+                                                                            contentDescription = null,
+                                                                            tint = colors.textSecondary,
+                                                                            modifier = Modifier.size(18.dp),
+                                                                        )
+                                                                    } else {
+                                                                        NativeEntityLogo(
+                                                                            kind = "mediaserver",
+                                                                            value = resolveSourceType(server),
+                                                                            size = 20.dp,
+                                                                            cornerRadius = 5.dp,
+                                                                        )
+                                                                    }
+                                                                },
+                                                                trailingIcon = if (selected) {
+                                                                    {
+                                                                        Icon(
+                                                                            imageVector = Icons.Rounded.Check,
+                                                                            contentDescription = null,
+                                                                            tint = colors.accent,
+                                                                            modifier = Modifier.size(17.dp),
+                                                                        )
+                                                                    }
+                                                                } else null,
+                                                                onClick = {
+                                                                    serverMenuExpanded = false
+                                                                    librarySource = server
+                                                                    libraryPreferences.saveSelection(librarySourceKey, server)
+                                                                },
+                                                            )
+                                                        }
+                                                    }
                                                 }
-                                            } else null,
-                                            onClickMore = { onOpenMediaLibrary(firstLib) },
-                                            modifier = Modifier.padding(horizontal = margin),
-                                        )
+                                            }
+                                        } else {
+                                            NativeSectionHeader(
+                                                title = moviePilotText("我的媒体库"),
+                                                subtitle = mediaLibraryServerLabel(firstLib.server, moviePilotText("本地")),
+                                                subtitleLeading = if (firstLib.server.isNotBlank()) {
+                                                    {
+                                                        NativeEntityLogo(
+                                                            kind = "mediaserver",
+                                                            value = firstLib.serverType.ifBlank { firstLib.server },
+                                                            size = 16.dp,
+                                                            cornerRadius = 4.dp,
+                                                        )
+                                                    }
+                                                } else null,
+                                                onClickMore = { onOpenMediaLibrary(firstLib) },
+                                                modifier = Modifier.padding(horizontal = margin),
+                                            )
+                                        }
                                         LazyRow(
                                             contentPadding = PaddingValues(horizontal = margin),
                                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                                         ) {
-                                            items(visibleMediaLibraries, key = { "${it.server}_${it.id}" }) { lib ->
+                                            items(filteredLibraries, key = { it.server.length.toString() + ":" + it.server + it.id }) { lib ->
                                                 var coverLoaded by remember(lib.imageUrl) { mutableStateOf(false) }
                                                 // 纯净封面呈现（不叠标题遮罩避免挡住封面自带文字），左上角展示服务器品牌图标，右上角展示入库数量；与继续观看/本周趋势共用 16:9 尺寸。
                                                 Box(
@@ -1827,6 +1971,30 @@ fun DiscoverScreen(
                                                             onSuccess = { coverLoaded = true },
                                                             onError = { coverLoaded = false },
                                                         )
+                                                    }
+                                                    val isLocalLib = lib.serverType.equals("local", ignoreCase = true) ||
+                                                        lib.server == LOCAL_LIBRARY
+                                                    if (isLocalLib && coverLoaded) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .align(Alignment.BottomCenter)
+                                                                .fillMaxWidth()
+                                                                .background(
+                                                                    Brush.verticalGradient(
+                                                                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
+                                                                    ),
+                                                                )
+                                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                                        ) {
+                                                            Text(
+                                                                text = lib.name,
+                                                                color = Color.White,
+                                                                fontSize = 14.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
                                                     }
                                                     if (lib.server.isNotBlank()) {
                                                         Box(

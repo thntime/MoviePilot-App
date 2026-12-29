@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -51,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.moviepilot.rustbridge.MediaCardItem
+import com.moviepilot.rustbridge.MediaLibraryStatusDto
 import com.moviepilot.rustbridge.MediaServerBrowseItemDto
 import com.moviepilot.rustbridge.MediaServerItemDetailDto
 import com.moviepilot.rustbridge.MoviePilotRepository
@@ -58,6 +60,10 @@ import com.moviepilot.rustbridge.SubscribeItemDto
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+
+/** 发现页仅使用当前成员获准访问的完整媒体库定位，不根据片名猜测服务器。 */
+internal fun MediaLibraryStatusDto.tvLibraryTarget(): MediaLibraryStatusDto? =
+    takeIf { inLibrary && itemId.isNotBlank() && server.isNotBlank() }
 
 /**
  * Android TV 媒体详情（严格对标 Apple TV 14-detail & 15-detail-season 三层结构）：
@@ -89,9 +95,13 @@ fun TvMediaDetailScreen(
     var loading by remember { mutableStateOf(true) }
     var isFavorite by remember { mutableStateOf(false) }
     var isSubscribed by remember { mutableStateOf(false) }
+    var libraryMatch by remember(itemId, server, fallbackMedia) { mutableStateOf<MediaLibraryStatusDto?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(itemId, server, fallbackMedia?.title) {
+    LaunchedEffect(itemId, server, fallbackMedia) {
+        detail = null
+        mediaDetail = fallbackMedia
+        isSubscribed = false
         loading = true
         selectedSeason = null
         seasonEpisodes = emptyList()
@@ -133,8 +143,14 @@ fun TvMediaDetailScreen(
             val enriched = runCatching { repository.fetchMediaDetail(fallbackMedia) }.getOrNull() ?: fallbackMedia
             mediaDetail = enriched
             onBackdropChanged(enriched.backdropPath?.takeIf { it.isNotBlank() } ?: enriched.posterPath)
-            val subState = runCatching { repository.checkMediaSubscribed(enriched) }.getOrNull()
-            isSubscribed = subState?.first == true
+            // 保留完整来源与条目编号。只读本次成员查询，不把发现缓存当成播放权限。
+            val status = runCatching {
+                repository.checkMediaInLibraryStatus(
+                    enriched.copy(inLibrary = false, serverItemId = null, serverName = null),
+                )
+            }.getOrNull()
+            libraryMatch = status?.tvLibraryTarget()
+            isSubscribed = status?.subscribed ?: runCatching { repository.checkMediaSubscribed(enriched).first }.getOrDefault(false)
         }
         loading = false
     }
@@ -263,7 +279,9 @@ fun TvMediaDetailScreen(
     val year = detail?.year?.takeIf { it.isNotBlank() } ?: mediaDetail?.year.orEmpty()
     val rating = detail?.rating ?: mediaDetail?.voteAverage?.takeIf { it > 0.0 }
     val genres = detail?.genres.orEmpty().take(2)
-    val serverLabel = detail?.server?.takeIf { it.isNotBlank() } ?: server
+    val rawServerLabel = detail?.server?.takeIf { it.isNotBlank() } ?: server
+    val serverLabel = if (rawServerLabel == "MoviePilot Local") "本地" else rawServerLabel
+    var isPlayed by remember(detail?.itemId, detail?.played) { mutableStateOf(detail?.played == true) }
 
     // 第一层：对标 Apple TV 14-detail（全幅无模糊背景 + 顶部左返回右服务器徽章 + 极简文字 Hero + 分季/演职员/你可能喜欢）
     LazyColumn(
@@ -372,7 +390,9 @@ fun TvMediaDetailScreen(
                                     text = "浏览分季（${seasons.size} 季）",
                                     icon = Icons.Rounded.PlayArrow,
                                     primary = true,
-                                    onClick = { selectedSeason = seasons.first() },
+                                    onClick = {
+                                        selectedSeason = seasons.firstOrNull { (it.seasonNumber ?: 0) >= 1 } ?: seasons.first()
+                                    },
                                 )
                             }
                             boxsetItems.isNotEmpty() -> {
@@ -388,7 +408,7 @@ fun TvMediaDetailScreen(
                             }
                             else -> {
                                 TvGlassPillButton(
-                                    text = "立即播放",
+                                    text = if (srvDetail.playedPercentage > 0.0 && !isPlayed) "继续播放" else "立即播放",
                                     icon = Icons.Rounded.PlayArrow,
                                     primary = true,
                                     onClick = {
@@ -397,6 +417,24 @@ fun TvMediaDetailScreen(
                                 )
                             }
                         }
+
+                        TvGlassPillButton(
+                            text = if (isPlayed) "已看" else "标为已看",
+                            icon = if (isPlayed) Icons.Rounded.CheckCircle else Icons.Rounded.Check,
+                            onClick = {
+                                scope.launch {
+                                    val target = !isPlayed
+                                    isPlayed = target
+                                    val result = repository.setMediaServerPlayed(srvDetail.server, srvDetail.itemId, target)
+                                    statusBanner = if (result.isSuccess) {
+                                        if (target) "已标记为已看" else "已标记为未看"
+                                    } else {
+                                        isPlayed = !target
+                                        "观看状态更新失败"
+                                    }
+                                }
+                            },
+                        )
 
                         TvGlassPillButton(
                             text = if (isFavorite) "已收藏" else "收藏",
@@ -417,10 +455,18 @@ fun TvMediaDetailScreen(
                         )
                     } else if (mediaDetail != null) {
                         val card = mediaDetail!!
+                        libraryMatch?.let { match ->
+                            TvGlassPillButton(
+                                text = "打开媒体库",
+                                icon = Icons.Rounded.PlayArrow,
+                                primary = true,
+                                onClick = { onOpenServerItem(match.itemId, match.server, card.title, card.posterPath) },
+                            )
+                        }
                         TvGlassPillButton(
                             text = if (isSubscribed) "取消订阅" else "添加订阅",
                             icon = if (isSubscribed) Icons.Rounded.CheckCircle else Icons.Rounded.BookmarkAdd,
-                            primary = !isSubscribed,
+                            primary = libraryMatch == null && !isSubscribed,
                             destructive = isSubscribed,
                             onClick = {
                                 scope.launch {
