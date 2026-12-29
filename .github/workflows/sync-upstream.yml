@@ -109,7 +109,12 @@ jobs:
           if git diff --quiet; then
             echo "版本字段已同步"
           else
-            git add VERSION BUILD_NUMBER android/gradle.properties harmony/AppScope/app.json5 ios/project.yml ios/MoviePilot.xcodeproj/project.pbxproj
+            # iOS 工程文件可能已被上游删除，只添加实际存在的版本字段文件。
+            for file in VERSION BUILD_NUMBER android/gradle.properties harmony/AppScope/app.json5 ios/project.yml ios/MoviePilot.xcodeproj/project.pbxproj; do
+              if [ -e "$file" ]; then
+                git add -- "$file"
+              fi
+            done
             git commit -m "chore(version): 同步四段版本号与三端平台字段"
           fi
 
