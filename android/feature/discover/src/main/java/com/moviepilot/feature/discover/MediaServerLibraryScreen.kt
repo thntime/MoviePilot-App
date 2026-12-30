@@ -204,7 +204,9 @@ fun MediaServerLibraryScreen(
         keyword = committedSearch,
     )
     val pager = remember(repository, query) {
-        MediaServerBrowsePager { startIndex -> query.fetchPage(repository, startIndex) }
+        MediaServerBrowsePager(boundLocalLibrary = query.server == "MoviePilot Local") { startIndex ->
+            query.fetchPage(repository, startIndex)
+        }
     }
     val browseState by pager.state.collectAsState()
     val items = remember(browseState.items, musicFeatureEnabled) {
@@ -214,7 +216,8 @@ fun MediaServerLibraryScreen(
     val isLoading = browseState.isLoading
     val isLoadingMore = browseState.isLoadingMore
     var serverSwitchGeneration by remember { mutableStateOf(0) }
-    var isLoadingLibraries by remember { mutableStateOf(true) }
+    val hasInitialTarget = initialLibrary.server.isNotBlank() && initialLibrary.id.isNotBlank()
+    var isLoadingLibraries by remember(initialLibrary) { mutableStateOf(!hasInitialTarget) }
     var isRefreshing by remember(pager) { mutableStateOf(false) }
     var statusTip by remember { mutableStateOf<String?>(null) }
     val haptic = LocalHapticFeedback.current
@@ -322,18 +325,33 @@ fun MediaServerLibraryScreen(
     LaunchedEffect(repository, musicFeatureEnabled) {
         if (!musicFeatureEnabled && isMusicLib) { onBack(); return@LaunchedEffect }
         coroutineScope {
-            isLoadingLibraries = true
-            clients = repository.fetchMediaServerClients().filter { musicFeatureEnabled || it.type.lowercase() != "navidrome" }
-            if (clients.isNotEmpty() && clients.none { it.name == activeServer }) {
-                val matched = clients.firstOrNull { it.name.equals(activeServer, ignoreCase = true) }
-                    ?: clients.firstOrNull { it.type.equals(activeServer, ignoreCase = true) }
-                    ?: clients.first()
+            if (activeServer.isBlank() || activeLibraryId.isBlank()) {
+                isLoadingLibraries = true
+            }
+            val clientsDef = async {
+                repository.fetchMediaServerClients().filter { musicFeatureEnabled || it.type.lowercase() != "navidrome" }
+            }
+            val initialLibrariesDef = if (activeServer.isNotBlank()) {
+                async { repository.fetchMediaServerLibraries(activeServer).filter { repository.allowsMediaType(it.type) } }
+            } else null
+
+            val loadedClients = clientsDef.await()
+            clients = loadedClients
+            val serverBeforeResolve = activeServer
+            if (loadedClients.isNotEmpty() && loadedClients.none { it.name == activeServer }) {
+                val matched = loadedClients.firstOrNull { it.name.equals(activeServer, ignoreCase = true) }
+                    ?: loadedClients.firstOrNull { it.type.equals(activeServer, ignoreCase = true) }
+                    ?: loadedClients.first()
                 activeServer = matched.name
                 activeServerType = matched.type
             } else {
-                clients.firstOrNull { it.name == activeServer }?.let { activeServerType = it.type }
+                loadedClients.firstOrNull { it.name == activeServer }?.let { activeServerType = it.type }
             }
-            libraries = repository.fetchMediaServerLibraries(activeServer.ifBlank { null }).filter { repository.allowsMediaType(it.type) }
+            libraries = if (initialLibrariesDef != null && activeServer == serverBeforeResolve) {
+                initialLibrariesDef.await()
+            } else {
+                repository.fetchMediaServerLibraries(activeServer.ifBlank { null }).filter { repository.allowsMediaType(it.type) }
+            }
             isLoadingLibraries = false
             val matchingLibrary = libraries.firstOrNull { it.id == activeLibraryId }
             if (matchingLibrary != null) {
@@ -421,7 +439,7 @@ fun MediaServerLibraryScreen(
             (layout.visibleItemsInfo.lastOrNull()?.index ?: -1) to layout.totalItemsCount
         }) { state, (lastVisible, totalVisible) ->
             state.nextStartIndex.takeIf {
-                !state.isLoading && !state.isLoadingMore && state.hasMore &&
+                !state.paged && !state.isLoading && !state.isLoadingMore && state.hasMore &&
                     state.items.isNotEmpty() && totalVisible >= state.items.size &&
                     lastVisible >= totalVisible - 6
             }
@@ -1023,14 +1041,25 @@ fun MediaServerLibraryScreen(
                         }
                         }
                     }
-                    if (isLoadingMore) {
+                }
+                if (browseState.paged && browseState.hasMore && !isLoading) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        Button(
+                            enabled = !isLoadingMore,
+                            onClick = {
+                                jumpJob?.cancel()
+                                jumpJob = scope.launch { jumpTarget = pager.loadMore() }
+                            },
+                        ) { Text(strings.text("加载下一页")) }
+                    }
+                }
+                if (isLoadingMore) {
                         nativePosterGridSkeletonItems(
                             columns = columns,
                             count = columns,
                             aspectRatio = if (isMusicLib) 1f else 2f / 3f,
-                            inPanel = isMusicLib,
-                        )
-                    }
+                        inPanel = isMusicLib,
+                    )
                 }
             }
             }

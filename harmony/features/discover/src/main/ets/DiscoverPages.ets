@@ -644,6 +644,9 @@ export struct HarmonyDiscoverPage {
   @State private scrollOffsetY: number = 0;
   @State private heroItems: MpMediaItem[] = [];
   @State private heroRatings: Record<string, MpMediaRatingBadge[]> = {};
+  private activeHeroIndex: number = 0;
+  private enrichedHeroIds: Set<string> = new Set<string>();
+  private heroRatingTimerId: number = -1;
   @State private trendingItems: MpMediaItem[] = [];
   @State private continueItems: MpMediaItem[] = [];
   @State private libraries: MpMediaServerLibrary[] = [];
@@ -696,6 +699,10 @@ export struct HarmonyDiscoverPage {
       MoviePilotRepository.shared().accountStorageScope(), '');
     this.modules = HarmonyAppearanceStore.parseModules(this.modulesRaw, DEFAULT_DISCOVER_MODULES);
     this.loadData();
+  }
+
+  aboutToDisappear(): void {
+    this.cancelPendingHeroRatingTimer();
   }
 
   /** 返回当前窗口宽度下发现页横向 16:9 封面卡统一宽度（继续观看、本周趋势、我的媒体库共用）。 */
@@ -789,21 +796,23 @@ export struct HarmonyDiscoverPage {
     this.loadOptionalModulesIfNeeded();
   }
 
-  /** 同步实例策略后并行读取发现内容，回执按最新策略过滤音乐。 */
+  /** 并发读取发现内容并异步合并全局策略，避免首屏被策略请求串行阻塞。 */
   private async loadData(): Promise<void> {
     const discovery = ++this.discoveryRevision;
+    this.cancelPendingHeroRatingTimer();
+    this.enrichedHeroIds.clear();
     this.loading = true;
     const repo = MoviePilotRepository.shared();
     try {
-      await repo.fetchGlobalAgentPolicy();
-      if (discovery !== this.discoveryRevision) { return; }
       const res = await Promise.all([
         repo.fetchRecommend('tmdb_trending'),
         repo.fetchRecommend('tmdb_movies'),
         repo.fetchRecommend('tmdb_tvs'),
         this.musicEnabled ? repo.fetchMusicFeed('douban', 1) : Promise.resolve<MpMusicAlbum[]>([]),
         repo.fetchRecommendSources(),
-        this.refreshMediaRows(discovery), this.refreshFavorites()
+        this.refreshMediaRows(discovery),
+        this.refreshFavorites(),
+        repo.fetchGlobalAgentPolicy(30_000).catch((): null => null)
       ]);
       if (discovery !== this.discoveryRevision) { return; }
       this.trendingItems = res[0].slice(0, 14);
@@ -819,42 +828,76 @@ export struct HarmonyDiscoverPage {
     }
     if (discovery !== this.discoveryRevision) { return; }
     this.loading = false;
-    this.enrichHeroRatings();
+    this.scheduleCurrentHeroRatingEnrichment(discovery);
     await this.loadOptionalModulesIfNeeded();
   }
 
-  private enrichHeroRatings(): void {
-    const repo = MoviePilotRepository.shared();
-    const heroes = this.heroItems.slice(0, 6);
-    for (let i = 0; i < heroes.length; i++) {
-      const h = heroes[i];
-      repo.fetchMultiSourceRatings(h).then((badges: MpMediaRatingBadge[]) => {
-        if (badges.length > 0) {
-          const nextMap: Record<string, MpMediaRatingBadge[]> = {};
-          const keys = Object.keys(this.heroRatings);
-          for (let k = 0; k < keys.length; k++) {
-            nextMap[keys[k]] = this.heroRatings[keys[k]];
-          }
-          nextMap[h.id] = badges;
-          this.heroRatings = nextMap;
-        }
-      }).catch(() => {});
+  /** 取消尚未触发的延迟 Hero 多源评分补全任务。 */
+  private cancelPendingHeroRatingTimer(): void {
+    if (this.heroRatingTimerId >= 0) {
+      clearTimeout(this.heroRatingTimerId);
+      this.heroRatingTimerId = -1;
     }
   }
 
+  /** 延迟 250ms 仅为当前可见 Hero 幻灯片补全多源评分，其余幻灯片在轮播切换时按需补全。 */
+  private scheduleCurrentHeroRatingEnrichment(expectedRevision: number): void {
+    this.cancelPendingHeroRatingTimer();
+    if (this.heroItems.length === 0) { return; }
+    const targetIndex = this.activeHeroIndex >= 0 && this.activeHeroIndex < this.heroItems.length ? this.activeHeroIndex : 0;
+    this.heroRatingTimerId = setTimeout(() => {
+      this.heroRatingTimerId = -1;
+      if (expectedRevision === this.discoveryRevision) {
+        this.enrichHeroRatingAt(targetIndex, expectedRevision);
+      }
+    }, 250);
+  }
+
+  /** 按需为单张 Hero 幻灯片补全多源评分，避免冷启动对全部 6 张幻灯片齐发 18 路评分请求。 */
+  private enrichHeroRatingAt(index: number, expectedRevision: number = this.discoveryRevision): void {
+    if (index < 0 || index >= this.heroItems.length) { return; }
+    const h = this.heroItems[index];
+    if (!h || !h.id || this.enrichedHeroIds.has(h.id) || this.heroRatings[h.id]) { return; }
+    this.enrichedHeroIds.add(h.id);
+    const repo = MoviePilotRepository.shared();
+    repo.fetchMultiSourceRatings(h).then((badges: MpMediaRatingBadge[]) => {
+      if (expectedRevision !== this.discoveryRevision) { return; }
+      if (badges.length > 0) {
+        const nextMap: Record<string, MpMediaRatingBadge[]> = {};
+        const keys = Object.keys(this.heroRatings);
+        for (let k = 0; k < keys.length; k++) {
+          nextMap[keys[k]] = this.heroRatings[keys[k]];
+        }
+        nextMap[h.id] = badges;
+        this.heroRatings = nextMap;
+      }
+    }).catch(() => {});
+  }
+
+  /** 并发拉取豆瓣正在热映、豆瓣 Top250 与全部已启用插件推荐模块，消除串行瀑布等待。 */
   private async loadOptionalModulesIfNeeded(): Promise<void> {
     const repo = MoviePilotRepository.shared();
     const showShowing = this.modules.some((m: CustomModulePref) => m.id === 'douban_showing' && m.enabled);
     const showTop250 = this.modules.some((m: CustomModulePref) => m.id === 'douban_top250' && m.enabled);
-    if (showShowing && this.doubanShowing.length === 0) {
-      try { this.doubanShowing = (await repo.fetchDoubanShowing(1)).slice(0, 14); } catch { /* ignore */ }
-    }
-    if (showTop250 && this.doubanTop250.length === 0) {
-      try { this.doubanTop250 = (await repo.fetchDoubanTop250(1)).slice(0, 14); } catch { /* ignore */ }
-    }
     const enabledPluginMods = this.modules.filter((m: CustomModulePref) =>
       m.enabled && MoviePilotRepository.allowsMediaType(m.subtitle ?? '') && m.id.startsWith('plugin_recommend:') && Boolean(m.apiPath && m.apiPath.length > 0)
     );
+
+    const tasks: Promise<void>[] = [];
+    if (showShowing && this.doubanShowing.length === 0) {
+      tasks.push(
+        repo.fetchDoubanShowing(1).then((items: MpMediaItem[]): void => {
+          this.doubanShowing = items.slice(0, 14);
+        }).catch((): void => {})
+      );
+    }
+    if (showTop250 && this.doubanTop250.length === 0) {
+      tasks.push(
+        repo.fetchDoubanTop250(1).then((items: MpMediaItem[]): void => {
+          this.doubanTop250 = items.slice(0, 14);
+        }).catch((): void => {})
+      );
+    }
     if (enabledPluginMods.length > 0) {
       const nextMap: Record<string, MpMediaItem[]> = {};
       const existingKeys = Object.keys(this.pluginRails);
@@ -862,22 +905,30 @@ export struct HarmonyDiscoverPage {
         nextMap[existingKeys[k]] = this.pluginRails[existingKeys[k]];
       }
       let changed = false;
-      await Promise.all(enabledPluginMods.map(async (mod: CustomModulePref): Promise<void> => {
+      for (let i = 0; i < enabledPluginMods.length; i++) {
+        const mod = enabledPluginMods[i];
         if (!nextMap[mod.id] || nextMap[mod.id].length === 0) {
-          try {
-            const list = (await repo.fetchRecommendByApiPath(mod.apiPath ?? '', 1)).slice(0, 16);
-            if (list.length > 0) {
-              nextMap[mod.id] = list;
-              changed = true;
-            }
-          } catch {
-            // ignore single plugin rail error
-          }
+          tasks.push(
+            repo.fetchRecommendByApiPath(mod.apiPath ?? '', 1).then((items: MpMediaItem[]): void => {
+              const list = items.slice(0, 16);
+              if (list.length > 0) {
+                nextMap[mod.id] = list;
+                changed = true;
+              }
+            }).catch((): void => {})
+          );
         }
-      }));
-      if (changed) {
-        this.pluginRails = nextMap;
       }
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
+        if (changed) {
+          this.pluginRails = nextMap;
+        }
+        return;
+      }
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
     }
   }
 
@@ -1930,6 +1981,7 @@ export struct HarmonyDiscoverPage {
                           src: hero.backdropUrl,
                           imgWidth: '100%',
                           imgHeight: this.heroHeightVp(),
+                          maxDecodePx: 1280,
                           placeholderColor: HarmonyThemeColors.card(this.isDark)
                         })
                       } else {
@@ -2043,6 +2095,10 @@ export struct HarmonyDiscoverPage {
               .autoPlay(true)
               .interval(5500)
               .indicator(Indicator.dot().selectedColor(this.accentHex).color(this.isDark ? '#55FFFFFF' : '#3D000000'))
+              .onChange((index: number) => {
+                this.activeHeroIndex = index;
+                this.enrichHeroRatingAt(index);
+              })
             } else {
               Column({ space: 10 }) {
                 SymbolGlyph($r('sys.symbol.TV_tv')).fontSize(34).fontColor([mpSecondaryText(this.isDark)])
@@ -2189,6 +2245,7 @@ export struct HarmonyMediaServerLibraryPage {
   @State private loadingMore: boolean = false;
   @State private loadMoreFailed: boolean = false;
   @State private firstStartIndex: number = 0;
+  @State private pagedLocalLibrary: boolean = false;
   private nextStartIndex: number = 0;
   private queryGeneration: number = 0;
   private hasLoadedLibraries: boolean = false;
@@ -2403,6 +2460,7 @@ export struct HarmonyMediaServerLibraryPage {
     this.hasMore = false;
     this.nextStartIndex = 0;
     this.firstStartIndex = 0;
+    this.pagedLocalLibrary = false;
     this.totalCount = 0;
     this.items = [];
     this.committedKeyword = this.keyword.trim();
@@ -2442,6 +2500,7 @@ export struct HarmonyMediaServerLibraryPage {
       const page = await this.fetchBrowsePage(lib, start);
       if (generation !== this.queryGeneration) { return; }
       this.applyBrowsePage(page, start, true);
+      if (this.pagedLocalLibrary) { this.scrollToItem(0); }
     } catch {
       if (generation === this.queryGeneration) { this.loadMoreFailed = true; }
     } finally {
@@ -2539,11 +2598,24 @@ export struct HarmonyMediaServerLibraryPage {
     try {
       const page = await this.fetchBrowsePage(lib, start);
       if (generation !== this.queryGeneration) { return; }
+      if (this.pagedLocalLibrary) {
+        this.applyBrowsePage(page, start, false);
+        this.scrollToItem(0);
+        return;
+      }
+      const anchor = this.items[0]?.id;
       const existing = new Set<string>(this.items.map((item: MpMediaItem) => item.id));
-      const preceding = page.items.filter((item: MpMediaItem) =>
-        !existing.has(item.id) && MoviePilotRepository.allowsMediaType(item.type));
+      const preceding: MpMediaItem[] = [];
+      for (const item of page.items) {
+        if (!existing.has(item.id) && MoviePilotRepository.allowsMediaType(item.type)) {
+          preceding.push(item);
+          existing.add(item.id);
+        }
+      }
       this.items = preceding.concat(this.items);
       this.firstStartIndex = start;
+      const position = this.items.findIndex((item: MpMediaItem) => item.id === anchor);
+      if (position >= 0) { this.scrollToItem(position); }
     } catch {
       if (generation === this.queryGeneration) { this.indexStatus = this.label('加载失败，点击重试'); }
     } finally {
@@ -2558,7 +2630,11 @@ export struct HarmonyMediaServerLibraryPage {
 
   /** 海报按条目编号去重，但总数和续页偏移仍取服务端原始分页数据。 */
   private applyBrowsePage(page: MpMediaServerBrowsePage, start: number, append: boolean): void {
-    const merged: MpMediaItem[] = append ? this.items.slice() : [];
+    if (this.activeLib()?.serverName === 'MoviePilot Local' && page.totalCount > this.pageSize * 6) {
+      this.pagedLocalLibrary = true;
+    }
+    const keepPrevious = append && !this.pagedLocalLibrary;
+    const merged: MpMediaItem[] = keepPrevious ? this.items.slice() : [];
     const seen = new Set<string>(merged.map((item: MpMediaItem) => item.id));
     for (let i = 0; i < page.items.length; i++) {
       const item = page.items[i];
@@ -2568,7 +2644,7 @@ export struct HarmonyMediaServerLibraryPage {
       }
     }
     this.items = merged;
-    if (!append) { this.firstStartIndex = start; }
+    if (!keepPrevious) { this.firstStartIndex = start; }
     this.totalCount = page.totalCount;
     this.nextStartIndex = page.nextStartIndex;
     this.hasMore = page.hasMore && page.nextStartIndex > start;
@@ -2856,6 +2932,16 @@ export struct HarmonyMediaServerLibraryPage {
               }
             }, (it: MpMediaItem) => it.id)
           }
+          if (this.pagedLocalLibrary && this.hasMore && !this.loading && !this.loadingMore && !this.loadMoreFailed) {
+            GridItem() {
+              NativeAdaptivePill({
+                title: this.label('加载下一页'),
+                onTap: () => { this.loadNextPage(); }
+              })
+            }
+            .columnStart(0)
+            .columnEnd(this.posterColsCount() - 1)
+          }
           if (this.loadingMore || this.loadMoreFailed) {
             GridItem() {
               if (this.loadingMore) {
@@ -2892,7 +2978,7 @@ export struct HarmonyMediaServerLibraryPage {
             HarmonyBottomNavScrollBridge.reportReachBoundary('media_library', 'end');
           }
         })
-        .onReachEnd(() => { this.loadNextPage(); })
+        .onReachEnd(() => { if (!this.pagedLocalLibrary) { this.loadNextPage(); } })
       }
       .width('100%')
       .height('100%')
