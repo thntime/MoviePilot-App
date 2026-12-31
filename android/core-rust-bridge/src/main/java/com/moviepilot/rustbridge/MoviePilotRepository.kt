@@ -3103,6 +3103,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             mediaCategory = obj.str("media_category") ?: "",
             customWords = obj.str("custom_words") ?: "",
             date = obj.str("date") ?: "",
+            lastUpdate = obj.str("last_update") ?: "",
             username = obj.str("username") ?: "",
             description = obj.str("description") ?: "",
             startEpisode = obj.int("start_episode"),
@@ -3119,6 +3120,124 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 ?: emptyMap(),
             rawJson = obj.toString(),
         )
+    }
+
+    /** 分页拉取服务端筛选、搜索与排序后的订阅列表；连接旧版后端时自动回退至全量列表本地切片。 */
+    suspend fun fetchSubscriptionsPage(
+        page: Int,
+        count: Int = 20,
+        type: String? = null,
+        status: String? = null,
+        keyword: String? = null,
+        sortMode: SubscribeSortMode = SubscribeSortMode.DATE_DESC,
+        customOrderIds: List<Int> = emptyList(),
+    ): SubscribePageResult {
+        val safePage = page.coerceAtLeast(1)
+        val safeCount = count.coerceIn(1, 200)
+        val cleanKeyword = keyword?.trim().orEmpty()
+        val query = buildList {
+            add("page" to safePage.toString())
+            add("count" to safeCount.toString())
+            add("sort_by" to sortMode.serverSortBy)
+            add("sort_order" to sortMode.serverSortOrder)
+            type?.takeIf { it.isNotBlank() && it != "all" }?.let { add("type" to it) }
+            status?.takeIf { it.isNotBlank() && it != "all" }?.let { add("status" to it) }
+            if (cleanKeyword.isNotEmpty()) add("keyword" to cleanKeyword)
+        }
+        val resp = authedRequest(listOf("subscribe", "page"), query = query, cancellable = true).getOrNull()
+        if (resp != null && resp.status in 200..299) {
+            val parsed = parseOnDefault {
+                val root = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
+                val dataObj = root?.get("data").asObj() ?: root
+                if (dataObj == null || dataObj["items"] == null) return@parseOnDefault null
+                val pageItems = dataObj["items"].asArr().orEmpty().mapNotNull { el ->
+                    el.asObj()?.let(::parseSubscribeItem)
+                }
+                val countsObj = dataObj["type_counts"].asObj()
+                val counts = SubscribeTypeCountsDto(
+                    all = countsObj?.int("all") ?: 0,
+                    movie = countsObj?.int("movie") ?: 0,
+                    tv = countsObj?.int("tv") ?: 0,
+                    music = countsObj?.int("music") ?: 0,
+                )
+                SubscribePageResult(
+                    items = pageItems,
+                    total = dataObj.int("total") ?: pageItems.size,
+                    page = dataObj.int("page") ?: safePage,
+                    count = dataObj.int("count") ?: safeCount,
+                    hasMore = dataObj.bool("has_more") ?: false,
+                    typeCounts = counts,
+                )
+            }
+            if (parsed != null) return parsed
+        }
+        // 兼容旧版后端未提供 `/subscribe/page` 时回退全量列表并按相同条件本地筛选排序切片。
+        val all = fetchSubscriptions(forceRefresh = safePage == 1)
+        val counts = SubscribeTypeCountsDto(
+            all = all.size,
+            movie = all.count { it.type == "电影" },
+            tv = all.count { it.type == "电视剧" },
+            music = all.count { it.type == "音乐" },
+        )
+        val lowered = cleanKeyword.lowercase()
+        val matched = all.filter { sub ->
+            if (!type.isNullOrBlank() && type != "all" && sub.type != type) return@filter false
+            when (status) {
+                "active" -> if (sub.state == "S") return@filter false
+                "paused" -> if (sub.state != "S") return@filter false
+                "pending" -> if (sub.state != "P") return@filter false
+                "best_version" -> if (!sub.bestVersion) return@filter false
+            }
+            if (lowered.isNotEmpty()) {
+                val hit = sub.name.lowercase().contains(lowered) ||
+                    sub.year.lowercase().contains(lowered) ||
+                    sub.username.lowercase().contains(lowered) ||
+                    sub.type.lowercase().contains(lowered) ||
+                    sub.description.lowercase().contains(lowered)
+                if (!hit) return@filter false
+            }
+            true
+        }
+        val orderMap = customOrderIds.withIndex().associate { (idx, id) -> id to idx }
+        val sorted = SubscribeSort.sort(matched, sortMode, orderMap)
+        val start = (safePage - 1) * safeCount
+        val slice = if (start < sorted.size) sorted.subList(start, minOf(start + safeCount, sorted.size)) else emptyList()
+        return SubscribePageResult(
+            items = slice,
+            total = sorted.size,
+            page = safePage,
+            count = safeCount,
+            hasMore = start + slice.size < sorted.size,
+            typeCounts = counts,
+        )
+    }
+
+    /** 读取当前用户指定键名的订阅自定义顺序配置（`GET /api/v1/user/config/{key}`）。 */
+    suspend fun fetchUserConfigOrder(key: String): List<Int> {
+        val resp = authedRequest(listOf("user", "config", key), cancellable = true).getOrNull() ?: return emptyList()
+        if (resp.status !in 200..299) return emptyList()
+        return parseOnDefault {
+            val root = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
+            val dataObj = root?.get("data").asObj() ?: root
+            val values = dataObj?.get("value").asArr().orEmpty()
+            values.mapNotNull { entry ->
+                entry.asObj()?.int("id") ?: entry.asPrim()?.intOrNull
+            }
+        }
+    }
+
+    /** 保存当前用户指定键名的订阅自定义顺序配置（`POST /api/v1/user/config/{key}`）。 */
+    suspend fun saveUserConfigOrder(key: String, ids: List<Int>): Boolean {
+        val payload = JsonArray(ids.map { id -> buildJsonObject { put("id", id) } }).toString()
+        val resp = authedRequest(
+            segments = listOf("user", "config", key),
+            method = "POST",
+            body = payload,
+            cancellable = true,
+        ).getOrNull() ?: return false
+        if (resp.status !in 200..299) return false
+        val root = runCatching { json.parseToJsonElement(resp.body).asObj() }.getOrNull()
+        return root?.bool("success") != false
     }
 
     /** 拉取订阅列表；小组件严格模式下 HTTP 或响应格式失败会抛出异常，避免把空列表误作新快照。 */
@@ -8489,7 +8608,25 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             } else {
                 emptyMap()
             }
-            pluginRows.mapNotNull { el ->
+            parsePluginRows(pluginRows, installedOnly, remoteVueIds, statsMap, ratingsMap)
+        } ?: return null
+        return synchronized(sessionLock) {
+            if (pluginFormAuth(expectedSession) == null) return@synchronized null
+            if (installedOnly) {
+                val ticket = installedReadTicket ?: return@synchronized null
+                if (!completeInstalledPluginListReadLocked(ticket, parsed)) return@synchronized null
+            } else {
+                cachedMarketPlugins = parsed
+            }
+            parsed
+        }
+    }
+
+    /** 复用完整插件协议，分页卡片直接使用本页随附的统计与评分。 */
+    private fun parsePluginRows(
+        pluginRows: JsonArray, installedOnly: Boolean = false, remoteVueIds: Set<String> = emptySet(),
+        statsMap: Map<String, Int> = emptyMap(), ratingsMap: Map<String, Pair<Double, Int>> = emptyMap(),
+    ): List<PluginItemDto> = pluginRows.mapNotNull { el ->
                 val obj = el.asObj() ?: return@mapNotNull null
                 val id = obj.str("id") ?: return@mapNotNull null
                 val rawSourceId = obj.str("source_plugin_id")
@@ -8550,17 +8687,29 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                     releaseSupported = obj.bool("release") ?: false,
                 )
             }.distinctBy { it.id }
-        } ?: return null
-        return synchronized(sessionLock) {
-            if (pluginFormAuth(expectedSession) == null) return@synchronized null
-            if (installedOnly) {
-                val ticket = installedReadTicket ?: return@synchronized null
-                if (!completeInstalledPluginListReadLocked(ticket, parsed)) return@synchronized null
-            } else {
-                cachedMarketPlugins = parsed
-            }
-            parsed
-        }
+
+    /** 按会话读取市场指定页，独立保留已安装插件更新和全目录筛选项。 */
+    suspend fun fetchPluginMarketPage(query: PluginMarketQuery, page: Int, refresh: Boolean = false): PluginMarketPage? {
+        val expected = capturePluginFormSession() ?: return null
+        val auth = synchronized(sessionLock) { pluginFormAuth(expected) } ?: return null
+        val response = authedRequest(
+            listOf("plugin", "market", "page"), query = query.parameters(page, refresh),
+            expectedSession = auth, cancellable = true,
+        ).getOrNull() ?: return null
+        currentCoroutineContext().ensureActive()
+        if (!isPluginFormSessionCurrent(expected) || response.status !in 200..299) return null
+        val root = extractObject(response.body) ?: return null
+        val options = root["options"].asObj()
+        if (page == 1 && options == null) return null
+        /** 只在首屏以服务端完整选项初始化菜单。 */
+        fun values(key: String) = options?.get(key).asArr().orEmpty().mapNotNull { it.asPrim()?.content }
+        return PluginMarketPage(
+            items = parsePluginRows(root["items"].asArr() ?: return null),
+            updates = options?.get("updates").asArr()?.let { parsePluginRows(it) }.orEmpty(),
+            total = root.int("total") ?: return null, revision = root.str("revision") ?: return null,
+            authors = values("authors"), labels = values("labels"), repos = values("repos"),
+            stale = root.bool("stale") == true,
+        )
     }
 
     /** 从市场安装或更新插件（`GET /api/v1/plugin/install/{plugin_id}?repo_url=...&force=...`）。 */

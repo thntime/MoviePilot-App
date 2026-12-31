@@ -169,6 +169,8 @@ export {
   MpChannelManageResult,
   MpNotificationSwitchItem,
   MpSubscribeItem,
+  MpSubscribeTypeCounts,
+  MpSubscribePageResult,
   MpSubscribeOption,
   MpSiteItem,
   MpResourceItem,
@@ -183,6 +185,7 @@ export {
   MpTransferHistoryItem,
   MpTransferHistoryPage,
   MpWorkflowItem,
+  MpPluginMarketPage,
   MpPluginItem,
   MpRecommendSource,
   MpOperationOutcome,
@@ -415,3 +418,17 @@ export {
   parseTvPairingTarget,
   submitTvPairingAuthorization
 } from './src/main/ets/api/TVPairingHelper';
+export {
+  SubscribeSortOption,
+  SubscribeSortableItem,
+  SUBSCRIBE_SORT_OPTIONS,
+  subscribeServerSortBy,
+  subscribeServerSortOrder,
+  subscribeOrderConfigKey,
+  mergeSubscribeOrderIds,
+  availableSubscribeSortOptions,
+  normalizeSubscribeSortMode,
+  parseSubscribeTimestamp,
+  compareSubscribeByDateDesc,
+  sortSubscriptions
+} from './src/main/ets/api/SubscribeSort';
