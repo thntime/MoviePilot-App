@@ -99,6 +99,9 @@ final class TVVideoPlayerController: ObservableObject {
   private var clockTimer: Timer?
   private var progressReportTimer: Timer?
   private var loadTask: Task<Void, Never>?
+  private weak var suspendedVideo: AetherEngine?
+  private var resumeOnActivation = false
+  private var restoringVideo = false
   private var progressReportTask: Task<Void, Never>?
 
   private var currentRequest: TVPlaybackRequest?
@@ -192,16 +195,72 @@ final class TVVideoPlayerController: ObservableObject {
   }
 
   /// 同步遥控器的播放状态与进度上报。
+  private var playbackControl: LocalPlaybackControl?
+
+  /// 新建空会话，也可接管已载入的电视视频内核。
+  init(engine: AetherEngine? = nil) {
+    self.engine = engine
+    isPlaying = engine?.state == .playing
+  }
+
+  /// 在电视进入后台、内核清空解码器之前保存当前会话的播放意图。
+  func rememberVideoForBackground() {
+    suspendedVideo = engine
+    if !restoringVideo { resumeOnActivation = isPlaying }
+  }
+
+  /// tvOS 会在后台释放视频管线，回到前台时先复核授权，再由原引擎恢复进度和选轨。
+  func restoreVideoOnActivation() {
+    guard !didStop, let engine, playbackControl?.validate() != false else { return }
+    defer { suspendedVideo = nil }
+    guard engine.needsForegroundVideoRestore, !restoringVideo else { return }
+    let resume = suspendedVideo === engine && resumeOnActivation
+    restoringVideo = true
+    isBuffering = true
+    loadTask = Task { [weak self, weak engine] in
+      guard let self, let engine, !Task.isCancelled, self.engine === engine else { return }
+      defer { if self.engine === engine { self.restoringVideo = false } }
+      do {
+        try await engine.reloadAtCurrentPosition()
+        guard !Task.isCancelled, self.engine === engine, !self.didStop,
+          self.playbackControl?.validate() != false
+        else { return }
+        self.adjustDelay(audio: true, milliseconds: 0)
+        self.adjustDelay(audio: false, milliseconds: 0)
+        if resume {
+          engine.play()
+          self.setSpeed(self.playbackSpeed)
+        } else {
+          engine.pause()
+        }
+        self.isBuffering = false
+        self.refreshTracks()
+      } catch {
+        guard !Task.isCancelled, self.engine === engine, !self.didStop else { return }
+        self.isPlaying = false
+        self.isBuffering = false
+        self.errorMessage = "播放中断，请重试"
+      }
+    }
+  }
+
+  /// 遥控器恢复播放须先获取新授权。
   func togglePlayPause() {
-    guard let engine else { return }
+    guard let engine, !restoringVideo else { return }
     if isPlaying {
       engine.pause()
+      playbackControl?.pause()
       isPlaying = false
       reportProgress(event: "paused")
     } else {
-      engine.play()
-      isPlaying = true
-      reportProgress(event: "resumed")
+      let play = { [weak self, weak engine] in
+        guard let self, let engine, self.engine === engine else { return }
+        engine.play()
+        self.setSpeed(self.playbackSpeed)
+        self.isPlaying = true
+        self.reportProgress(event: "resumed")
+      }
+      if let playbackControl { playbackControl.resume(play) } else { play() }
     }
   }
 
@@ -385,8 +444,12 @@ final class TVVideoPlayerController: ObservableObject {
 
   /// 退出、换集时先保留停止位置，再关闭视频和环回代理。
   func stop() {
+    playbackControl?.close()
+    playbackControl = nil
     guard !didStop else { return }
     didStop = true
+    suspendedVideo = nil
+    restoringVideo = false
     cancelPreview()
     trackMemory = nil
     loadTask?.cancel()
@@ -449,6 +512,19 @@ final class TVVideoPlayerController: ObservableObject {
       guard !Task.isCancelled else { return }
       currentStreamInfo = info
       progressAPI = api
+      playbackControl = try api.control(
+        info,
+        position: { [weak self] in
+          Int((self?.currentTimeSec ?? 0) * 1000)
+        },
+        terminate: { [weak self] reason in
+          guard let self else { return }
+          self.stop()
+          self.upNextSecondsLeft = nil
+          self.isBuffering = false
+          self.errorMessage = reason ?? "播放授权已结束"
+        })
+      if let lease = info.playbackLease, playbackControl?.start(lease) != true { return }
       chapters = info.navigationChapters
       if let d = info.durationMs, d > 0 {
         durationSec = Double(d) / 1000.0
@@ -617,7 +693,8 @@ final class TVVideoPlayerController: ObservableObject {
       // LoopbackAuthProxy 已负责同源头注入，仅直连非代理地址时再透传 options.httpHeaders
       var options = LoadOptions(audioOnly: false)
       PlaybackEnginePreferences.applyCinemaOptions(&options)
-      options.autoplay = true
+      // 后台重建会沿用该选项，电视首次播放和恢复播放都由控制器显式启动。
+      options.autoplay = false
       options.preferredDecodePath = useSoftware ? .software : .automatic
       options.prepareNativeSubtitles = true
       options.externalSubtitles = playingExtra ? [] : externalSubtitles()
@@ -654,6 +731,8 @@ final class TVVideoPlayerController: ObservableObject {
 
   /// 标题切换和线路重试都先取消旧任务，避免迟到的事件推进新会话。
   private func prepareForReload() {
+    suspendedVideo = nil
+    restoringVideo = false
     cancelPreview()
     loadTask?.cancel()
     clockTimer?.invalidate()
@@ -724,6 +803,7 @@ final class TVVideoPlayerController: ObservableObject {
             self.onRequestNextEpisode?()
           }
         case .error:
+          guard !self.restoringVideo else { return }
           let starting =
             !eng.hasFirstFrameReadyForDisplay || !self.hasReportedStart
             || self.currentTimeSec <= startSec + 2
@@ -996,6 +1076,7 @@ struct TVPlayerView: View {
   let onClose: () -> Void
 
   @StateObject private var controller = TVVideoPlayerController()
+  @Environment(\.scenePhase) private var scenePhase
   @State private var showHUD = true
   @State private var showShelf = false
   @State private var activeShelfTab: ShelfTab = .info
@@ -1099,6 +1180,10 @@ struct TVPlayerView: View {
       }
       controller.start(request: request)
       scheduleHUDHide()
+    }
+    .onChange(of: scenePhase) { previous, phase in
+      if previous == .active { controller.rememberVideoForBackground() }
+      if phase == .active { controller.restoreVideoOnActivation() }
     }
     .onDisappear {
       hudHideTask?.cancel()

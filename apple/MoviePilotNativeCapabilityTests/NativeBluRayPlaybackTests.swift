@@ -137,7 +137,23 @@ final class NativeBluRayPlaybackTests: XCTestCase {
       }
       XCTAssertTrue(engine.hasRenderedFrame, profile)
       XCTAssertGreaterThanOrEqual(engine.currentTimeMs, 500, profile)
-      await engine.stop()?.value
+      let lease = try JSONDecoder().decode(
+        LocalPlaybackLease.self, from: Data(#"{"state":"playing","remaining_ms":250}"#.utf8))
+      let offline = try XCTUnwrap(URL(string: "http://127.0.0.1:1/playback"))
+      var stopped = false
+      let control = LocalPlaybackControl(
+        request: URLRequest(url: offline), session: .shared,
+        position: { engine.currentTimeMs },
+        terminate: { _ in
+          engine.stop()
+          stopped = true
+        })
+      XCTAssertTrue(control.start(lease))
+      try await Task.sleep(for: .milliseconds(500))
+      XCTAssertTrue(stopped)
+      XCTAssertFalse(engine.wantsPlayback)
+      XCTAssertFalse(engine.isReady)
+      XCTAssertTrue(view.subviews.isEmpty)
     }
   }
 
@@ -182,6 +198,66 @@ final class NativeBluRayPlaybackTests: XCTestCase {
     try bytes.write(to: iso)
     XCTAssertEqual(NativeBluRayDisc.sidecarSubtitles(in: disc), [rootSubtitle, nestedSubtitle])
     XCTAssertTrue(NativeBluRayDisc.sidecarSubtitles(in: iso).isEmpty)
+  }
+
+  /// 模拟转场造成的内核暂停与用户主动暂停，再让内核实际回收并重建暂停的视频。
+  func testVideoTransitionAndBackgroundRestorePreserveIntent() async throws {
+    continueAfterFailure = false
+    let file = try unpackDisc()
+    let player = try AetherEngine()
+    player.backgroundTeardownGraceSeconds = 0
+    let engine = AetherPlaybackEngine(player: player)
+    let view = UIView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+    defer {
+      engine.stop()
+      try? FileManager.default.removeItem(at: file)
+    }
+    let disc = try NativeBluRayDisc.read(file)
+    engine.attachVideoContainer(view)
+    engine.load(
+      source: EngineMediaSource(url: file, bluRayPlaylistID: disc.mainPlaylistID),
+      isAudio: false, startPositionMs: 2_000, autoPlay: true, aspectFill: false, rate: 1,
+      subtitle: nil)
+    try await waitForPlayback(engine, after: 2_400, before: 8_000, timeout: .seconds(45))
+    let initial = engine.currentTimeMs
+    player.pause()
+    XCTAssertTrue(engine.wantsPlayback)
+    engine.resumeVideoAfterTransition()
+    try await waitForPlayback(engine, after: initial + 300, before: 10_000)
+
+    engine.pause()
+    engine.resumeVideoAfterTransition()
+    XCTAssertFalse(engine.wantsPlayback)
+    XCTAssertFalse(engine.isPlaying)
+    let pausedAt = engine.currentTimeMs
+    let center = NotificationCenter.default
+    center.post(name: UIApplication.didEnterBackgroundNotification, object: UIApplication.shared)
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !engine.needsVideoRestore && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    center.post(name: UIApplication.willEnterForegroundNotification, object: UIApplication.shared)
+    center.post(name: UIApplication.didBecomeActiveNotification, object: UIApplication.shared)
+    await Task.yield()
+    XCTAssertTrue(engine.needsVideoRestore)
+    engine.restoreVideoIfNeeded()
+    engine.restoreVideoIfNeeded()
+    // 原生路径在载入返回后才完成首次定位，时钟可能短暂为零。等待实际断点并持续核对暂停意图。
+    let restoredBy = ContinuousClock.now + .seconds(30)
+    while !engine.isReady || abs(engine.currentTimeMs - pausedAt) > 1_000,
+      ContinuousClock.now < restoredBy
+    {
+      XCTAssertFalse(engine.wantsPlayback)
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertTrue(engine.isReady)
+    XCTAssertFalse(engine.needsVideoRestore)
+    XCTAssertFalse(engine.isPlaying)
+    XCTAssertEqual(engine.currentTimeMs, pausedAt, accuracy: 1_000)
+    XCTAssertEqual(engine.selectedDiscTitleID, Int(disc.mainPlaylistID))
+    engine.play()
+    try await waitForPlayback(engine, after: pausedAt + 500, before: 11_900)
+    XCTAssertTrue(engine.hasRenderedFrame)
   }
 
   /// 原盘列表含 4 秒和 8 秒章节，第二章在第二段视频内。
@@ -509,7 +585,9 @@ final class NativeBluRayPlaybackTests: XCTestCase {
         source: EngineMediaSource(url: file, bluRayPlaylistID: UInt32(target)),
         isAudio: false, startPositionMs: start, autoPlay: true, aspectFill: false, rate: 1,
         subtitle: nil)
-      try await waitForPlayback(engine, after: start + 300, before: start + 3500)
+      // 两次都使用新内核读取原盘，沿用原盘冷启动的等待上限，仍须命中所选标题的断点区间。
+      try await waitForPlayback(
+        engine, after: start + 300, before: start + 3500, timeout: .seconds(45))
       XCTAssertEqual(engine.selectedDiscTitleID, target)
       XCTAssertEqual(engine.durationMs, target == main ? 12_000 : 11_000, accuracy: 100)
       XCTAssertTrue(engine.hasRenderedFrame)

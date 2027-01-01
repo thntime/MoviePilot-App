@@ -1190,17 +1190,9 @@ object RustCoreBridge {
         )
     }
 
-    /** 将 `CF_Authorization=<token>` 安全合并到现有同源 Cookie 头（保留 `resource_token` 等其他 Cookie）。 */
+    /** 兼容旧桥接并保留已有 Cookie；Managed OAuth 令牌只通过 `cf-access-token` 发送。 */
     fun mergeCloudflareAccessCookie(existingCookieHeader: String, cfToken: String): String =
-        runCatching { mergeCfAccessCookie(existingCookieHeader, cfToken) }.getOrElse {
-            val clean = cfToken.trim()
-            val parts = existingCookieHeader.split(';')
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.substringBefore('=').trim().equals("CF_Authorization", ignoreCase = true) }
-                .toMutableList()
-            if (clean.isNotEmpty()) parts.add("CF_Authorization=$clean")
-            parts.joinToString("; ")
-        }
+        runCatching { mergeCfAccessCookie(existingCookieHeader, cfToken) }.getOrDefault(existingCookieHeader)
 
     private fun base64UrlNoPad(bytes: ByteArray): String =
         java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
@@ -1761,3 +1753,7 @@ object RustCoreBridge {
         return PasskeyCallbackOutcomeDto(ok = true, finishBodyJson = finishJson)
     }
 }
+
+/** 委托管理的子项只在分类已授权且未单独撤销时可用。 */
+fun PermissionsFfi.allowsManagement(feature: String): Boolean =
+    admin || (manage && features["manage.$feature"] != false)

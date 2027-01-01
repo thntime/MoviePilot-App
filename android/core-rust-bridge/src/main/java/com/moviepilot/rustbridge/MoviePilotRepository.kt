@@ -112,7 +112,12 @@ private class LoginAttemptExpiredException : CancellationException("认证尝试
  * - 底层传输通过 Android 原生 OkHttp（ADR-01 + 资源 CookieJar），凭据通过 Android Keystore（ADR-02）；
  * - 所有 JSON 字段访问均采用 JsonNull 免疫扩展（asObj / asArr / asPrim），杜绝后端空字段引发崩溃。
  */
-class MoviePilotRepository internal constructor(context: Context, val secretStore: NativeSecretStore) {
+class MoviePilotRepository internal constructor(
+    context: Context,
+    val secretStore: NativeSecretStore,
+    /** 与播放器共用含深度休眠的单调时钟，清单请求耗时计入播放授权。 */
+    private val playbackElapsedMs: () -> Long = android.os.SystemClock::elapsedRealtime,
+) {
     /** 正式业务统一使用私有文件中断日志与系统 Keystore，不允许退化为内存日志。 */
     constructor(context: Context) : this(context, NativeSecretStore(context.applicationContext))
 
@@ -289,7 +294,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
     /** 后端 `/api/v1/system/global/user` 下发的 `APP_RESOURCE_SEARCH_ENABLE` 状态（默认开启，登出或切服重置为 true）。 */
     val resourceSearchEnabled: StateFlow<Boolean> = _resourceSearchEnabled.asStateFlow()
 
-    private val _appAgentEnabled = MutableStateFlow(true)
+    private val _appAgentEnabled = MutableStateFlow(false)
     /** APP 助手策略独立于服务端 AI 总开关，管理员入口也必须遵循。 */
     val appAgentEnabled: StateFlow<Boolean> = _appAgentEnabled.asStateFlow()
 
@@ -383,7 +388,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         }
         _resourceSearchEnabled.value = true
         _liteEdition.value = false
-        _appAgentEnabled.value = true
+        _appAgentEnabled.value = false
         _musicEnabled.value = true
     }
 
@@ -771,7 +776,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             NativeWidgetSessionStore.clearPrivateData(appContext)
             _resourceSearchEnabled.value = true
             _liteEdition.value = false
-            _appAgentEnabled.value = true
+            _appAgentEnabled.value = false
             _musicEnabled.value = true
             setSession(SessionState.Unconnected)
         }
@@ -1292,7 +1297,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         resourceCookiePrimed = false
         _resourceSearchEnabled.value = true
         _liteEdition.value = false
-        _appAgentEnabled.value = true
+        _appAgentEnabled.value = false
         _musicEnabled.value = true
         val prevImageConfig = globalImageConfig
         globalImageConfig = secretStore.loadGlobalImageConfig(serverUrl) ?: GlobalImageConfigSnapshot()
@@ -4932,14 +4937,18 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
 
         /** 同时核对资源开关与当前仪表板会话的管理权限。 */
         fun downloaderAllowed(): Boolean = _resourceSearchEnabled.value && synchronized(sessionLock) {
-            dashboardResourceAuth(expectedSession)?.permissions?.admin == true
+            dashboardResourceAuth(expectedSession)?.permissions?.allowsManagement("downloading") == true
         }
+
+        /** 下载管理仅授予下载速率，其余系统遥测仍需管理员身份。 */
+        fun metricAllowed(metric: String): Boolean =
+            if (metric == "downloader") downloaderAllowed() else auth.permissions.admin
 
         /** 以固定会话和超时读取单项指标，失效或失败时返回空值。 */
         suspend fun <T> readMetric(metric: String, parse: (String?) -> T?): T? {
             currentCoroutineContext().ensureActive()
             if (!isDashboardResourceSessionCurrent(expectedSession)) return null
-            if (metric == "downloader" && !downloaderAllowed()) return null
+            if (!metricAllowed(metric)) return null
             val response = authedRequest(
                 segments = listOf("dashboard", metric),
                 expectedSession = auth,
@@ -4953,7 +4962,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 return null
             }
             currentCoroutineContext().ensureActive()
-            if (metric == "downloader" && !downloaderAllowed()) return null
+            if (!metricAllowed(metric)) return null
             return if (response.status in 200..299) parse(response.body) else null
         }
 
@@ -4985,7 +4994,14 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         suspend fun readEndpoint(metric: String): NativeHttpResponse? = if (strictWidget) {
             widgetResponseOrThrow(listOf("dashboard", metric))
         } else {
-            authedRequest(listOf("dashboard", metric), cancellable = true).getOrNull()
+            val perms = snapshotAuth?.permissions
+            val allowed = when (metric) {
+                "statistic" -> perms?.library == true
+                "downloader" -> perms?.allowsManagement("downloading") == true
+                "transfer" -> perms?.allowsManagement("history") == true
+                else -> perms?.admin == true
+            }
+            if (allowed) authedRequest(listOf("dashboard", metric), expectedSession = snapshotAuth, cancellable = true).getOrNull() else null
         }
         val (statisticResponse, storageResponse, downloaderResponse, transferResponse, cpuResponse, memoryResponse) = coroutineScope {
             val statDef = async { readEndpoint("statistic") }
@@ -8688,13 +8704,19 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 )
             }.distinctBy { it.id }
 
-    /** 按会话读取市场指定页，独立保留已安装插件更新和全目录筛选项。 */
-    suspend fun fetchPluginMarketPage(query: PluginMarketQuery, page: Int, refresh: Boolean = false): PluginMarketPage? {
+    /** 上游同步只在首屏发送 force，慢速仓库沿用原有的五分钟等待上限。 */
+    suspend fun fetchPluginMarketPage(
+        query: PluginMarketQuery,
+        page: Int,
+        refresh: PluginMarketRefresh = PluginMarketRefresh.NONE,
+    ): PluginMarketPage? {
         val expected = capturePluginFormSession() ?: return null
         val auth = synchronized(sessionLock) { pluginFormAuth(expected) } ?: return null
+        val timeout = if (page == 1 && refresh == PluginMarketRefresh.UPSTREAM) 300L else null
         val response = authedRequest(
             listOf("plugin", "market", "page"), query = query.parameters(page, refresh),
             expectedSession = auth, cancellable = true,
+            readTimeoutSeconds = timeout, callTimeoutSeconds = timeout,
         ).getOrNull() ?: return null
         currentCoroutineContext().ensureActive()
         if (!isPluginFormSessionCurrent(expected) || response.status !in 200..299) return null
@@ -9843,6 +9865,34 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         return RustCoreBridge.buildEndpointUrl(auth.serverUrl, listOf("storage", "download"))
     }
 
+    /** 仅由清单开启受控模式。认证变更及明确拒绝是终态，网络异常不能推迟截止。 */
+    private fun localLease(obj: JsonObject, auth: SessionState.Authenticated, opened: Long): LocalPlaybackLease? {
+        val grant = obj["playback_lease"].asObj() ?: return null
+        val id = obj.str("play_session_id").orEmpty()
+        val duration = grant.int("remaining_ms")?.takeIf { it in 1..15000 && id.isNotBlank() } ?: 0
+        return LocalPlaybackLease(opened + duration, grant.str("reason")) { action, seq, pos ->
+            val body = action?.let {
+                buildJsonObject {
+                    put("action", it)
+                    put("sequence", seq)
+                    put("position_ms", pos.coerceAtLeast(0))
+                }.toString()
+            }
+            val result = authedRequest(
+                listOf("mediaserver", "playback", id), method = if (body == null) "GET" else "POST",
+                body = body, expectedSession = auth, callTimeoutSeconds = if (body == null) 13L else 4L,
+                cancellable = true,
+            ).getOrNull()
+            if (_session.value !== auth || result?.status in listOf(401, 403, 404)) {
+                PlaybackReceipt("stopped", 0, "播放授权已失效")
+            } else if (result?.status == 200) {
+                extractObject(result.body)?.let {
+                    PlaybackReceipt(it.str("state").orEmpty(), it.int("remaining_ms")?.toLong() ?: 0, it.str("reason"))
+                }
+            } else null
+        }
+    }
+
     /** 拉取媒体服务器真实直放流与外挂字幕清单（`GET /api/v1/mediaserver/stream-info`）；优先直连可达路由，失败自动回退后台中转。 */
     suspend fun fetchVideoStreamInfo(
         itemId: String,
@@ -9859,10 +9909,11 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             playbackProgressReporter.beforeManifest(this, itemId)
             if (_session.value !== auth) return null
         }
+        val opened = playbackElapsedMs()
         val resp = authedRequest(
             segments = listOf("mediaserver", "stream-info"),
             expectedSession = auth,
-            query = q,
+            query = q + ("playback_control" to "1"),
             extraHeaders = playbackProgressReporter.clientHeaders(),
         ).getOrNull() ?: return null
         if (resp.status !in 200..299 || _session.value !== auth) return null
@@ -9902,6 +9953,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             server = resolvedServer,
             serverType = obj.str("server_type").orEmpty(),
             mediaSourceId = obj.str("media_source_id") ?: mediaSourceId,
+            playbackLease = localLease(obj, auth, opened),
             playSessionId = obj.str("play_session_id")?.takeIf { it.isNotBlank() },
             progressSyncMode = obj.str("progress_sync_mode")?.takeIf { it.isNotBlank() },
             mediaType = obj.str("media_type") ?: "video",
@@ -9951,8 +10003,10 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
         val parts = mutableListOf("\"title\":\"${esc(title)}\"")
         if (!artist.isNullOrBlank()) parts += "\"artist\":\"${esc(artist)}\""
         if (!album.isNullOrBlank()) parts += "\"album\":\"${esc(album)}\""
+        val opened = playbackElapsedMs()
         val resp = authedRequest(
             segments = listOf("mediaserver", "stream-info", "music"),
+            query = listOf("playback_control" to "1"), expectedSession = auth,
             method = "POST",
             body = "{${parts.joinToString(",")}}",
             extraHeaders = playbackProgressReporter.clientHeaders(),
@@ -9981,6 +10035,7 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
             server = resolvedServer,
             serverType = obj.str("server_type").orEmpty(),
             mediaSourceId = obj.str("media_source_id"),
+            playbackLease = localLease(obj, auth, opened),
             playSessionId = obj.str("play_session_id")?.takeIf { it.isNotBlank() },
             progressSyncMode = obj.str("progress_sync_mode")?.takeIf { it.isNotBlank() },
             mediaType = "audio",
@@ -10986,16 +11041,17 @@ class MoviePilotRepository internal constructor(context: Context, val secretStor
                 val (lite, policy) = parseOnDefault {
                     val obj = extractObject(resp.body)
                     val isLite = obj?.str("APP_EDITION") == "lite"
+                    val canUseAgent = startingAuth?.permissions?.agent == true
                     val parsed = if (obj == null) {
                         AgentGlobalPolicyDto()
                     } else {
                         AgentGlobalPolicyDto(
-                            enabled = !isLite && obj.bool("AI_AGENT_ENABLE") == true,
+                            enabled = canUseAgent && !isLite && obj.bool("AI_AGENT_ENABLE") == true,
                             hideEntry = obj.bool("AI_AGENT_HIDE_ENTRY") == true,
                             defaultPetId = obj.str("AI_AGENT_PET")?.trim().orEmpty(),
                             resourceSearchEnabled = parseResourceSearchEnable(obj),
                             musicEnabled = parseDefaultEnabledFeature(obj, "MUSIC_ENABLE"),
-                            appAgentEnabled = !isLite && parseDefaultEnabledFeature(obj, "APP_AGENT_ENABLE"),
+                            appAgentEnabled = canUseAgent && !isLite && parseDefaultEnabledFeature(obj, "APP_AGENT_ENABLE"),
                         )
                     }
                     isLite to parsed

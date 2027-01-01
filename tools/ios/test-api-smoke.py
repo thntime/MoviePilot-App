@@ -90,7 +90,7 @@ def main():
                              "testNativeSubscriptionGlobalPolicy",
                              "testNativeDownloaderOptionsRetryAndRoundTrip", "testNativeMediaServerSyncRetryAndRoundTrip", "testNativeSiteEditorRoundTrip", "testNativeSitePolicyRoundTrip",
                              "testMediaServerBrowseAndThreeLevelDetail", "testMediaServerSeasonDoesNotWaitForParentDetail",
-                             "testMediaLibraryFullIndexRestoresPreferences",
+                             "testMediaLibraryFullIndexRestoresPreferences", "testLocalLibraryIndexStartsAtFirstMatch",
                              "testNativeSettingsReadFailureNeverWritesDefaults",
                              "testNativeSettingsPartialSaveKeepsDraftAndRetriesOnlyPending",
                              "testNativeDashboardDownloaderReadings", "testNativeDashboardRefreshesBackgroundServicesOnReturn",
@@ -102,7 +102,8 @@ def main():
                              "testNativeDownloadsSubscriptionsAndCalendarFlows",
                              "testNativeCalendarCompletesWeekPaginationAfterRetry",
                              "testNativeSubscriptionAirTimeAndLongPressMenu",
-                             "testIPadLoginAndColdLaunchWithSidebarTabs", "testAdaptiveIPadAndDuoNavigationShowcase",
+                             "testIPhoneLoginAndColdLaunchWithTabs", "testIPadLoginAndColdLaunchWithSidebarTabs",
+                             "testAdaptiveIPadAndDuoNavigationShowcase",
                              "testNativeDiscoverLoadsArtworkAndPaginatedDetail"]
         supported += ["testNativeAgentSteeringAckKeepsMainAndMergesAppliedUser",
                       "testNativeAgentExplicitAckDoneKeepsMainOpen", "testNativeAgentExplicitAckErrorKeepsMainOpen",

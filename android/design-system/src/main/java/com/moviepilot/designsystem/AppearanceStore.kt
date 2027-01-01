@@ -728,6 +728,12 @@ val LocalMoviePilotColors = compositionLocalOf {
 class PlaybackPreferencesStore(context: Context?) {
     private val prefs = context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    /** 播放内核：`mpv`（MPV 全能渲染，默认） / `exo`（ExoPlayer 硬件直出，按需手动切换）。 */
+    var playerEngine by mutableStateOf(
+        prefs?.getString(KEY_PLAYER_ENGINE, "mpv")?.takeIf { it == "exo" || it == "mpv" } ?: "mpv",
+    )
+        private set
+
     /** 解码模式：`hw_auto`（硬解优先） / `sw_force`（强制软解）；兼容迁移旧版 `hw_decode` 布尔开关。 */
     var decodeMode by mutableStateOf(
         prefs?.getString(KEY_DECODE_MODE, null)
@@ -826,6 +832,13 @@ class PlaybackPreferencesStore(context: Context?) {
         prefs?.getBoolean(KEY_BLURAY_DISC_ENABLED, true) ?: true,
     )
         private set
+
+    /** 更新播放内核偏好（`mpv` / `exo`）。 */
+    fun updatePlayerEngine(engine: String) {
+        val normalized = if (engine == "exo") "exo" else "mpv"
+        playerEngine = normalized
+        prefs?.edit()?.putString(KEY_PLAYER_ENGINE, normalized)?.apply()
+    }
 
     /** 更新解码模式偏好（`hw_auto` / `sw_force`）并同步兼容旧版 `hwDecode` 布尔键。 */
     fun updateDecodeMode(mode: String) {
@@ -992,9 +1005,9 @@ class PlaybackPreferencesStore(context: Context?) {
     var infoSplashEnabled by mutableStateOf(prefs?.getBoolean(KEY_INFO_SPLASH_ENABLED, true) ?: true)
         private set
 
-    /** 开播徽章位置：`bottom_end` / `bottom_start` / `top_end` / `top_start`。 */
+    /** 开播徽章位置：`top_end` / `top_start` / `bottom_end` / `bottom_start`。 */
     var infoSplashPosition by mutableStateOf(
-        prefs?.getString(KEY_INFO_SPLASH_POSITION, "bottom_end") ?: "bottom_end",
+        prefs?.getString(KEY_INFO_SPLASH_POSITION, "top_end") ?: "top_end",
     )
         private set
 
@@ -1076,10 +1089,10 @@ class PlaybackPreferencesStore(context: Context?) {
 
     /** 更新开播徽章位置。 */
     fun updateInfoSplashPosition(position: String) {
-        val normalized = if (position in setOf("bottom_end", "bottom_start", "top_end", "top_start")) {
+        val normalized = if (position in setOf("top_end", "top_start", "bottom_end", "bottom_start")) {
             position
         } else {
-            "bottom_end"
+            "top_end"
         }
         infoSplashPosition = normalized
         prefs?.edit()?.putString(KEY_INFO_SPLASH_POSITION, normalized)?.apply()
@@ -1112,7 +1125,7 @@ class PlaybackPreferencesStore(context: Context?) {
         infoSections = p.getString(KEY_INFO_SECTIONS, DEFAULT_INFO_SECTIONS) ?: DEFAULT_INFO_SECTIONS
         infoMenuEnabled = p.getBoolean(KEY_INFO_MENU_ENABLED, true)
         infoSplashEnabled = p.getBoolean(KEY_INFO_SPLASH_ENABLED, true)
-        infoSplashPosition = p.getString(KEY_INFO_SPLASH_POSITION, "bottom_end") ?: "bottom_end"
+        infoSplashPosition = p.getString(KEY_INFO_SPLASH_POSITION, "top_end") ?: "top_end"
         infoSplashColor = p.getString(KEY_INFO_SPLASH_COLOR, "theme") ?: "theme"
         infoSplashSeconds = p.getInt(KEY_INFO_SPLASH_SECONDS, 4)
     }
@@ -1142,6 +1155,7 @@ class PlaybackPreferencesStore(context: Context?) {
 
     companion object {
         const val PREFS_NAME = "mp_playback_prefs_v1"
+        const val KEY_PLAYER_ENGINE = "player_engine"
         const val KEY_DECODE_MODE = "decode_mode"
         const val KEY_BUFFER_PROFILE = "buffer_profile"
         const val KEY_MATCH_FRAME_RATE = "match_frame_rate"

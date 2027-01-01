@@ -3,7 +3,7 @@
   "protocol": "moviepilot.pluginHost",
   "protocolMajor": 2,
   "shellVersion": "dd6d4b928ee04c20",
-  "bundleHash": "cbb290aba1c13d31",
+  "bundleHash": "7ae3232403d9ffd7",
   "entry": "plugin-shell.html",
   "files": {
     "assets/_virtual_mf-localSharedImportMap___mfe_internal__MoviePilot__mf_owner__1-DTn7a3ns.js": {
@@ -51,8 +51,8 @@
       "size": 1654
     },
     "assets/plugin-shell-CXl_BHbD.js": {
-      "sha256": "a8a27783570da3b5cd9f280ea8e4efdab5eddff03eb1e7a0b96bf9070d9d99cc",
-      "size": 467468
+      "sha256": "41ecfbe5558918595ac27421594dcea50734bb3175c1dbdfcecef463d00ee6a9",
+      "size": 467891
     },
     "assets/style-DeQXwV7_.css": {
       "sha256": "6fb28af014a88b5085f66e712f3e0e8793f7a6d034df72f13d146b38f4437842",

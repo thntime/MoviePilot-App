@@ -1,3 +1,4 @@
+import { systemDateTime } from '@kit.BasicServicesKit';
 import { ScrapingPolicy } from './ScrapingPolicy';
 import { SystemPolicy } from './SystemPolicy';
 import { SystemField } from './SystemField';
@@ -966,6 +967,8 @@ export interface MpUserItem {
   permDiscovery?: boolean;
   permSearch?: boolean;
   permSubscribe?: boolean;
+  permLibrary?: boolean;
+  permAgent?: boolean;
   permManage?: boolean;
   rawJson?: string;
 }
@@ -982,6 +985,8 @@ export interface MpUserSavePayload {
   permDiscovery: boolean;
   permSearch: boolean;
   permSubscribe: boolean;
+  permLibrary: boolean;
+  permAgent: boolean;
   permManage: boolean;
   /** 昵称及渠道标识编辑值，仓储仅提交与原始设置不同的字段。 */
   profile?: Record<string, string>;
@@ -1576,6 +1581,20 @@ export interface MpPlaybackChapter {
   imageUrl?: string;
 }
 
+/** 仅使用包含休眠的系统启动时间作为授权基准。 */
+export function playbackNow(): number {
+  return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+}
+
+/** 清单签发时的身份及单调截止。 */
+export interface PlaybackLease {
+  session: string;
+  owner: number;
+  deadline: number;
+  reason: string;
+  state: string;
+}
+
 /** 媒体播放流与鉴权头清单（严禁在 `contentUrl` 拼接 `?token=`，统一经 `headers` 同源携带 `Cookie` + `Authorization`）。 */
 export interface MpVideoStreamInfo {
   itemId: string;
@@ -1595,6 +1614,7 @@ export interface MpVideoStreamInfo {
   artworkUrl: string;
   mediaSourceId: string;
   playSessionId?: string;
+  playbackLease?: PlaybackLease;
   progressSyncMode?: string;
   resumePositionMs: number;
   durationMs: number;
@@ -5387,14 +5407,15 @@ export class MoviePilotRepository {
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
   }
 
-  /** 仅请求管理员可见的速率及累计量，拒绝过期会话、业务失败与非成功响应。 */
+  /** 按下载管理权限请求速率及累计量，拒绝过期会话、业务失败与非成功响应。 */
   async fetchDownloaderSample(): Promise<MpDownloaderSample | null> {
-    if (!this.isSuperuser || !this.token || !MoviePilotRepository.isResourceSearchEnabled()) { return null; }
+    const owner = this.settingsSessionGeneration();
+    if (!this.token || !this.canManageDownload(owner)) { return null; }
     const generation = this.nativePasskeySessionGeneration;
     try {
       const response = await this.get(['dashboard', 'downloader']);
       if (generation !== this.nativePasskeySessionGeneration || response.status !== 200 ||
-        !this.isSuperuser || !MoviePilotRepository.isResourceSearchEnabled()) { return null; }
+        !this.canManageDownload(owner)) { return null; }
       const raw = asRec(parseJsonSafe(response.body));
       if (!raw || (raw['success'] !== undefined && raw['success'] !== true)) { return null; }
       const row = raw['success'] === true ? asRec(raw['data']) : raw;
@@ -5443,7 +5464,11 @@ export class MoviePilotRepository {
 
   /** 拉取仪表盘汇总统计；当资源搜索策略关闭或显式禁用时跳过 `dashboard/downloader` 请求。 */
   async fetchDashboardStats(includeDownloader?: boolean, strictWidget: boolean = false): Promise<MpDashboardStats> {
-    const shouldFetchDownloader = includeDownloader !== false && MoviePilotRepository.isResourceSearchEnabled();
+    const admin = strictWidget || harmonyPermissionAllows(this.permissionState, { category: 'admin' });
+    const library = admin || harmonyPermissionAllows(this.permissionState, { category: 'library' });
+    const history = admin || harmonyPermissionAllows(this.permissionState, { category: 'manage', feature: 'manage.history' });
+    const download = admin || harmonyPermissionAllows(this.permissionState, { category: 'manage', feature: 'manage.downloading' });
+    const shouldFetchDownloader = download && includeDownloader !== false && MoviePilotRepository.isResourceSearchEnabled();
     const stats: MpDashboardStats = {
       movieCount: 0, tvCount: 0, episodeCount: 0, userCount: 0, musicCount: 0,
       movieMonthly: 0, tvMonthly: 0, episodeMonthly: 0, musicMonthly: 0,
@@ -5453,12 +5478,12 @@ export class MoviePilotRepository {
     };
     const emptyDownloaderResp: NativeHttpResponse = { status: 200, body: '{}' };
     const results = await Promise.all([
-      this.get(['dashboard', 'statistic']),
-      this.get(['dashboard', 'storage']),
+      library ? this.get(['dashboard', 'statistic']) : Promise.resolve<NativeHttpResponse>(emptyDownloaderResp),
+      admin ? this.get(['dashboard', 'storage']) : Promise.resolve<NativeHttpResponse>(emptyDownloaderResp),
       shouldFetchDownloader ? this.get(['dashboard', 'downloader']) : Promise.resolve<NativeHttpResponse>(emptyDownloaderResp),
-      this.get(['dashboard', 'memory']),
-      this.get(['dashboard', 'transfer']),
-      this.fetchDashboardScheduleRaw(strictWidget)
+      admin ? this.get(['dashboard', 'memory']) : Promise.resolve<NativeHttpResponse>(emptyDownloaderResp),
+      history ? this.get(['dashboard', 'transfer']) : Promise.resolve<NativeHttpResponse>(emptyDownloaderResp),
+      admin ? this.fetchDashboardScheduleRaw(strictWidget) : Promise.resolve<NativeHttpResponse>(emptyDownloaderResp)
     ]);
     if (strictWidget) {
       const labels = ['仪表盘统计', '存储统计', '下载器统计', '内存统计', '流量统计', '计划任务统计'];
@@ -8238,6 +8263,8 @@ export class MoviePilotRepository {
         permDiscovery: boolVal(perms, 'discovery', true),
         permSearch: boolVal(perms, 'search', true),
         permSubscribe: boolVal(perms, 'subscribe', true),
+        permLibrary: boolVal(perms, 'library', false),
+        permAgent: boolVal(perms, 'agent', false),
         permManage: boolVal(perms, 'manage', false),
         rawJson: JSON.stringify(r)
       });
@@ -8280,13 +8307,17 @@ export class MoviePilotRepository {
     categories['discovery'] = payload.permDiscovery;
     categories['search'] = payload.permSearch;
     categories['subscribe'] = payload.permSubscribe;
+    categories['library'] = payload.permLibrary;
+    categories['agent'] = payload.permAgent;
     categories['manage'] = payload.permManage;
     const search = MoviePilotRepository.isResourceSearchEnabled();
     const music = MoviePilotRepository.isMusicEnabled();
     for (let i = 0; i < userCategories.length; i++) {
       const key = userCategories[i][0];
       if (key === 'search' && !search) { continue; }
-      if (!orig || categories[key] !== boolVal(perms, key, key !== 'manage')) {
+      // 与用户编辑页读入缺省值的口径一致，避免仅更新资料时改写未设置的权限。
+      const defaultEnabled = key === 'discovery' || key === 'search' || key === 'subscribe';
+      if (!orig || categories[key] !== boolVal(perms, key, defaultEnabled)) {
         perms[key] = categories[key];
         merged['permissions'] = perms;
       }
@@ -9071,7 +9102,9 @@ export class MoviePilotRepository {
     r: Record<string, Object>,
     fallbackItemId: string,
     fallbackServer: string,
-    fallbackMediaSourceId: string
+    fallbackMediaSourceId: string,
+    opened: number,
+    owner: number
   ): Promise<MpVideoStreamInfo | null> {
     let rawUrl = strVal(r, 'content_url') || strVal(r, 'url') || strVal(r, 'stream_url') || strVal(r, 'direct_url');
     if (!rawUrl && this.baseUrl.length > 0) {
@@ -9255,6 +9288,7 @@ export class MoviePilotRepository {
       album: strVal(r, 'album'),
       artworkUrl: artworkRaw.length > 0 ? this.resolveImageUrl(artworkRaw) : '',
       mediaSourceId: strVal(r, 'media_source_id', fallbackMediaSourceId),
+      playbackLease: r['playback_lease'] ? this.playbackReceipt(asRec(r['playback_lease']), rawPlaySessionId, owner, opened) : undefined,
       playSessionId: rawPlaySessionId.length > 0 ? rawPlaySessionId : undefined,
       progressSyncMode: rawSyncMode.length > 0 ? rawSyncMode : undefined,
       resumePositionMs: Math.max(0, Math.round(numVal(r, 'resume_position_ms', numVal(r, 'position_ms', 0)))),
@@ -9271,6 +9305,31 @@ export class MoviePilotRepository {
       fileName: strVal(r, 'file_name').trim() || undefined,
       fileSize: r['file_size'] !== undefined && r['file_size'] !== null ? Math.max(0, Math.round(numVal(r, 'file_size', 0))) : undefined
     };
+  }
+
+  /** 非法时长或身份缺失时不允许继续播放。 */
+  private playbackReceipt(record: Record<string, Object> | null, id: string, owner: number, opened: number): PlaybackLease {
+    const duration = numVal(record, 'remaining_ms');
+    const valid = id.length > 0 && Number.isInteger(duration) && duration > 0 && duration <= 15000;
+    return { session: id, owner: owner, deadline: valid ? opened + duration : 0,
+      reason: strVal(record, 'reason'), state: strVal(record, 'state', 'stopped') };
+  }
+
+  /** 仅由原账号发出控制请求，轮询仅用于检测终态。 */
+  async playbackExchange(lease: PlaybackLease, action: string, sequence: number, position: number): Promise<PlaybackLease | null> {
+    const sent = playbackNow();
+    const owner = lease.owner;
+    const id = lease.session;
+    if (owner !== this.settingsSessionGeneration()) { return this.playbackReceipt(null, id, owner, sent); }
+    const fields: Record<string, Object> = { 'action': action, 'sequence': sequence, 'position_ms': Math.max(0, Math.floor(position)) };
+    const parts = ['mediaserver', 'playback', id];
+    const response = action.length > 0 ? await this.postJson(parts, JSON.stringify(fields)) :
+      await this.get(parts, {}, false, undefined, 13000);
+    if (owner !== this.settingsSessionGeneration() || [401, 403, 404].includes(response.status)) {
+      return this.playbackReceipt(null, id, owner, sent);
+    }
+    if (response.status !== 200) { return null; }
+    return this.playbackReceipt(unwrapObject(parseJsonSafe(response.body)), id, owner, sent);
   }
 
   /**
@@ -9294,12 +9353,14 @@ export class MoviePilotRepository {
       await reporter.beforeLocalManifest(this, cleanId);
     }
     if (owner !== this.settingsSessionGeneration()) { return null; }
+    const opened = playbackNow();
+    q['playback_control'] = '1';
     const resp = await this.get(['mediaserver', 'stream-info'], q, false, clientHeaders);
     if (owner !== this.settingsSessionGeneration() || resp.status !== 200) { return null; }
     HarmonyPlaybackProgressReporter.shared().flushPendingStops(this);
     const r = unwrapObject(parseJsonSafe(resp.body));
     if (!r) { return null; }
-    return await this.parseStreamManifestResponse(r, cleanId, server.trim(), mediaSourceId.trim());
+    return await this.parseStreamManifestResponse(r, cleanId, server.trim(), mediaSourceId.trim(), opened, owner);
   }
 
   /**
@@ -9333,6 +9394,9 @@ export class MoviePilotRepository {
       payload['track_number'] = Math.round(trackNumber);
     }
     const clientHeaders = await HarmonyPlaybackProgressReporter.shared().getClientHeaders();
+    const opened = playbackNow();
+    const leaseOwner = this.settingsSessionGeneration();
+    clientHeaders['X-MP-Playback-Control'] = '1';
     let resp = await this.postJson(['mediaserver', 'stream-info', 'music'], JSON.stringify(payload), false, clientHeaders);
     if (resp.status === 422) {
       const legacyPayload: Record<string, string> = { 'title': cleanTitle };
@@ -9344,7 +9408,7 @@ export class MoviePilotRepository {
     HarmonyPlaybackProgressReporter.shared().flushPendingStops(this);
     const r = unwrapObject(parseJsonSafe(resp.body));
     if (!r) { return null; }
-    const parsed = await this.parseStreamManifestResponse(r, '', '', '');
+    const parsed = await this.parseStreamManifestResponse(r, '', '', '', opened, leaseOwner);
     if (parsed) {
       parsed.mediaType = 'audio';
       if (!parsed.title) { parsed.title = cleanTitle; }
@@ -12289,7 +12353,7 @@ export class MoviePilotRepository {
       if (!root) { return null; }
       this.appliedGlobalPolicyRequest = request;
       const lite = strVal(root, 'APP_EDITION') === 'lite';
-      const appAgentEnabled = !lite && parseDefaultEnabledFeature(root, 'APP_AGENT_ENABLE');
+      const appAgentEnabled = this.permissionState.status === 'resolved' && this.permissionState.permissions?.agent === true && !lite && parseDefaultEnabledFeature(root, 'APP_AGENT_ENABLE');
       MoviePilotRepository.setAppAgentEnabled(appAgentEnabled);
       const resourceSearchEnable = parseResourceSearchEnable(root);
       MoviePilotRepository.setAppStorageResourceSearchEnable(resourceSearchEnable);

@@ -628,6 +628,7 @@ struct QuickSubscribeEditorSheetHost {
  */
 @Component
 export struct HarmonyDiscoverPage {
+  @Prop canBrowse: boolean = false;
   @StorageProp(MoviePilotRepository.KEY_LOCAL_LIBRARY_REVISION) @Watch('onLocalLibraryChanged') localLibraryRevision: string = '';
   @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
@@ -735,6 +736,7 @@ export struct HarmonyDiscoverPage {
 
   /** 老请求迟到时保留最新的增删结果，失败时继续显示上一次成功的内容。 */
   private async refreshFavorites(): Promise<void> {
+    if (!this.canBrowse) { return; }
     const revision = ++this.favoriteRevision;
     const repo = MoviePilotRepository.shared();
     const owner = repo.settingsSessionGeneration();
@@ -747,6 +749,7 @@ export struct HarmonyDiscoverPage {
 
   /** 一次加载只取一份服务器顺序。播放事件只替换观看数据，不打断尚在加载的媒体库。 */
   private async refreshMediaRows(discovery?: number): Promise<void> {
+    if (!this.canBrowse) { return; }
     const revision = ++this.mediaRevision;
     const libraryRequest = discovery !== undefined ? ++this.libraryRevision : 0;
     const repo = MoviePilotRepository.shared();
@@ -1769,7 +1772,7 @@ export struct HarmonyDiscoverPage {
   /** 按稳定模块标识渲染当前语言对应的栏目。 */
   @Builder
   renderModuleById(modId: string) {
-    if (modId === 'continue' && this.continueItems.length > 0) {
+    if (this.canBrowse && modId === 'continue' && this.continueItems.length > 0) {
       Column({ space: 12 }) {
         Text(this.label('继续观看'))
           .fontSize(18)
@@ -1921,7 +1924,7 @@ export struct HarmonyDiscoverPage {
         onOpenExplore: (src: string) => this.onOpenExplore(src),
         onQuickEditSub: (sub: MpSubscribeItem) => { this.activeQuickEditor = sub; this.showQuickEditorSheet = true; }
       })
-    } else if (modId === 'latest') {
+    } else if (this.canBrowse && modId === 'latest') {
       DiscoverMediaShelf({
         title: this.label('最新入库'),
         seeAll: this.label('全部'),
@@ -1933,7 +1936,7 @@ export struct HarmonyDiscoverPage {
         onOpenExplore: (src: string) => this.onOpenExplore(src),
         onMediaServerDeleted: (itemId: string, server: string) => this.removeDeletedFromDiscover(itemId, server)
       })
-    } else if (modId === 'favorites') {
+    } else if (this.canBrowse && modId === 'favorites') {
       DiscoverMediaShelf({
         title: this.label('我的收藏'),
         seeAll: this.label('全部'),
@@ -1945,7 +1948,7 @@ export struct HarmonyDiscoverPage {
         onOpenExplore: (src: string) => this.onOpenExplore(src),
         onMediaServerDeleted: (itemId: string, server: string) => this.removeDeletedFromDiscover(itemId, server)
       })
-    } else if (modId === 'libraries') {
+    } else if (this.canBrowse && modId === 'libraries') {
       this.librariesShelf()
     } else if (modId === 'categories') {
       this.categoriesShelf()
@@ -2214,6 +2217,7 @@ function librarySources(libraries: MpMediaServerLibrary[]): string[] {
  */
 @Component
 export struct HarmonyMediaServerLibraryPage {
+  @Prop rootTab: boolean = false;
   @StorageProp(MoviePilotRepository.KEY_MUSIC_ENABLE) @Watch('onMusicPolicyChanged') musicEnabled: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_IS_DARK) isDark: boolean = true;
   @StorageLink(HarmonyAppearanceStore.KEY_ACCENT_HEX) accentHex: string = '#317AF7';
@@ -2230,6 +2234,8 @@ export struct HarmonyMediaServerLibraryPage {
   @State private activeGenre: string = '';
   @State private alphabet: MpMediaServerBrowseIndexEntry[] = [];
   @State private selectedLetter: number = -1;
+  /** 仅在字母栏出现时通知宿主避开右侧的悬浮助手热区。 */
+  onIndexVisibilityChange: (visible: boolean) => void = () => {};
   @State private indexStatus: string = '';
   @State private gridAreaHeight: number = 0;
   private readonly pageSize: number = 20;
@@ -2513,25 +2519,31 @@ export struct HarmonyMediaServerLibraryPage {
   }
 
   /** 名称排序时请求全库字母位置，旧后端继续滚动浏览。 */
-  private async loadAlphabet(lib: MpMediaServerLibrary, generation: number, refresh: boolean): Promise<void> {
+  private async loadAlphabet(lib: MpMediaServerLibrary, generation: number, refresh: boolean,
+    revision: number = this.jumpRevision): Promise<void> {
     if (this.activeSort !== 'SortName') { return; }
     try {
       const index = await MoviePilotRepository.shared().fetchMediaServerBrowseIndex(
         lib, this.committedKeyword, this.activeGenre, refresh
       );
-      if (generation === this.queryGeneration) { this.alphabet = index; }
+      if (generation === this.queryGeneration && revision === this.jumpRevision) { this.alphabet = index; }
     } catch { /* 保留现有海报列表。 */ }
   }
 
-  /** 选中字母后直接定位已加载海报，快速划动时合并远端跳转。 */
+  /** 本地库点按立即定位，远端库继续合并划动期间的请求。 */
   private selectLetter(index: number): void {
-    this.indexStatus = '';
     const letter = this.alphabetLabels[index];
     const entry = this.alphabet.find((row: MpMediaServerBrowseIndexEntry) => row.letter === letter);
+    const lib = this.activeLib();
+    if (!entry || !lib) { return; }
+    this.indexStatus = '';
     const revision = ++this.jumpRevision;
     clearTimeout(this.jumpTimer);
-    if (!entry) { return; }
     this.selectedLetter = index;
+    if (lib.serverName === 'MoviePilot Local') {
+      this.jumpToLetter(letter, revision);
+      return;
+    }
     const visible = this.items.findIndex((item: MpMediaItem) => (item.serverItemId || item.id) === entry.itemId);
     if (visible >= 0) {
       this.scrollToItem(visible);
@@ -2544,33 +2556,33 @@ export struct HarmonyMediaServerLibraryPage {
   private async jumpToLetter(letter: string, revision: number): Promise<void> {
     const lib = this.activeLib();
     if (!lib) { return; }
-    let generation = this.queryGeneration;
+    const local = lib.serverName === 'MoviePilot Local';
+    const generation = this.queryGeneration;
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (generation !== this.queryGeneration || revision !== this.jumpRevision) { return; }
         const entry = this.alphabet.find((row: MpMediaServerBrowseIndexEntry) => row.letter === letter);
         if (!entry) { break; }
-        const start = Math.floor(entry.offset / this.pageSize) * this.pageSize;
-        const page = await this.fetchBrowsePage(lib, start);
-        if (generation !== this.queryGeneration || revision !== this.jumpRevision) { return; }
-        if (page.items.some((item: MpMediaItem) => (item.serverItemId || item.id) === entry.itemId)) {
-          generation = ++this.queryGeneration;
-          this.loading = false;
-          this.loadingMore = false;
-          this.loadMoreFailed = false;
+        const cachedIndex = entry.offset - this.firstStartIndex;
+        const cached = this.items[cachedIndex];
+        if (local && !this.loading && cached && (cached.serverItemId || cached.id) === entry.itemId) {
+          // 保留已加载的后续条目和续页游标，目标位于网格第一列。
+          this.items = this.items.slice(cachedIndex);
+          this.firstStartIndex = entry.offset;
+        } else {
+          const start = local ? entry.offset : Math.floor(entry.offset / this.pageSize) * this.pageSize;
+          const page = await this.fetchBrowsePage(lib, start);
+          if (generation !== this.queryGeneration || revision !== this.jumpRevision) { return; }
+          const position = page.items.findIndex((item: MpMediaItem) =>
+            (item.serverItemId || item.id) === entry.itemId && MoviePilotRepository.allowsMediaType(item.type));
+          if (position < 0 || (local && position !== 0)) {
+            if (attempt === 0) { await this.loadAlphabet(lib, generation, true, revision); }
+            continue;
+          }
           this.applyBrowsePage(page, start, false);
-          this.getUIContext().postFrameCallback({
-            onFrame: (_timestamp: number) => {
-              if (generation === this.queryGeneration && revision === this.jumpRevision) {
-                const position = this.items.findIndex((item: MpMediaItem) => (item.serverItemId || item.id) === entry.itemId);
-                if (position >= 0) { this.scrollToItem(position); }
-              }
-            },
-            onIdle: (_timeLeft: number) => {}
-          });
-          return;
         }
-        if (attempt === 0) { await this.loadAlphabet(lib, generation, true); }
+        this.positionIndex(entry.itemId, revision);
+        return;
       }
     } catch { /* 当前海报仍可继续浏览。 */ }
     if (generation === this.queryGeneration && revision === this.jumpRevision) {
@@ -2579,9 +2591,31 @@ export struct HarmonyMediaServerLibraryPage {
     }
   }
 
+  /** 废弃旧窗口的首屏与续页响应，等网格应用新数据和表头后再滚动。 */
+  private positionIndex(itemId: string, revision: number): void {
+    const generation = ++this.queryGeneration;
+    this.loading = false;
+    this.refreshing = false;
+    this.loadingMore = false;
+    this.loadMoreFailed = false;
+    this.getUIContext().postFrameCallback({
+      onFrame: (_timestamp: number) => {
+        if (generation !== this.queryGeneration || revision !== this.jumpRevision) { return; }
+        const position = this.items.findIndex((item: MpMediaItem) => (item.serverItemId || item.id) === itemId);
+        if (position >= 0) { this.scrollToItem(position); }
+      },
+      onIdle: (_timeLeft: number) => {}
+    });
+  }
+
+  /** 本地库的字母定位直接形成新起点，向下滚动沿用自动续载。 */
+  private showPreviousPage(): boolean {
+    return this.firstStartIndex > 0 && this.activeLib()?.serverName !== 'MoviePilot Local';
+  }
+
   /** 在网格中定位海报，同时计入搜索表头和可能存在的上一页入口。 */
   private scrollToItem(position: number): void {
-    const headerCount = this.firstStartIndex > 0 ? 2 : 1;
+    const headerCount = this.showPreviousPage() ? 2 : 1;
     this.scroller.scrollToIndex(position + headerCount, false, ScrollAlign.START);
   }
 
@@ -2714,6 +2748,7 @@ export struct HarmonyMediaServerLibraryPage {
   build() {
     Column({ space: 8 }) {
       NativeBackHeader({
+        showBack: !this.rootTab,
         title: this.activeLib()?.name ?? '媒体库',
         subtitle: libraryServerLabel(this.activeLib()?.serverName ?? this.initialServerName, harmonyText(this.locale, this.getUIContext(), '本地')),
         hasCustomTrailing: true,
@@ -2835,7 +2870,7 @@ export struct HarmonyMediaServerLibraryPage {
           .columnStart(0)
           .columnEnd(this.posterColsCount() - 1)
 
-          if (this.firstStartIndex > 0) {
+          if (this.showPreviousPage()) {
             GridItem() {
               NativeAdaptivePill({
                 title: this.label('加载上一页'),
@@ -2997,6 +3032,8 @@ export struct HarmonyMediaServerLibraryPage {
           .margin({ right: 1 })
           .accessibilityText(harmonyText(this.locale, this.getUIContext(), '媒体库首字母索引'))
           .id('media-library-index')
+          .onAppear(() => { this.onIndexVisibilityChange(true); })
+          .onDisAppear(() => { this.onIndexVisibilityChange(false); })
           .onSelect((index: number) => { this.selectLetter(index); })
       }
       }
@@ -3635,6 +3672,12 @@ export struct HarmonyGlobalSearchPage {
     this.loadingSources = false;
   }
 
+  /** 分类胶囊保留后端原始下标，隐藏媒体库不改变人物、音乐或合集的请求类型。 */
+  private visibleScopes(): string[] {
+    const canBrowse = MoviePilotRepository.shared().permissionState.permissions?.library === true;
+    return SEARCH_SCOPES.filter((t: string) => (this.musicEnabled || t !== '音乐') && (canBrowse || t !== '媒体库'));
+  }
+
   private currentKindKey(): string {
     return SEARCH_SCOPE_KEYS[Math.min(this.scopeIndex, SEARCH_SCOPE_KEYS.length - 1)];
   }
@@ -3978,11 +4021,11 @@ export struct HarmonyGlobalSearchPage {
       NativeBackHeader({ title: '全局搜索', onBack: () => this.onBack() })
 
       HarmonyPillTabBar({
-        tabs: SEARCH_SCOPES.filter((t: string) => this.musicEnabled || t !== '音乐'),
-        selectedIndex: !this.musicEnabled && this.scopeIndex > 3 ? this.scopeIndex - 1 : this.scopeIndex,
+        tabs: this.visibleScopes(),
+        selectedIndex: this.visibleScopes().indexOf(SEARCH_SCOPES[this.scopeIndex]),
         scrollable: true,
         onSelect: (idx: number) => {
-          this.scopeIndex = !this.musicEnabled && idx >= 3 ? idx + 1 : idx;
+          this.scopeIndex = SEARCH_SCOPES.indexOf(this.visibleScopes()[idx]);
           if (this.query.trim().length > 0) {
             this.runSearch();
           }
