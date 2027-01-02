@@ -347,108 +347,6 @@ class NativeApiRegressionTest {
         }
     }
 
-    /** 刮削按原始映射增量合并，验证默认、旧值、同字段冲突、写后不一致和会话切换。 */
-    @Test fun scrapingPolicyPreservesLegacyValuesAndRequiresReadback() = runBlocking {
-        ApiFixture().use { api ->
-            val writes = CopyOnWriteArrayList<String>()
-            var current = """{"movie_nfo":true,"movie_disc":"always","tv_nfo":false}"""
-            api.route = { ex ->
-                require(ex.requestURI.path == "/a/api/v1/system/setting/ScrapingSwitchs")
-                if (ex.requestMethod == "GET") {
-                    ex.reply(200, """{"success":true,"data":{"value":$current}}""")
-                } else {
-                    writes.add(ex.requestBody.readBytes().toString(Charsets.UTF_8))
-                    if (writes.size == 2) current = writes.last()
-                    ex.reply(200, """{"success":true}""")
-                }
-            }
-            val repo = repository()
-            api.login(repo, "a")
-            val owner = repo.captureGlobalSearchSession()
-            val policy = repo.readScrapingPolicy(owner).getOrThrow()
-            assertEquals(28, policy.initial.size)
-            assertEquals("upgrade", policy.initial["music_lyrics"])
-            assertEquals("overwrite", policy.initial["movie_disc"])
-            assertEquals("skip", policy.initial["tv_nfo"])
-            assertEquals("missingOnly", policy.initial["movie_nfo"])
-            assertEquals(listOf("music_lyrics"), ScrapingForm.fields.filter { "upgrade" in it.options }.map { it.key })
-            val draft = policy.initial + ("movie_nfo" to "skip")
-            assertNull(policy.update(policy.initial + ("music_lyrics" to "skip"), policy, false))
-            assertTrue(repo.saveScrapingPolicy(policy, draft + ("movie_disc" to "upgrade")).isFailure)
-            current = """{"movie_nfo":"overwrite"}"""
-            assertTrue(repo.saveScrapingPolicy(policy, draft).isFailure)
-            assertTrue(writes.isEmpty())
-            current = """{"movie_disc":"always","extension":true,"tv_poster":"overwrite"}"""
-            assertTrue(repo.saveScrapingPolicy(policy, draft).isFailure)
-            assertEquals("""{"movie_disc":"always","extension":true,"tv_poster":"overwrite","movie_nfo":"skip"}""", writes.single())
-            assertEquals("skip", repo.saveScrapingPolicy(policy, draft).getOrThrow().initial["movie_nfo"])
-            assertTrue(repo.saveScrapingPolicy(policy, draft).isSuccess)
-            current = """{"movie_nfo":1}"""
-            assertTrue(repo.readScrapingPolicy(owner).isFailure)
-            current = "null"
-            assertEquals("upgrade", repo.readScrapingPolicy(owner).getOrThrow().initial["music_lyrics"])
-            api.superuser = false
-            api.login(repo, "b")
-            assertTrue(repo.saveScrapingPolicy(policy, draft).isFailure)
-            assertEquals(2, writes.size)
-        }
-    }
-
-    /** 混合模块、旧服务和部分成功重试只写入有效差量，切换账号后禁止提交。 */
-    @Test fun systemPolicyVerifiesReadbackAndKeepsUnknownModules() = runBlocking {
-        ApiFixture().use { api ->
-            val writes = CopyOnWriteArrayList<String>()
-            var cache = true
-            var module = true
-            var mode = "release"
-            var bad = false
-            api.route = { ex ->
-                when {
-                    ex.requestURI.path == "/a/api/v1/system/module-settings" -> ex.reply(200,
-                        """{"success":true,"data":{"modules":[{"id":"test","name":"测试","enabled":$module}]}}""")
-                    ex.requestURI.path != "/a/api/v1/system/env" -> error("unexpected route")
-                    ex.requestMethod == "GET" -> ex.reply(200,
-                        """{"success":true,"data":{"VERSION":"3","MOVIEPILOT_AUTO_UPDATE":"$mode","GLOBAL_IMAGE_CACHE":$cache,"MODULE_ENABLE":{"test":$module,"legacy":false},"GITHUB_TOKEN":null,"WALLPAPER":"custom","DB_TYPE":"postgresql","DB_WAL_ENABLE":false,"LOG_BACKUP_COUNT":2,"LLM_TEMPERATURE":null,"SECURITY_IMAGE_DOMAINS":[]}}""")
-                    else -> {
-                        writes.add(ex.requestBody.readBytes().toString(Charsets.UTF_8))
-                        cache = false
-                        if (writes.size == 2) module = false
-                        ex.reply(200, if (bad) """{"success":false}""" else """{"success":true}""")
-                    }
-                }
-            }
-            val repo = repository()
-            api.login(repo, "a")
-            val owner = repo.captureGlobalSearchSession()
-            val policy = repo.readSystemPolicy(owner).getOrThrow()
-            assertEquals("true", policy.initial["MOVIEPILOT_AUTO_UPDATE"])
-            assertFalse("GITHUB_TOKEN" in policy.initial)
-            assertEquals("custom", policy.initial["WALLPAPER"])
-            val draft = policy.initial + mapOf("GLOBAL_IMAGE_CACHE" to "false", "module:test" to "false", "DB_WAL_ENABLE" to "true")
-            for ((key, value) in mapOf("WALLPAPER" to "bad", "LOG_BACKUP_COUNT" to "0", "NEW_FLAG" to "true")) {
-                assertTrue(repo.saveSystemPolicy(policy, draft + (key to value)).isFailure)
-            }
-            assertTrue(writes.isEmpty())
-            assertTrue(repo.saveSystemPolicy(policy, draft).isFailure)
-            assertEquals("""{"GLOBAL_IMAGE_CACHE":false,"MODULE_ENABLE":{"test":false,"legacy":false}}""", writes.single())
-            val saved = repo.saveSystemPolicy(policy, draft).getOrThrow()
-            assertEquals("""{"MODULE_ENABLE":{"test":false,"legacy":false}}""", writes.last())
-            assertEquals("false", saved.initial["module:test"])
-            cache = true
-            assertTrue(repo.saveSystemPolicy(saved, saved.initial + ("GLOBAL_IMAGE_CACHE" to "true")).isSuccess)
-            assertEquals(2, writes.size)
-            bad = true
-            assertTrue(repo.saveSystemPolicy(saved, saved.initial + ("LOG_BACKUP_COUNT" to "4")).isFailure)
-            mode = "invalid"
-            assertTrue(repo.readSystemPolicy(owner).isFailure)
-            api.superuser = false
-            api.login(repo, "b")
-            assertTrue(repo.saveSystemPolicy(policy, draft).isFailure)
-            assertTrue(repo.readSystemPolicy(repo.captureGlobalSearchSession()).isFailure)
-            assertEquals(3, writes.size)
-        }
-    }
-
     /** 错误信封和重复 ID 不得被当作空站点；流量查询失败时仍可管理站点。 */
     @Test fun siteDirectoryPreservesReadErrorsAndRequiresUniqueIds() = runBlocking {
         ApiFixture().use { api ->
@@ -2697,6 +2595,44 @@ class NativeApiRegressionTest {
         }
     }
 
+    /** 继续观看接口返回音乐、音频或 Navidrome 条目时必须过滤，仅保留影视条目。 */
+    @Test fun continueWatchingExcludesMusicItems() = runBlocking {
+        ApiFixture().use { api ->
+            api.route = { exchange ->
+                when {
+                    exchange.requestURI.path.endsWith("/mediaserver/clients") -> exchange.reply(
+                        200,
+                        """[{"name":"MoviePilot Local","type":"local"},{"name":"Navidrome","type":"navidrome"}]""",
+                    )
+                    exchange.requestURI.path.endsWith("/mediaserver/account/bindings") -> exchange.reply(200, "[]")
+                    exchange.requestURI.path.endsWith("/mediaserver/playing") -> {
+                        val server = exchange.requestURI.rawQuery.orEmpty()
+                        if (server.contains("Navidrome")) {
+                            exchange.reply(
+                                200,
+                                """[{"id":"n1","title":"七里香","type":"音乐","server_type":"navidrome","percent":50}]""",
+                            )
+                        } else {
+                            exchange.reply(
+                                200,
+                                """[
+                                    {"id":"m1","title":"星际穿越","type":"电影","item_type":"Movie","percent":30},
+                                    {"id":"a1","title":"床边故事","type":"音乐","item_type":"Audio","percent":45},
+                                    {"id":"al1","title":"叶惠美","item_type":"MusicAlbum","percent":20},
+                                    {"id":"e1","title":"三体","type":"电视剧","item_type":"Episode","percent":60}
+                                ]""",
+                            )
+                        }
+                    }
+                    else -> exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository(); api.login(repo, "a")
+            val items = repo.fetchContinueWatching()
+            assertEquals(listOf("m1", "e1"), items.map { it.id })
+        }
+    }
+
     /** 媒体库列表只请求服务端配置的同步范围，避免展示未勾选的媒体库。 */
     @Test fun mediaServerLibrariesRequestOnlySynchronizedLibraries() = runBlocking {
         ApiFixture().use { api ->
@@ -2767,6 +2703,85 @@ class NativeApiRegressionTest {
             assertEquals("WEB-?DL|WEB-?RIP", MoviePilotRepository.normalizeSubscribeFilterOption("quality", "WEB-DL"))
             assertEquals("[Hx].?265|HEVC", MoviePilotRepository.normalizeSubscribeFilterOption("quality", "H265"))
             assertEquals("", MoviePilotRepository.normalizeSubscribeFilterOption("resolution", "全部"))
+        }
+    }
+
+    /** 服务端缺少分页市场接口时回退旧清单，保留当前筛选并仅强制刷新透传 force，普通筛选免重复探测 404。 */
+    @Test fun pluginMarketFallsBackToLegacyListOnMissingEndpoint() = runBlocking {
+        ApiFixture().use { api ->
+            val pageCalls = java.util.concurrent.atomic.AtomicInteger(0)
+            val legacyQueries = CopyOnWriteArrayList<String>()
+            api.route = { exchange ->
+                when {
+                    exchange.requestURI.path.endsWith("/plugin/market/page") -> {
+                        pageCalls.incrementAndGet()
+                        exchange.reply(404, "{}")
+                    }
+                    exchange.requestURI.path.endsWith("/plugin/") -> {
+                        legacyQueries += exchange.requestURI.query.orEmpty()
+                        exchange.reply(200, """[{"id":"Demo","plugin_name":"演示","has_update":true,"plugin_author":"Alice","repo_url":"local://"}]""")
+                    }
+                    exchange.requestURI.path.endsWith("/plugin/statistic") -> exchange.reply(200, "{}")
+                    exchange.requestURI.path.endsWith("/plugin/rating") -> exchange.reply(200, "{}")
+                    else -> exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            val query = PluginMarketQuery("演示", "name", setOf("Alice"), emptySet(), setOf("local://"))
+            val page = repo.fetchPluginMarketPage(query, 1, PluginMarketRefresh.UPSTREAM)
+                ?: error("旧版市场清单应可回退加载")
+            assertEquals(listOf("Demo"), page.items.map { it.id })
+            assertEquals(listOf("Demo"), page.updates.map { it.id })
+            assertEquals(listOf("local://"), page.repos)
+            assertEquals(1, page.total)
+            assertEquals(1, pageCalls.get())
+            assertTrue(legacyQueries.single().contains("state=market"))
+            assertTrue(legacyQueries.single().contains("force=true"))
+            // 普通筛选读取直接复用已缓存的旧清单，不再重复请求分页接口触发 404。
+            val filtered = repo.fetchPluginMarketPage(query, 1, PluginMarketRefresh.NONE)
+                ?: error("旧版市场缓存应可筛选")
+            assertEquals(listOf("Demo"), filtered.items.map { it.id })
+            assertEquals(1, pageCalls.get())
+            assertEquals(1, legacyQueries.size)
+            // 显式刷新重新探测分页接口，旧服务端继续回退并不透传 force=true。
+            val refreshed = repo.fetchPluginMarketPage(query, 1, PluginMarketRefresh.SNAPSHOT)
+                ?: error("显式刷新应可继续回退旧清单")
+            assertEquals(listOf("Demo"), refreshed.items.map { it.id })
+            assertEquals(2, pageCalls.get())
+            assertEquals(2, legacyQueries.size)
+            assertFalse(legacyQueries.last().contains("force=true"))
+        }
+    }
+
+    /** 全部已认证 API 请求附带客户端设备上下文头，且非 ASCII/控制字符设备名会被安全清洗以免被 OkHttp 拒绝。 */
+    @Test fun authenticatedRequestsAttachSanitizedClientDeviceHeaders() = runBlocking {
+        assertEquals("Pixel 9 Pro", PlaybackProgressReporter.sanitizeHeaderValue("Pixel 9 Pro", "Android"))
+        assertEquals("XiaoMi TV", PlaybackProgressReporter.sanitizeHeaderValue("小米电视 XiaoMi\r\n TV", "Android"))
+        assertEquals("Android", PlaybackProgressReporter.sanitizeHeaderValue("小米盒子", "Android"))
+        ApiFixture().use { api ->
+            val seenHeaders = CopyOnWriteArrayList<Map<String, String>>()
+            api.route = { exchange ->
+                if (exchange.requestURI.path.endsWith("/mediaserver/clients")) {
+                    seenHeaders += mapOf(
+                        "id" to exchange.requestHeaders["X-MP-Client-Id"]?.firstOrNull().orEmpty(),
+                        "device" to exchange.requestHeaders["X-MP-Device-Name"]?.firstOrNull().orEmpty(),
+                        "platform" to exchange.requestHeaders["X-MP-Platform"]?.firstOrNull().orEmpty(),
+                        "version" to exchange.requestHeaders["X-MP-App-Version"]?.firstOrNull().orEmpty(),
+                    )
+                    exchange.reply(200, "[]")
+                } else {
+                    exchange.reply(404, "{}")
+                }
+            }
+            val repo = repository()
+            api.login(repo, "a")
+            repo.fetchMediaServerClients()
+            val captured = seenHeaders.single()
+            assertTrue(captured["id"].orEmpty().isNotBlank())
+            assertTrue(captured["device"].orEmpty().isNotBlank())
+            assertEquals("Android", captured["platform"])
+            assertTrue(captured["version"].orEmpty().isNotBlank())
         }
     }
 

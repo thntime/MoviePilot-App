@@ -22,15 +22,15 @@ private struct NativeMainTabRoot: View {
   }
 }
 
-/// 已认证 MoviePilot 的原生主导航：统一 4+1 主架构（发现 / 订阅 / 我的 / 更多 + 右侧独立动态或全局搜索按钮），跨 iPhone、iPad 与 iPhone Duo 自适应呈现。
+/// 已认证 MoviePilot 的原生主导航：统一 4+1 主架构（发现 / 片库 / 订阅 / 我的 + 右侧独立动态或全局搜索按钮），跨 iPhone、iPad 与 iPhone Duo 自适应呈现。
 @MainActor
 struct NativeV2MainShell: View {
   /// 主导航目的地：iPhone 为 4+1 底部架构，iPad 额外扩展侧栏工作台直达入口，iPhone Duo 通过系统竖向侧边操作区切换。
   private enum Page: Hashable {
     case discover
+    case library
     case subscriptions
     case mine
-    case more
     case search
     case sidebarWorkspace(NativeWorkspaceDestination)
   }
@@ -68,11 +68,19 @@ struct NativeV2MainShell: View {
   @State private var pendingSubscriptionFilter: NativeSubscriptionsPage.Filter?
   @State private var pendingAgentPrompt = ""
   @State private var discoverPath: [NativeMediaDestination] = []
+  @State private var libraryPath: [NativeMediaDestination] = []
   @State private var subscriptionsPath: [NativeWorkspaceDestination] = []
   @State private var minePath: [NativeWorkspaceDestination] = []
-  @State private var morePath: [NativeWorkspaceDestination] = []
   @State private var searchPath: [NativeSearchMediaRoute] = []
+  @State private var libraryHome = NativeLibraryHomeContent(isLoading: true)
+  @State private var selectedLibraryServer = ""
+  @State private var libraryShelvesByServer: [String: [NativeLibraryLatestShelf]] = [:]
+  @State private var libraryGeneration = UUID()
+  @State private var libraryShelfGeneration = UUID()
+  @State private var libraryAttempt = 0
+  @State private var hasLoadedLibraryOnce = false
   @Namespace private var discoverZoomNamespace
+  @Namespace private var libraryZoomNamespace
   @Namespace private var searchZoomNamespace
   private struct DeepLinkPluginTarget: Identifiable {
     let id = UUID()
@@ -139,8 +147,17 @@ struct NativeV2MainShell: View {
     _petStore = ObservedObject(wrappedValue: NativeAgentPetStore.shared(for: session))
     _dashboardScheduleCoordinator = ObservedObject(
       wrappedValue: NativeDashboardScheduleRefreshCoordinator.shared(for: session))
-    _selectedTab = State(
-      initialValue: snapshot.user.allows(.init(category: .discovery)) ? .discover : .mine)
+    let initialTab: Page =
+      if snapshot.user.allows(.init(category: .discovery)) {
+        .discover
+      } else if snapshot.user.allows(.init(category: .library)) {
+        .library
+      } else if snapshot.user.allows(.init(category: .subscribe)) {
+        .subscriptions
+      } else {
+        .mine
+      }
+    _selectedTab = State(initialValue: initialTab)
   }
 
   /// 主导航交给系统 TabView 和每页独立 NavigationStack，并注入跨栈动态主按钮中心与浮动智能助手形象。
@@ -157,6 +174,7 @@ struct NativeV2MainShell: View {
         if shouldShowLegacyFloatingTabBar {
           legacyFloatingTabBarOverlay
             .ignoresSafeArea(.keyboard, edges: .bottom)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
             .zIndex(40)
         }
         if canLibrary, policyStore.isMusicEnabled, let miniMusic = playbackLauncher.miniMusicState {
@@ -212,6 +230,7 @@ struct NativeV2MainShell: View {
       }
     }
     .animation(.easeOut(duration: 0.24), value: showsLaunchSplash)
+    .animation(.spring(response: 0.30, dampingFraction: 0.86), value: shouldShowLegacyFloatingTabBar)
     .task {
       guard canDiscover else { return }
       try? await Task.sleep(for: .seconds(8))
@@ -273,17 +292,16 @@ struct NativeV2MainShell: View {
     }
     .onChange(of: policyStore.isAppAgentEnabled) { enabled in
       if !enabled {
-        morePath.removeAll { $0 == .assistantSettings || $0 == .agent }
-        minePath.removeAll { $0 == .assistantSettings || $0 == .agent }
-        subscriptionsPath.removeAll { $0 == .assistantSettings || $0 == .agent }
+        minePath.removeAll { $0 == .agent }
+        subscriptionsPath.removeAll { $0 == .agent }
         discoverPath.removeAll {
           if case .workspace(let destination) = $0 {
-            return destination == .assistantSettings || destination == .agent
+            return destination == .agent
           }
           return false
         }
         if case .sidebarWorkspace(let destination) = selectedTab,
-          destination == .assistantSettings || destination == .agent
+          destination == .agent
         {
           selectedTab = .mine
         }
@@ -298,10 +316,10 @@ struct NativeV2MainShell: View {
     }
     .onChange(of: policyStore.isMusicEnabled) { enabled in
       if !enabled {
-        morePath.removeAll { Self.isMusicDestination($0) }
         minePath.removeAll { Self.isMusicDestination($0) }
         subscriptionsPath.removeAll { Self.isMusicDestination($0) }
         discoverPath = []
+        libraryPath = []
         searchPath = []
         if case .sidebarWorkspace(let destination) = selectedTab,
           Self.isMusicDestination(destination)
@@ -316,28 +334,52 @@ struct NativeV2MainShell: View {
           }.map { $0.id.rawValue })
         discovery = NativeDiscoverContent(
           featuredItems: discovery.featuredItems,
-          rails: discovery.rails.filter { !musicRailIDs.contains($0.id) }.map { rail in
-            NativeDiscoverRail(
-              id: rail.id, title: rail.title,
-              items: rail.items.filter {
-                policyStore.policy.allowsMediaType($0.mediaServerItemType)
-              }, hasMore: rail.hasMore, style: rail.style, nextPage: rail.nextPage)
-          },
-          continueWatching: discovery.continueWatching.filter {
-            policyStore.policy.allowsMediaType($0.media.mediaServerItemType)
-          },
-          providers: discovery.providers.filter {
-            policyStore.policy.allowsMediaType($0.libraryType)
-              && $0.serverType?.lowercased() != "navidrome"
-          },
+          rails: discovery.rails.filter { !musicRailIDs.contains($0.id) },
+          continueWatching: [],
+          providers: [],
           categories: discovery.categories.filter { $0.id != "music" },
           moduleOrder: discovery.moduleOrder.filter { !musicRailIDs.contains($0.rawValue) },
           isLoading: discovery.isLoading, loadFailed: discovery.loadFailed)
+        libraryHome = NativeLibraryHomeContent(
+          servers: libraryHome.servers.filter {
+            $0.type?.lowercased() != "navidrome"
+          },
+          continueWatching: libraryHome.continueWatching.filter {
+            policyStore.policy.allowsMediaType($0.media.mediaServerItemType)
+          },
+          providers: libraryHome.providers.filter {
+            policyStore.policy.allowsMediaType($0.libraryType)
+              && $0.serverType?.lowercased() != "navidrome"
+          },
+          libraryLatestShelves: libraryHome.libraryLatestShelves.filter {
+            policyStore.policy.allowsMediaType($0.provider.libraryType)
+              && $0.provider.serverType?.lowercased() != "navidrome"
+          },
+          fallbackLatestRail: libraryHome.fallbackLatestRail.map { rail in
+            NativeDiscoverRail(
+              id: rail.id, title: rail.title,
+              items: rail.items.filter { policyStore.policy.allowsMediaType($0.mediaServerItemType) },
+              hasMore: rail.hasMore, style: rail.style, nextPage: rail.nextPage)
+          },
+          favoritesRail: libraryHome.favoritesRail.map { rail in
+            NativeDiscoverRail(
+              id: rail.id, title: rail.title,
+              items: rail.items.filter { policyStore.policy.allowsMediaType($0.mediaServerItemType) },
+              hasMore: rail.hasMore, style: rail.style, nextPage: rail.nextPage)
+          },
+          isLoading: libraryHome.isLoading,
+          loadFailed: libraryHome.loadFailed
+        )
         musicSeeds = [:]
-      } else if hasLoadedDiscoveryOnce,
-        !discovery.categories.contains(where: { $0.id == NativeExploreSourceKind.music.rawValue })
-      {
-        discoveryAttempt += 1
+      } else {
+        if hasLoadedDiscoveryOnce,
+          !discovery.categories.contains(where: { $0.id == NativeExploreSourceKind.music.rawValue })
+        {
+          discoveryAttempt += 1
+        }
+        if hasLoadedLibraryOnce {
+          libraryAttempt += 1
+        }
       }
     }
     .onChange(of: petStore.canShowFloatingAssistant) { allowed in
@@ -485,38 +527,42 @@ struct NativeV2MainShell: View {
         await loadDiscovery(forceRefresh: discoveryAttempt > 0)
       }
     }
+    .task(id: canLibrary ? libraryAttempt : nil) {
+      if canLibrary {
+        await loadLibraryHome(forceRefresh: libraryAttempt > 0)
+      }
+    }
     .onReceive(NotificationCenter.default.publisher(for: .moviePilotLocalLibrariesDidChange)) { _ in
-      // 设置完成后作废旧任务，避免已关闭的分库继续出现在发现页。
-      hasLoadedDiscoveryOnce = false
-      discoveryAttempt += 1
+      hasLoadedLibraryOnce = false
+      libraryAttempt += 1
     }
     .onReceive(NotificationCenter.default.publisher(for: .moviePilotPlaybackDidStop)) { _ in
-      guard canDiscover, hasLoadedDiscoveryOnce else { return }
+      guard canLibrary, hasLoadedLibraryOnce else { return }
       Task {
-        await refreshMediaServerShelves(
+        await refreshLibraryHomeShelves(
           includePlaying: true, includeFavorites: false, includeLatest: false)
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: .moviePilotWatchStateDidChange)) { _ in
-      guard canDiscover, hasLoadedDiscoveryOnce else { return }
+      guard canLibrary, hasLoadedLibraryOnce else { return }
       Task {
-        await refreshMediaServerShelves(
+        await refreshLibraryHomeShelves(
           includePlaying: true, includeFavorites: false, includeLatest: false)
       }
     }
     .onReceive(NotificationCenter.default.publisher(for: .moviePilotFavoritesDidChange)) { _ in
-      guard canDiscover, hasLoadedDiscoveryOnce else { return }
+      guard canLibrary, hasLoadedLibraryOnce else { return }
       Task {
-        await refreshMediaServerShelves(
+        await refreshLibraryHomeShelves(
           includePlaying: false, includeFavorites: true, includeLatest: false)
       }
     }
     .onReceive(
       NotificationCenter.default.publisher(for: .moviePilotMediaServerItemDidDelete)
     ) { _ in
-      guard canDiscover, hasLoadedDiscoveryOnce else { return }
+      guard canLibrary, hasLoadedLibraryOnce else { return }
       Task {
-        await refreshMediaServerShelves(
+        await refreshLibraryHomeShelves(
           includePlaying: true, includeFavorites: true, includeLatest: true)
       }
     }
@@ -547,14 +593,18 @@ struct NativeV2MainShell: View {
       if !canLibrary {
         playbackLauncher.dismissSessionBoundPlayer()
         playbackLauncher.dismissSessionBoundMusic()
-        morePath.removeAll { $0 == .mediaLibrary || $0 == .playbackSettings }
+        libraryHome = NativeLibraryHomeContent()
+        libraryPath = []
+        minePath.removeAll { $0 == .mediaLibrary || $0 == .playbackSettings }
         discoverPath.removeAll {
           if case .mediaServer = $0 { return true }
           return false
         }
-        searchPath = []
+        if selectedTab == .library {
+          selectedTab = defaultHomeTab
+        }
+        if !canSearchTab { searchPath = [] }
       }
-      if !hasWorkspace { morePath = [] }
       if !canCalendar { subscriptionsPath.removeAll { $0 == .calendar } }
       if !snapshot.user.allows(.init(category: .subscribe, feature: "subscribe.share")) {
         subscriptionsPath.removeAll { $0 == .subscribeCommunity }
@@ -565,15 +615,20 @@ struct NativeV2MainShell: View {
           featured: nil, rails: [], continueWatching: [], providers: [], categories: [])
         mediaIdentities = [:]
         discoverPath = []
+        if selectedTab == .discover {
+          selectedTab = defaultHomeTab
+        }
+      }
+      if !canSearchTab {
         searchPath = []
-        if selectedTab == .discover || selectedTab == .search {
-          selectedTab = .mine
+        if selectedTab == .search {
+          selectedTab = defaultHomeTab
         }
       }
       if !canSubscribe {
         subscriptionsPath = []
-        if !hasSecondTab && selectedTab == .subscriptions {
-          selectedTab = .mine
+        if selectedTab == .subscriptions {
+          selectedTab = defaultHomeTab
         }
       }
     }
@@ -588,20 +643,24 @@ struct NativeV2MainShell: View {
   /// 影视发现、探索、媒体搜索与详情沿用现有发现权限，PT 资源搜索属于单独的权限。
   private var canDiscover: Bool { snapshot.user.allows(.init(category: .discovery)) }
 
-  /// 订阅管理与追剧日历遵循订阅权限门禁。
+  /// 媒体库浏览与播放权限门禁。
   private var canLibrary: Bool { snapshot.user.allows(.init(category: .library)) }
-  private var hasSecondTab: Bool { canSubscribe || canLibrary }
-  private var secondTitle: String { canSubscribe ? t("订阅") : t("媒体库") }
-  private var secondSymbol: String { canSubscribe ? "bookmark" : "play.rectangle" }
   private var canCalendar: Bool {
     snapshot.user.allows(.init(category: .subscribe, feature: "subscribe.calendar"))
   }
-  private var hasWorkspace: Bool {
-    snapshot.user.isSuperuser || canSearchResources || canManageDownloads
-      || (canSubscribe && canLibrary)
+  private var canManageSites: Bool {
+    policyStore.isResourceSearchEnabled
+      && (snapshot.user.isSuperuser || snapshot.user.allows(siteManagement))
   }
-  private var workspaceTitle: String { hasWorkspace ? t("更多") : t("设置") }
-  private var workspaceSymbol: String { hasWorkspace ? "square.grid.2x2" : "gearshape" }
+  private var canSearchTab: Bool {
+    canDiscover || canLibrary || canSearchResources
+  }
+  private var defaultHomeTab: Page {
+    if canDiscover { return .discover }
+    if canLibrary { return .library }
+    if canSubscribe { return .subscriptions }
+    return .mine
+  }
 
   private var canSubscribe: Bool { snapshot.user.allows(.init(category: .subscribe)) }
 
@@ -648,9 +707,9 @@ struct NativeV2MainShell: View {
   private var currentTabSubpageDepth: Int {
     switch selectedTab {
     case .discover: discoverPath.count
+    case .library: libraryPath.count
     case .subscriptions: subscriptionsPath.count
     case .mine: minePath.count
-    case .more: morePath.count
     case .search: searchPath.count
     case .sidebarWorkspace: 1
     }
@@ -680,12 +739,23 @@ struct NativeV2MainShell: View {
       case .rail, .explore, .workspace:
         return false
       }
+    case .library:
+      guard let top = libraryPath.last else { return false }
+      switch top {
+      case .media, .music:
+        return true
+      case .mediaServer(let target, _):
+        if case .detail = target { return true }
+        return false
+      case .workspace(.agent):
+        return true
+      case .rail, .explore, .workspace:
+        return false
+      }
     case .subscriptions:
       return subscriptionsPath.last == .agent
     case .mine:
       return minePath.last == .agent
-    case .more:
-      return morePath.last == .agent
     case .search:
       return !searchPath.isEmpty
     case .sidebarWorkspace:
@@ -728,7 +798,7 @@ struct NativeV2MainShell: View {
     isCompactPhoneLandscape ? 58 : 72
   }
 
-  /// 构造 iOS 26 以下 iPhone 的 4+1 悬浮毛玻璃胶囊底部栏覆盖层（发现 / 订阅 / 我的 / 更多 + 搜索）。
+  /// 构造 iOS 26 以下 iPhone 的 4+1 悬浮毛玻璃胶囊底部栏覆盖层（发现 / 片库 / 订阅 / 我的 + 搜索）。
   private var legacyFloatingTabBarOverlay: some View {
     var items: [NativeLegacyFloatingTabItem] = []
     if canDiscover {
@@ -750,15 +820,33 @@ struct NativeV2MainShell: View {
         )
       )
     }
-    if hasSecondTab {
+    if canLibrary {
+      items.append(
+        NativeLegacyFloatingTabItem(
+          id: "library",
+          title: t("片库"),
+          symbol: "play.rectangle.on.rectangle",
+          activeSymbol: "play.rectangle.on.rectangle.fill",
+          isAvatar: false,
+          accessibilityID: "native-v2-tab-片库",
+          isSelected: selectedTab == .library,
+          action: {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+              tabSelection.wrappedValue = .library
+            }
+          }
+        )
+      )
+    }
+    if canSubscribe {
       items.append(
         NativeLegacyFloatingTabItem(
           id: "subscriptions",
-          title: secondTitle,
-          symbol: secondSymbol,
-          activeSymbol: secondSymbol + ".fill",
+          title: t("订阅"),
+          symbol: "bookmark",
+          activeSymbol: "bookmark.fill",
           isAvatar: false,
-          accessibilityID: canSubscribe ? "native-v2-tab-订阅" : "native-v2-tab-媒体库",
+          accessibilityID: "native-v2-tab-订阅",
           isSelected: selectedTab == .subscriptions,
           action: {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
@@ -784,26 +872,10 @@ struct NativeV2MainShell: View {
         }
       )
     )
-    items.append(
-      NativeLegacyFloatingTabItem(
-        id: "more",
-        title: workspaceTitle,
-        symbol: workspaceSymbol,
-        activeSymbol: workspaceSymbol + ".fill",
-        isAvatar: false,
-        accessibilityID: hasWorkspace ? "native-v2-tab-更多" : "native-v2-tab-设置",
-        isSelected: selectedTab == .more,
-        action: {
-          withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-            tabSelection.wrappedValue = .more
-          }
-        }
-      )
-    )
     return NativeLegacyFloatingTabBar(
       items: items,
       userTabAvatar: displayedMineTabAvatar,
-      showsTrailingButton: canDiscover || hasTrailingCustomAction,
+      showsTrailingButton: canSearchTab || hasTrailingCustomAction,
       trailingTitle: hasTrailingCustomAction ? trailingButtonTitle : t("搜索"),
       trailingSymbol: trailingButtonSymbol,
       isTrailingActive: selectedTab == .search || hasTrailingCustomAction,
@@ -841,12 +913,12 @@ struct NativeV2MainShell: View {
           switch next {
           case .discover:
             discoverPath = []
+          case .library:
+            libraryPath = []
           case .subscriptions:
             subscriptionsPath = []
           case .mine:
             minePath = []
-          case .more:
-            morePath = []
           case .search:
             searchPath = []
           case .sidebarWorkspace:
@@ -920,18 +992,22 @@ struct NativeV2MainShell: View {
       } else {
         NativeMainTabRoot { mineTab }
       }
+    case .library:
+      if canLibrary {
+        NativeMainTabRoot { libraryTab }
+      } else {
+        NativeMainTabRoot { mineTab }
+      }
     case .subscriptions:
-      if hasSecondTab {
+      if canSubscribe {
         NativeMainTabRoot { subscriptionsTab }
       } else {
         NativeMainTabRoot { mineTab }
       }
     case .mine:
       NativeMainTabRoot { mineTab }
-    case .more:
-      NativeMainTabRoot { moreTab }
     case .search:
-      if canDiscover {
+      if canSearchTab {
         NativeMainTabRoot { searchTab }
       } else {
         NativeMainTabRoot { mineTab }
@@ -941,12 +1017,11 @@ struct NativeV2MainShell: View {
     }
   }
 
-  /// iPhone Duo 根页面竖向侧边操作栏：充分利用侧边纵向空间集中放置发现、订阅、我的、更多、智能助手与底部动态动作/全局搜索。
+  /// iPhone Duo 根页面竖向侧边操作栏：充分利用侧边纵向空间集中放置发现、片库、订阅、我的、智能助手与底部动态动作/全局搜索。
   @ToolbarContentBuilder
   private var duoSideOperationToolbar: some ToolbarContent {
     ToolbarItemGroup(placement: .bottomBar) {
       if canDiscover {
-        // 发现入口使用素材目录中的模板矢量图（DiscoverCards），与底栏其他入口一样选中实心、未选中描边。
         Button {
           selectDuoRootTab(.discover)
         } label: {
@@ -957,12 +1032,23 @@ struct NativeV2MainShell: View {
         .accessibilityAddTraits(selectedTab == .discover ? .isSelected : [])
         .accessibilityIdentifier("native-v2-tab-发现")
       }
-      if hasSecondTab {
+      if canLibrary {
         duoNavToolbarButton(
-          title: secondTitle,
-          symbol: selectedTab == .subscriptions ? secondSymbol + ".fill" : secondSymbol,
+          title: t("片库"),
+          symbol: selectedTab == .library
+            ? "play.rectangle.on.rectangle.fill" : "play.rectangle.on.rectangle",
+          isSelected: selectedTab == .library,
+          id: "native-v2-tab-片库"
+        ) {
+          selectDuoRootTab(.library)
+        }
+      }
+      if canSubscribe {
+        duoNavToolbarButton(
+          title: t("订阅"),
+          symbol: selectedTab == .subscriptions ? "bookmark.fill" : "bookmark",
           isSelected: selectedTab == .subscriptions,
-          id: canSubscribe ? "native-v2-tab-订阅" : "native-v2-tab-媒体库"
+          id: "native-v2-tab-订阅"
         ) {
           selectDuoRootTab(.subscriptions)
         }
@@ -987,15 +1073,6 @@ struct NativeV2MainShell: View {
       .accessibilityAddTraits(selectedTab == .mine ? .isSelected : [])
       .accessibilityIdentifier("native-v2-tab-我的")
 
-      duoNavToolbarButton(
-        title: workspaceTitle,
-        symbol: selectedTab == .more ? workspaceSymbol + ".fill" : workspaceSymbol,
-        isSelected: selectedTab == .more,
-        id: hasWorkspace ? "native-v2-tab-更多" : "native-v2-tab-设置"
-      ) {
-        selectDuoRootTab(.more)
-      }
-
       if snapshot.user.allows(.init(category: .agent)), petStore.isAgentEnabled {
         duoNavToolbarButton(
           title: t("助手"),
@@ -1007,7 +1084,7 @@ struct NativeV2MainShell: View {
         }
       }
 
-      if canDiscover || hasTrailingCustomAction {
+      if canSearchTab || hasTrailingCustomAction {
         Spacer()
         duoNavToolbarButton(
           title: hasTrailingCustomAction ? trailingButtonTitle : t("搜索"),
@@ -1050,12 +1127,12 @@ struct NativeV2MainShell: View {
       switch target {
       case .discover:
         discoverPath = []
+      case .library:
+        libraryPath = []
       case .subscriptions:
         subscriptionsPath = []
       case .mine:
         minePath = []
-      case .more:
-        morePath = []
       case .search:
         searchPath = []
       case .sidebarWorkspace:
@@ -1085,7 +1162,7 @@ struct NativeV2MainShell: View {
     }
   }
 
-  /// iPadOS 18+ 原生自适应侧边栏壳层：顶部浮动胶囊统一呈现「发现 / 订阅 / 我的 / 更多 + 搜索」，展开左侧边栏可一键直达工作台与快捷工具。
+  /// iPadOS 18+ 原生自适应侧边栏壳层：顶部浮动胶囊统一呈现「发现 / 片库 / 订阅 / 我的 + 搜索」，展开左侧边栏可一键直达工作台与系统工具。
   @available(iOS 18, *)
   private var iPadSidebarAdaptableShell: some View {
     TabView(selection: tabSelection) {
@@ -1095,11 +1172,17 @@ struct NativeV2MainShell: View {
         }
         .accessibilityIdentifier("native-v2-tab-发现")
       }
-      if hasSecondTab {
-        Tab(secondTitle, systemImage: secondSymbol, value: Page.subscriptions) {
+      if canLibrary {
+        Tab(t("片库"), systemImage: "play.rectangle.on.rectangle", value: Page.library) {
+          NativeMainTabRoot { libraryTab }
+        }
+        .accessibilityIdentifier("native-v2-tab-片库")
+      }
+      if canSubscribe {
+        Tab(t("订阅"), systemImage: "bookmark", value: Page.subscriptions) {
           NativeMainTabRoot { subscriptionsTab }
         }
-        .accessibilityIdentifier(canSubscribe ? "native-v2-tab-订阅" : "native-v2-tab-媒体库")
+        .accessibilityIdentifier("native-v2-tab-订阅")
       }
       Tab(value: Page.mine) {
         NativeMainTabRoot { mineTab }
@@ -1116,12 +1199,7 @@ struct NativeV2MainShell: View {
       }
       .accessibilityIdentifier("native-v2-tab-我的")
 
-      Tab(workspaceTitle, systemImage: workspaceSymbol, value: Page.more) {
-        NativeMainTabRoot { moreTab }
-      }
-      .accessibilityIdentifier(hasWorkspace ? "native-v2-tab-更多" : "native-v2-tab-设置")
-
-      if canDiscover || hasTrailingCustomAction {
+      if canSearchTab || hasTrailingCustomAction {
         Tab(
           hasTrailingCustomAction ? trailingButtonTitle : t("搜索"),
           systemImage: trailingButtonSymbol,
@@ -1133,7 +1211,9 @@ struct NativeV2MainShell: View {
         .accessibilityIdentifier("native-v2-search-tab-item")
       }
 
-      if canCalendar || canSearchResources || canManageDownloads {
+      if canCalendar || canSearchResources || canManageDownloads || canManageSites
+        || snapshot.user.isSuperuser
+      {
         TabSection(t("工作台")) {
           if canCalendar {
             Tab(
@@ -1156,7 +1236,7 @@ struct NativeV2MainShell: View {
           if canManageDownloads {
             if policyStore.isResourceSearchEnabled {
               Tab(
-                t("下载"), systemImage: "arrow.down.circle.fill",
+                t("下载管理"), systemImage: "arrow.down.circle.fill",
                 value: Page.sidebarWorkspace(.downloads)
               ) {
                 NativeMainTabRoot { sidebarWorkspaceTab(.downloads) }
@@ -1165,21 +1245,72 @@ struct NativeV2MainShell: View {
             }
 
             Tab(
-              t("文件管理"), systemImage: "folder.fill",
-              value: Page.sidebarWorkspace(.files)
-            ) {
-              NativeMainTabRoot { sidebarWorkspaceTab(.files) }
-            }
-            .accessibilityIdentifier("native-sidebar-files")
-
-            Tab(
               t("整理历史"), systemImage: "clock.arrow.circlepath",
               value: Page.sidebarWorkspace(.history)
             ) {
               NativeMainTabRoot { sidebarWorkspaceTab(.history) }
             }
             .accessibilityIdentifier("native-sidebar-history")
+
+            Tab(
+              t("文件管理"), systemImage: "folder.fill",
+              value: Page.sidebarWorkspace(.files)
+            ) {
+              NativeMainTabRoot { sidebarWorkspaceTab(.files) }
+            }
+            .accessibilityIdentifier("native-sidebar-files")
           }
+          if canManageSites {
+            Tab(
+              t("站点管理"), systemImage: "globe",
+              value: Page.sidebarWorkspace(.sites)
+            ) {
+              NativeMainTabRoot { sidebarWorkspaceTab(.sites) }
+            }
+            .accessibilityIdentifier("native-sidebar-sites")
+          }
+          if snapshot.user.isSuperuser {
+            Tab(
+              t("插件中心"), systemImage: "puzzlepiece.extension",
+              value: Page.sidebarWorkspace(.pluginMarket)
+            ) {
+              NativeMainTabRoot { sidebarWorkspaceTab(.pluginMarket) }
+            }
+            .accessibilityIdentifier("native-sidebar-plugins")
+          }
+          if canManageDownloads {
+            Tab(
+              t("工作流"), systemImage: "flowchart",
+              value: Page.sidebarWorkspace(.workflows)
+            ) {
+              NativeMainTabRoot { sidebarWorkspaceTab(.workflows) }
+            }
+            .accessibilityIdentifier("native-sidebar-workflows")
+          }
+          if snapshot.user.isSuperuser {
+            Tab(
+              t("成员与授权"), systemImage: "person.2",
+              value: Page.sidebarWorkspace(.membersAndAuth(.members))
+            ) {
+              NativeMainTabRoot { sidebarWorkspaceTab(.membersAndAuth(.members)) }
+            }
+            .accessibilityIdentifier("native-sidebar-members")
+
+            Tab(
+              t("系统监控与诊断"), systemImage: "cpu",
+              value: Page.sidebarWorkspace(.systemMonitor)
+            ) {
+              NativeMainTabRoot { sidebarWorkspaceTab(.systemMonitor) }
+            }
+            .accessibilityIdentifier("native-sidebar-monitor")
+          }
+          Tab(
+            t("设置"), systemImage: "gearshape",
+            value: Page.sidebarWorkspace(.settingsHub)
+          ) {
+            NativeMainTabRoot { sidebarWorkspaceTab(.settingsHub) }
+          }
+          .accessibilityIdentifier("native-sidebar-settings")
         }
         .tabPlacement(.sidebarOnly)
       }
@@ -1197,8 +1328,8 @@ struct NativeV2MainShell: View {
     }
   }
 
-  /// iPhone iOS 18+ 原生 4+1 TabView：前 4 项为发现、订阅、我的（仪表盘）、更多，第 +1 项为右侧动态主按钮/全局搜索。
-  /// iOS 26+ 启用系统原生 `.tabBarMinimizeBehavior(.onScrollDown)`：向下浏览内容时左侧 4 项胶囊原生折叠为左下角单圆形按钮，向上回滚或轻点后弹性展开。
+  /// iPhone iOS 18+ 原生 4+1 TabView：前 4 项为发现、片库、订阅、我的，第 +1 项为右侧动态主按钮/全局搜索。
+  /// iOS 26+ 启用系统原生 `.tabBarMinimizeBehavior(.onScrollDown)`：向下浏览内容时左侧胶囊原生折叠为左下角单圆形按钮，向上回滚或轻点后弹性展开。
   @available(iOS 18, *)
   @ViewBuilder
   private var iPhoneModernTabShell: some View {
@@ -1209,11 +1340,17 @@ struct NativeV2MainShell: View {
         }
         .accessibilityIdentifier("native-v2-tab-发现")
       }
-      if hasSecondTab {
-        Tab(secondTitle, systemImage: secondSymbol, value: Page.subscriptions) {
+      if canLibrary {
+        Tab(t("片库"), systemImage: "play.rectangle.on.rectangle", value: Page.library) {
+          NativeMainTabRoot { libraryTab }
+        }
+        .accessibilityIdentifier("native-v2-tab-片库")
+      }
+      if canSubscribe {
+        Tab(t("订阅"), systemImage: "bookmark", value: Page.subscriptions) {
           NativeMainTabRoot { subscriptionsTab }
         }
-        .accessibilityIdentifier(canSubscribe ? "native-v2-tab-订阅" : "native-v2-tab-媒体库")
+        .accessibilityIdentifier("native-v2-tab-订阅")
       }
       Tab(value: Page.mine) {
         NativeMainTabRoot { mineTab }
@@ -1230,12 +1367,7 @@ struct NativeV2MainShell: View {
       }
       .accessibilityIdentifier("native-v2-tab-我的")
 
-      Tab(workspaceTitle, systemImage: workspaceSymbol, value: Page.more) {
-        NativeMainTabRoot { moreTab }
-      }
-      .accessibilityIdentifier(hasWorkspace ? "native-v2-tab-更多" : "native-v2-tab-设置")
-
-      if canDiscover || hasTrailingCustomAction {
+      if canSearchTab || hasTrailingCustomAction {
         Tab(
           hasTrailingCustomAction ? trailingButtonTitle : t("搜索"),
           systemImage: trailingButtonSymbol,
@@ -1269,12 +1401,20 @@ struct NativeV2MainShell: View {
               .accessibilityIdentifier("native-v2-tab-发现")
           }
       }
-      if hasSecondTab {
+      if canLibrary {
+        NativeMainTabRoot { libraryTab }
+          .tag(Page.library)
+          .tabItem {
+            Label(t("片库"), systemImage: "play.rectangle.on.rectangle")
+              .accessibilityIdentifier("native-v2-tab-片库")
+          }
+      }
+      if canSubscribe {
         NativeMainTabRoot { subscriptionsTab }
           .tag(Page.subscriptions)
           .tabItem {
-            Label(secondTitle, systemImage: secondSymbol)
-              .accessibilityIdentifier(canSubscribe ? "native-v2-tab-订阅" : "native-v2-tab-媒体库")
+            Label(t("订阅"), systemImage: "bookmark")
+              .accessibilityIdentifier("native-v2-tab-订阅")
           }
       }
       NativeMainTabRoot { mineTab }
@@ -1292,13 +1432,7 @@ struct NativeV2MainShell: View {
               .accessibilityIdentifier("native-v2-tab-我的")
           }
         }
-      NativeMainTabRoot { moreTab }
-        .tag(Page.more)
-        .tabItem {
-          Label(workspaceTitle, systemImage: workspaceSymbol)
-            .accessibilityIdentifier(hasWorkspace ? "native-v2-tab-更多" : "native-v2-tab-设置")
-        }
-      if canDiscover || hasTrailingCustomAction {
+      if canSearchTab || hasTrailingCustomAction {
         NativeMainTabRoot { searchTab }
           .tag(Page.search)
           .tabItem {
@@ -1315,21 +1449,177 @@ struct NativeV2MainShell: View {
     NativeMediaServerLibraryPage(session: session, server: "", libraryName: t("媒体库"))
   }
 
-  /// 订阅主标签：呈现「我的订阅」全景卡片与列表，右上角通过图标直达追剧日历与订阅广场。
-  private var subscriptionsTab: some View {
-    NavigationStack(path: $subscriptionsPath) {
-      Group {
-        if canSubscribe {
-          NativeSubscriptionsPage(
-            session: session,
-            isRootTab: true,
-            requestedFilter: $pendingSubscriptionFilter,
-            onOpenGlobalSearch: canDiscover ? { selectedTab = .search } : nil
+  /// 片库主标签：独立承载继续观看、我的媒体库、按分库最新入库与我的收藏，点选任意分库平滑下钻浏览页。
+  private var libraryTab: some View {
+    NavigationStack(path: $libraryPath) {
+      NativeLibraryHomePage(
+        session: session,
+        snapshot: snapshot,
+        content: libraryHome,
+        selectedServer: selectedLibraryServer,
+        currentLanguage: currentLanguage,
+        artwork: { reference, role, useCookies, fallbackSymbol in
+          AnyView(
+            NativeMediaArtwork(
+              session: session, reference: reference, role: role,
+              maximumWidth: role == .backdrop
+                ? 1280 : (role == .continueWatching || role == .provider ? 720 : 420),
+              useCookies: useCookies,
+              fallbackSymbol: fallbackSymbol))
+        },
+        onSelectServer: { server in
+          switchLibraryHomeServer(server)
+        },
+        onOpenProvider: { provider in
+          let serverName = provider.server ?? latestServerName ?? ""
+          if !serverName.isEmpty {
+            libraryPath.append(
+              .mediaServer(
+                .library(
+                  server: serverName,
+                  serverType: provider.serverType,
+                  libraryID: provider.itemID,
+                  libraryName: provider.name,
+                  libraryType: provider.libraryType,
+                  externalLink: provider.link,
+                  serverID: provider.serverID
+                )
+              )
+            )
+          } else {
+            NativeMediaServerAppLauncher.openLibrary(provider)
+          }
+        },
+        onOpenAllLibraries: { server in
+          libraryPath.append(
+            .mediaServer(
+              .library(
+                server: server,
+                serverType: nil,
+                libraryID: nil,
+                libraryName: t("媒体库"),
+                libraryType: nil,
+                externalLink: nil,
+                serverID: nil
+              )
+            )
           )
-        } else if canLibrary {
-          libraryRoot
+        },
+        onOpenMedia: { media, zoomSourceID in
+          if let msItemID = media.mediaServerItemID, !msItemID.isEmpty {
+            libraryPath.append(
+              .mediaServer(
+                .detail(
+                  server: media.mediaServerName ?? latestServerName,
+                  itemID: msItemID,
+                  fallbackTitle: media.title,
+                  fallbackItemType: media.mediaServerItemType,
+                  fallbackPoster: media.posterReference
+                ),
+                zoomSourceID: zoomSourceID
+              )
+            )
+          } else if let identity = media.identity {
+            libraryPath.append(.media(identity, zoomSourceID: zoomSourceID))
+          }
+        },
+        onOpenRail: { rail in
+          libraryPath.append(.rail(rail))
+        },
+        onPlayContinueWatching: { item in
+          guard let itemID = item.itemID else {
+            if let identity = item.media.identity {
+              libraryPath.append(.media(identity, zoomSourceID: "library-cw|\(item.id)"))
+            }
+            return
+          }
+          let artworkURL = NativeMediaPlaybackLauncher.proxiedArtworkURL(
+            session: session, raw: item.media.posterReference)
+          Task {
+            _ = await NativeMediaPlaybackLauncher.shared.playMediaServerItem(
+              session: session,
+              itemID: itemID,
+              server: item.server,
+              title: item.media.title,
+              artworkURL: artworkURL,
+              resumeAutomatically: true
+            )
+          }
+        },
+        onOpenContinueWatchingDetail: { item, zoomSourceID in
+          if let itemID = item.itemID, !itemID.isEmpty {
+            libraryPath.append(
+              .mediaServer(
+                .detail(
+                  server: item.server ?? latestServerName,
+                  itemID: itemID,
+                  fallbackTitle: item.media.title,
+                  fallbackItemType: item.media.mediaServerItemType,
+                  fallbackPoster: item.media.posterReference
+                ),
+                zoomSourceID: zoomSourceID
+              )
+            )
+          } else if let identity = item.media.identity {
+            libraryPath.append(.media(identity, zoomSourceID: zoomSourceID))
+          }
+        },
+        onToggleFavorite: { media in
+          Task { await toggleMediaServerFavoriteFromDiscover(media) }
+        },
+        onTogglePlayed: { media, targetPlayed in
+          Task { await toggleMediaServerPlayedFromDiscover(media, played: targetPlayed) }
+        },
+        onDeleteItem: { media in
+          pendingDeleteDiscoverMedia = media
+        },
+        onOpenMediaServersManage: snapshot.user.isSuperuser
+          ? {
+            selectedTab = .mine
+            minePath = [.settingsHub, .mediaServersManage]
+          } : nil,
+        onLoadMoreRail: { railID in
+          Task { await loadMoreLibraryRail(railID) }
+        },
+        loadingRailIDs: loadingRailIDs,
+        zoomNamespace: libraryZoomNamespace,
+        onRefresh: { await loadLibraryHome(forceRefresh: true) },
+        onRetry: { libraryAttempt += 1 }
+      )
+      .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
+      .nativeDuoPrefersToolbarItems()
+      .toolbar {
+        if usesDuoSideOperationBar {
+          duoSideOperationToolbar
         }
       }
+      .navigationDestination(for: NativeMediaDestination.self) { destination in
+        mediaDestinationView(destination, preferMusicSeeds: false)
+          .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
+          .nativeMediaZoomDestination(sourceID: destination.zoomSourceID, in: libraryZoomNamespace)
+      }
+    }
+    .modifier(
+      NativeLegacyBottomClearanceModifier(
+        enabled: shouldShowLegacyFloatingTabBar,
+        height: legacyTabBarReservedHeight,
+        collapseEnabled: canCollapseLegacyTabBar && selectedTab == .library,
+        resetToken: legacyTabScrollResetToken,
+        manualExpandToken: legacyTabManualExpandToken,
+        onCollapseChange: setLegacyTabBarCollapsed)
+    )
+    .background(tabReselectInterceptor)
+  }
+
+  /// 订阅主标签：呈现「我的订阅」全景卡片与列表，顶栏通过图标直达追剧日历与订阅广场。
+  private var subscriptionsTab: some View {
+    NavigationStack(path: $subscriptionsPath) {
+      NativeSubscriptionsPage(
+        session: session,
+        isRootTab: true,
+        requestedFilter: $pendingSubscriptionFilter,
+        onOpenGlobalSearch: canSearchTab ? { selectedTab = .search } : nil
+      )
       .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
       .nativeDuoPrefersToolbarItems()
       .toolbar {
@@ -1359,18 +1649,28 @@ struct NativeV2MainShell: View {
     .background(tabReselectInterceptor)
   }
 
-  /// 所有成员使用同一仪表盘，卡片按当前权限分别过滤。
+  /// 我的主标签：统一承接个人身份、精简片库概览、媒体流转状态入口、运营与扩展、系统监控与诊断及设置中心。
   private var mineTab: some View {
     NavigationStack(path: $minePath) {
-      Group {
-        NativeDashboardPage(
-          session: session,
-          snapshot: snapshot,
-          currentLanguage: currentLanguage,
-          scheduleCoordinator: dashboardScheduleCoordinator,
-          onOpenMessages: { showsMessagesSheet = true }
-        )
-      }
+      NativeDashboardPage(
+        session: session,
+        snapshot: snapshot,
+        currentLanguage: currentLanguage,
+        scheduleCoordinator: dashboardScheduleCoordinator,
+        presentation: .mineHub,
+        onOpenMessages: { showsMessagesSheet = true },
+        onOpenSettings: {
+          if minePath.last != .settingsHub {
+            minePath.append(.settingsHub)
+          }
+        },
+        onOpenLibraryTab: canLibrary ? { selectedTab = .library } : nil,
+        onNavigate: { destination in
+          if minePath.last != destination {
+            minePath.append(destination)
+          }
+        }
+      )
       .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
       .nativeDuoPrefersToolbarItems()
       .toolbar {
@@ -1400,60 +1700,7 @@ struct NativeV2MainShell: View {
     .background(tabReselectInterceptor)
   }
 
-  /// 更多标签：按统一毛玻璃设置风格承载全部功能、管理与系统工具入口，右上角齿轮按钮推入纯设置中心。
-  private var moreTab: some View {
-    NavigationStack(path: $morePath) {
-      Group {
-        if !hasWorkspace {
-          workspaceDestinationView(.settingsHub)
-        } else {
-          NativeMoreHubPage(
-            session: session,
-            snapshot: snapshot,
-            currentLanguage: currentLanguage,
-            onNavigate: { destination in
-              if morePath.last != destination {
-                morePath.append(destination)
-              }
-            },
-            onOpenSettings: {
-              if morePath.last != .settingsHub {
-                morePath.append(.settingsHub)
-              }
-            }
-          )
-        }
-      }
-      .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
-      .nativeDuoPrefersToolbarItems()
-      .toolbar {
-        if usesDuoSideOperationBar {
-          duoSideOperationToolbar
-        }
-      }
-      .navigationDestination(for: NativeWorkspaceDestination.self) { destination in
-        workspaceDestinationView(destination)
-          .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
-          .toolbar {
-            if usesDuoSideOperationBar {
-              duoPushedDynamicActionToolbar
-            }
-          }
-      }
-    }
-    .modifier(
-      NativeLegacyBottomClearanceModifier(
-        enabled: shouldShowLegacyFloatingTabBar,
-        height: legacyTabBarReservedHeight,
-        collapseEnabled: canCollapseLegacyTabBar && selectedTab == .more,
-        resetToken: legacyTabScrollResetToken,
-        manualExpandToken: legacyTabManualExpandToken,
-        onCollapseChange: setLegacyTabBarCollapsed)
-    )
-    .background(tabReselectInterceptor)
-  }
-
-  /// 媒体搜索在自身导航栈内推入详情页，不通过遮罩弹窗打断检索上下文。
+  /// 媒体搜索在自身导航栈内推入详情页，并支持在具备资源搜索权限时一键切入多站资源检索。
   private var searchTab: some View {
     NavigationStack(path: $searchPath) {
       NativeMediaSearchPage(
@@ -1475,7 +1722,13 @@ struct NativeV2MainShell: View {
           searchPath.append(
             NativeSearchMediaRoute(identity: identity, zoomSourceID: zoomSourceID)
           )
-        }
+        },
+        onOpenResourceSearch: canSearchResources
+          ? { keyword in
+            let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            selectedTab = .mine
+            minePath = [trimmed.isEmpty ? .resources : .resourcesQuery(keyword: trimmed)]
+          } : nil
       )
       .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
       .nativeDuoPrefersToolbarItems()
@@ -1638,65 +1891,9 @@ struct NativeV2MainShell: View {
         }
       }
       .navigationDestination(for: NativeMediaDestination.self) { destination in
-        Group {
-          switch destination {
-          case .media(let identity, _):
-            NativeMediaDetailPage(session: session, identity: identity)
-          case .music(let seed):
-            NativeMusicAlbumDetailPage(session: session, seed: seed)
-          case .rail(let rail):
-            NativeDiscoverRailGrid(
-              session: session, rail: rail, currentLanguage: currentLanguage
-            ) { page in
-              try await loadRailPage(rail.id, page: page)
-            } destination: { identity in
-              if identity.type == "音乐",
-                let seed = musicSeeds["\(identity.source)|\(identity.mediaID)"]
-              {
-                NativeMusicAlbumDetailPage(session: session, seed: seed)
-              } else {
-                NativeMediaDetailPage(session: session, identity: identity)
-              }
-            }
-          case .workspace(let dest):
-            workspaceDestinationView(dest)
-              .toolbar {
-                if usesDuoSideOperationBar {
-                  duoPushedDynamicActionToolbar
-                }
-              }
-          case .explore(let source):
-            NativeExplorePage(session: session, initialSource: source)
-          case .mediaServer(let target, _):
-            switch target {
-            case .library(
-              let server, let serverType, let libraryID, let libraryName, let libraryType,
-              let externalLink, let serverID):
-              NativeMediaServerLibraryPage(
-                session: session,
-                server: server,
-                serverType: serverType,
-                libraryID: libraryID,
-                libraryName: libraryName,
-                libraryType: libraryType,
-                externalLink: externalLink,
-                serverID: serverID
-              )
-            case .detail(
-              let server, let itemID, let fallbackTitle, let fallbackItemType, let fallbackPoster):
-              NativeMediaServerDetailPage(
-                session: session,
-                server: server,
-                itemID: itemID,
-                fallbackTitle: fallbackTitle,
-                fallbackItemType: fallbackItemType,
-                fallbackPoster: fallbackPoster
-              )
-            }
-          }
-        }
-        .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
-        .nativeMediaZoomDestination(sourceID: destination.zoomSourceID, in: discoverZoomNamespace)
+        mediaDestinationView(destination, preferMusicSeeds: true)
+          .modifier(NativeLegacyHideSystemTabBarModifier(isHidden: usesLegacyFloatingTabBar))
+          .nativeMediaZoomDestination(sourceID: destination.zoomSourceID, in: discoverZoomNamespace)
       }
     }
     .modifier(
@@ -1709,6 +1906,78 @@ struct NativeV2MainShell: View {
         onCollapseChange: setLegacyTabBarCollapsed)
     )
     .background(tabReselectInterceptor)
+  }
+
+  /// 统一将媒体与片库导航路由映射为类型擦除后的目标页，避免多分支泛型叠加导致缩放转场栈溢出。
+  private func mediaDestinationView(
+    _ destination: NativeMediaDestination, preferMusicSeeds: Bool
+  ) -> AnyView {
+    switch destination {
+    case .media(let identity, _):
+      return AnyView(NativeMediaDetailPage(session: session, identity: identity))
+    case .music(let seed):
+      return AnyView(NativeMusicAlbumDetailPage(session: session, seed: seed))
+    case .rail(let rail):
+      return AnyView(
+        NativeDiscoverRailGrid(
+          session: session, rail: rail, currentLanguage: currentLanguage
+        ) { page in
+          try await loadRailPage(rail.id, page: page)
+        } destination: { identity in
+          if preferMusicSeeds, identity.type == "音乐",
+            let seed = musicSeeds["\(identity.source)|\(identity.mediaID)"]
+          {
+            NativeMusicAlbumDetailPage(session: session, seed: seed)
+          } else {
+            NativeMediaDetailPage(session: session, identity: identity)
+          }
+        }
+      )
+    case .workspace(let dest):
+      if preferMusicSeeds {
+        return AnyView(
+          workspaceDestinationView(dest)
+            .toolbar {
+              if usesDuoSideOperationBar {
+                duoPushedDynamicActionToolbar
+              }
+            }
+        )
+      }
+      return AnyView(workspaceDestinationView(dest))
+    case .explore(let source):
+      return AnyView(NativeExplorePage(session: session, initialSource: source))
+    case .mediaServer(let target, _):
+      switch target {
+      case .library(
+        let server, let serverType, let libraryID, let libraryName, let libraryType,
+        let externalLink, let serverID):
+        return AnyView(
+          NativeMediaServerLibraryPage(
+            session: session,
+            server: server,
+            serverType: serverType,
+            libraryID: libraryID,
+            libraryName: libraryName,
+            libraryType: libraryType,
+            externalLink: externalLink,
+            serverID: serverID
+          )
+        )
+      case .detail(
+        let server, let itemID, let fallbackTitle, let fallbackItemType, let fallbackPoster):
+        return AnyView(
+          NativeMediaServerDetailPage(
+            session: session,
+            server: server,
+            itemID: itemID,
+            fallbackTitle: fallbackTitle,
+            fallbackItemType: fallbackItemType,
+            fallbackPoster: fallbackPoster
+          )
+        )
+      }
+    }
   }
 
   /// 统一将工作台路由映射到对应原生业务页面，供全部主标签与侧边工作台复用。
@@ -1774,24 +2043,46 @@ struct NativeV2MainShell: View {
         snapshot: snapshot,
         currentLanguage: currentLanguage,
         onNavigate: { next in
-          guard policyStore.isAppAgentEnabled || next != .assistantSettings else { return }
           guard policyStore.isMusicEnabled || !Self.isMusicDestination(next) else { return }
           guard policyStore.isResourceSearchEnabled || !Self.isResourceSearchGated(next) else {
             return
           }
-          if selectedTab != .more {
-            selectedTab = .more
-            morePath = hasWorkspace ? [.settingsHub, next] : [next]
-          } else if morePath.last != next {
-            morePath.append(next)
+          if selectedTab != .mine {
+            selectedTab = .mine
+            minePath = [.settingsHub, next]
+          } else if minePath.last != next {
+            minePath.append(next)
           }
         },
         onSelectLanguage: onSelectLanguage,
         onSwitchServer: onSwitchServer,
         onLogout: onLogout
       )
-    case .settings:
-      NativeSystemSettingsPage(session: session)
+    case .systemMonitor:
+      if snapshot.user.isSuperuser {
+        NativeDashboardPage(
+          session: session,
+          snapshot: snapshot,
+          currentLanguage: currentLanguage,
+          scheduleCoordinator: dashboardScheduleCoordinator,
+          presentation: .systemMonitor,
+          onNavigate: { next in
+            if selectedTab != .mine {
+              selectedTab = .mine
+              minePath = [.systemMonitor, next]
+            } else if minePath.last != next {
+              minePath.append(next)
+            }
+          }
+        )
+      }
+    case .membersAndAuth(let tab):
+      NativeMembersAndAuthPage(
+        session: session,
+        isSuperuser: snapshot.user.isSuperuser,
+        currentLanguage: currentLanguage,
+        initialTab: tab
+      )
     case .systemModule(let domain):
       NativeSystemModulesPage(session: session, initialDomain: domain)
     case .diagnostics(let tool):
@@ -1799,13 +2090,23 @@ struct NativeV2MainShell: View {
         NativeDiagnosticsToolsPage(session: session, initialTool: tool)
       }
     case .users:
-      NativeUsersPage(session: session)
+      NativeMembersAndAuthPage(
+        session: session,
+        isSuperuser: snapshot.user.isSuperuser,
+        currentLanguage: currentLanguage,
+        initialTab: .members
+      )
     case .pluginMarket:
       NativePluginMarketPage(session: session)
     case .appearance:
       NativeAppearanceSettingsPage()
     case .channelAuth:
-      NativeChannelAuthorizationPage(session: session, isSuperuser: snapshot.user.isSuperuser)
+      NativeMembersAndAuthPage(
+        session: session,
+        isSuperuser: snapshot.user.isSuperuser,
+        currentLanguage: currentLanguage,
+        initialTab: .channelAuth
+      )
     case .subscribeSearchSettings:
       NativeSubscribeSearchSettingsPage(session: session)
     case .mediaSourceSettings:
@@ -1816,18 +2117,13 @@ struct NativeV2MainShell: View {
       NativeMediaServersManagePage(session: session)
     case .playbackSettings:
       if canLibrary { NativePlaybackPreferencesPage(session: session) }
-    case .assistantSettings:
-      if policyStore.isAppAgentEnabled {
-        NativeAssistantSettingsPage(session: session)
-      }
     }
   }
 
-  /// 在「更多 → 设置中心」导航栈下打开专项设置子页面。
+  /// 在「我的 → 设置中心」导航栈下打开专项设置子页面。
   private func openSettingsDestination(_ destination: NativeWorkspaceDestination) {
-    guard policyStore.isAppAgentEnabled || destination != .assistantSettings else { return }
-    selectedTab = .more
-    morePath = hasWorkspace ? [.settingsHub, destination] : [destination]
+    selectedTab = .mine
+    minePath = [.settingsHub, destination]
   }
 
   /// 判断目标路由是否需要在宿主根控制器上弹出模态面板。
@@ -1974,7 +2270,6 @@ struct NativeV2MainShell: View {
 
   /// 后端关闭 APP 资源搜索后，立即清理各导航栈和侧栏中已打开的受控页面。
   private func purgeResourceSearchGatedRoutes() {
-    morePath.removeAll { Self.isResourceSearchGated($0) }
     minePath.removeAll { Self.isResourceSearchGated($0) }
     subscriptionsPath.removeAll { Self.isResourceSearchGated($0) }
     discoverPath.removeAll { item in
@@ -2014,11 +2309,11 @@ struct NativeV2MainShell: View {
       selectedTab = .mine
 
     case .settings:
-      selectedTab = .more
-      morePath = hasWorkspace ? [.settingsHub] : []
+      selectedTab = .mine
+      minePath = [.settingsHub]
 
     case .search(let query, let kind):
-      guard canDiscover else {
+      guard canSearchTab else {
         routeHub.postBanner(t("当前账号没有访问搜索页的权限。"))
         return
       }
@@ -2078,11 +2373,11 @@ struct NativeV2MainShell: View {
         routeHub.postBanner(t("当前账号没有搜索站点资源的权限。"))
         return
       }
-      selectedTab = .more
+      selectedTab = .mine
       if keyword == nil {
-        morePath = [.resources]
+        minePath = [.resources]
       } else {
-        morePath = [.resourcesQuery(keyword: keyword)]
+        minePath = [.resourcesQuery(keyword: keyword)]
       }
 
     case .downloads:
@@ -2094,19 +2389,19 @@ struct NativeV2MainShell: View {
         routeHub.postBanner(t("当前账号没有访问下载管理的权限。"))
         return
       }
-      selectedTab = .more
-      morePath = [.downloads]
+      selectedTab = .mine
+      minePath = [.downloads]
 
     case .files(let storage, let path):
       guard canManageDownloads else {
         routeHub.postBanner(t("当前账号没有访问文件管理的权限。"))
         return
       }
-      selectedTab = .more
+      selectedTab = .mine
       if storage == nil && path == nil {
-        morePath = [.files]
+        minePath = [.files]
       } else {
-        morePath = [.filesTarget(storage: storage, path: path)]
+        minePath = [.filesTarget(storage: storage, path: path)]
       }
 
     case .history(let search):
@@ -2114,11 +2409,11 @@ struct NativeV2MainShell: View {
         routeHub.postBanner(t("当前账号没有访问整理历史的权限。"))
         return
       }
-      selectedTab = .more
+      selectedTab = .mine
       if let search, !search.isEmpty {
-        morePath = [.historyQuery(search)]
+        minePath = [.historyQuery(search)]
       } else {
-        morePath = [.history]
+        minePath = [.history]
       }
 
     case .workflows:
@@ -2126,8 +2421,8 @@ struct NativeV2MainShell: View {
         routeHub.postBanner(t("当前账号没有访问工作流的权限。"))
         return
       }
-      selectedTab = .more
-      morePath = [.workflows]
+      selectedTab = .mine
+      minePath = [.workflows]
 
     case .sites:
       guard policyStore.isResourceSearchEnabled else {
@@ -2138,7 +2433,8 @@ struct NativeV2MainShell: View {
         routeHub.postBanner(t("当前账号没有访问站点管理的权限。"))
         return
       }
-      openSettingsDestination(.sites)
+      selectedTab = .mine
+      minePath = [.sites]
 
     case .messages:
       showsMessagesSheet = true
@@ -2148,8 +2444,8 @@ struct NativeV2MainShell: View {
         routeHub.postBanner(t("仅管理员可访问插件中心。"))
         return
       }
-      selectedTab = .more
-      morePath = [.pluginMarket]
+      selectedTab = .mine
+      minePath = [.pluginMarket]
 
     case .pluginDetail(let pluginID, let surface):
       guard snapshot.user.isSuperuser else {
@@ -2171,33 +2467,31 @@ struct NativeV2MainShell: View {
         routeHub.postBanner(t("当前账号没有访问音乐中心的权限。"))
         return
       }
-      selectedTab = .more
-      morePath = [.music]
+      selectedTab = .discover
+      discoverPath = [.workspace(.music)]
 
     case .shortcuts:
       guard snapshot.user.isSuperuser else {
         routeHub.postBanner(t("仅管理员可访问系统诊断工具。"))
         return
       }
-      selectedTab = .more
-      morePath = []
+      selectedTab = .mine
+      minePath = [.systemMonitor]
 
     case .users:
       guard snapshot.user.isSuperuser else {
         routeHub.postBanner(t("仅管理员可访问用户管理。"))
         return
       }
-      openSettingsDestination(.users)
+      selectedTab = .mine
+      minePath = [.membersAndAuth(.members)]
 
     case .appearance:
       openSettingsDestination(.appearance)
 
     case .systemSettings:
-      guard snapshot.user.isSuperuser else {
-        routeHub.postBanner(t("仅管理员可访问系统设置。"))
-        return
-      }
-      openSettingsDestination(.settings)
+      selectedTab = .mine
+      minePath = [.settingsHub]
 
     case .systemModule(let rawDomain):
       guard snapshot.user.isSuperuser else {
@@ -2213,8 +2507,8 @@ struct NativeV2MainShell: View {
         }
         openSettingsDestination(.subscribeSearchSettings)
       case .nettest:
-        selectedTab = .more
-        morePath = [.diagnostics(.nettest)]
+        selectedTab = .mine
+        minePath = [.systemMonitor, .diagnostics(.nettest)]
       default:
         openSettingsDestination(.systemModule(domain))
       }
@@ -2225,11 +2519,16 @@ struct NativeV2MainShell: View {
         return
       }
       guard let tool = Self.diagnosticsTool(for: rawTool) else { return }
-      selectedTab = .more
-      morePath = [.diagnostics(tool)]
+      selectedTab = .mine
+      if tool == .words || tool == .ruleTest {
+        minePath = [.diagnostics(tool)]
+      } else {
+        minePath = [.systemMonitor, .diagnostics(tool)]
+      }
 
     case .channelAuth:
-      openSettingsDestination(.channelAuth)
+      selectedTab = .mine
+      minePath = [.membersAndAuth(.channelAuth)]
 
     case .subscribeSearchSettings:
       guard policyStore.isResourceSearchEnabled else {
@@ -2322,7 +2621,6 @@ struct NativeV2MainShell: View {
     case "services": .services
     case "notifications": .notifications
     case "rules": .rules
-    case "scraping": .scraping
     case "nettest": .nettest
     default: nil
     }
@@ -2522,7 +2820,7 @@ struct NativeV2MainShell: View {
       )
     }
 
-    // 第一波完全并发：策略、全局图片配置、模块布局、核心榜单、媒体服务器与账号绑定同时发出，不串行等待。
+    // 第一波完全并发：策略、全局图片配置、发现模块布局与公网推荐榜单同时发出（不再阻塞于媒体服务器接口）。
     async let policyTask = policyStore.ensureLoaded()
     async let imageSettingsTask = NativeGlobalImageSettingsStore.shared.ensureLoaded(
       using: session, force: forceRefresh)
@@ -2531,16 +2829,12 @@ struct NativeV2MainShell: View {
     async let moviesTask = try? requestDiscoverMedia("tmdb_movies", page: 1)
     async let tvTask = try? requestDiscoverMedia("tmdb_tvs", page: 1)
     async let trendingTask = try? requestRecommendMedia("tmdb_trending", page: 1)
-    async let clientsTask = requestMediaServerClientsCached(forceRefresh: forceRefresh)
-    async let bindingsTask =
-      (try? await MediaServerAccountBindingClient.listBindings(
-        session: session, forceRefresh: forceRefresh)) ?? []
 
     let (
-      _, _, loadedModules, loadedExtraSources, movies, television, trending, clients, bindings
+      _, _, loadedModules, loadedExtraSources, movies, television, trending
     ) = await (
       policyTask, imageSettingsTask, modulesTask, extraSourcesTask,
-      moviesTask, tvTask, trendingTask, clientsTask, bindingsTask
+      moviesTask, tvTask, trendingTask
     )
     guard !Task.isCancelled, discoveryGeneration == generation else { return }
 
@@ -2638,38 +2932,19 @@ struct NativeV2MainShell: View {
       )
     }
 
-    // 首波结果即刻交付，立即结束 Launch Splash 阻塞。
-    let preservedLatest = discovery.rails.first { $0.id == "latest" }
-    let preservedFavorites = discovery.rails.first { $0.id == "favorites" }
-    var initialRails = coreRails
-    if let preservedLatest { initialRails.append(preservedLatest) }
-    if let preservedFavorites { initialRails.append(preservedFavorites) }
+    // 首波发现结果即刻交付，立即结束 Launch Splash 阻塞；媒体服务器货架完全由独立「片库」标签管理。
     loadingRailIDs = []
     mediaIdentities = identities
     discovery = NativeDiscoverContent(
       featuredItems: featuredItems,
-      rails: initialRails,
-      continueWatching: discovery.continueWatching,
-      providers: discovery.providers,
+      rails: coreRails,
+      continueWatching: [],
+      providers: [],
       categories: exploreCategories,
       moduleOrder: resolvedModules.filter(\.enabled).map(\.id),
       loadFailed: movies == nil || television == nil
     )
     hasLoadedDiscoveryOnce = true
-
-    // 按账号绑定优先排序媒体服务器列表。
-    let boundServerNames = Set(bindings.filter(\.bound).map(\.server))
-    let orderedClients: [NativeMediaServerClient] = (clients ?? []).enumerated()
-      .sorted { lhs, rhs in
-        let lhsBound = lhs.element.name.map { boundServerNames.contains($0) } ?? false
-        let rhsBound = rhs.element.name.map { boundServerNames.contains($0) } ?? false
-        if lhsBound != rhsBound { return lhsBound }
-        return lhs.offset < rhs.offset
-      }
-      .map(\.element)
-    let orderedServerNames = orderedClients.compactMap(\.name).filter { !$0.isEmpty }
-    latestServerName = orderedServerNames.first
-    latestServers = orderedServerNames
 
     let enabledPluginSources: [(NativeDiscoverModuleID, RecommendSource)] =
       loadedExtraSources.filter {
@@ -2680,15 +2955,7 @@ struct NativeV2MainShell: View {
         return enabledSet.contains(modID) ? (modID, src) : nil
       }
 
-    // 第二波：媒体服务器货架与次级推荐/豆瓣/插件栏异步并发回填，互不阻塞。
-    Task {
-      await loadMediaServerShelvesWave(
-        generation: generation,
-        orderedClients: orderedClients,
-        includeFavorites: enabledSet.contains(.favorites)
-      )
-    }
-
+    // 第二波：次级豆瓣/音乐/插件扩展推荐轨道异步回填。
     Task {
       await loadSecondaryDiscoveryWave(
         generation: generation,
@@ -2706,23 +2973,68 @@ struct NativeV2MainShell: View {
     }
   }
 
-  /// 第二波异步加载媒体服务器货架（继续观看 / 最新入库 / 分库入口 / 我的收藏）并渐进合入发现页。
-  private func loadMediaServerShelvesWave(
-    generation: UUID,
-    orderedClients: [NativeMediaServerClient],
-    includeFavorites: Bool
-  ) async {
-    guard !Task.isCancelled, discoveryGeneration == generation else { return }
-    let sources = orderedClients.compactMap(\.name).filter { !$0.isEmpty }
-    let primaryServer = sources.first ?? ""
+  /// 加载独立「片库」影院主页数据：并发拉取继续观看、媒体库分库、各分库最新入库（支持兜底聚合最新）及我的收藏。
+  private func loadLibraryHome(forceRefresh: Bool = false) async {
+    guard canLibrary, !Task.isCancelled else { return }
+    if !forceRefresh && hasLoadedLibraryOnce
+      && (!libraryHome.providers.isEmpty || !libraryHome.continueWatching.isEmpty
+        || libraryHome.fallbackLatestRail != nil)
+    {
+      _ = await policyStore.ensureLoaded()
+      return
+    }
+    let generation = UUID()
+    libraryGeneration = generation
+    let isEmpty =
+      libraryHome.providers.isEmpty && libraryHome.continueWatching.isEmpty
+      && libraryHome.libraryLatestShelves.isEmpty && libraryHome.fallbackLatestRail == nil
+      && libraryHome.favoritesRail == nil
+    if isEmpty {
+      libraryHome = NativeLibraryHomeContent(isLoading: true)
+    }
+
+    async let policyTask = policyStore.ensureLoaded()
+    async let clientsTask = requestMediaServerClientsCached(forceRefresh: forceRefresh)
+    async let bindingsTask =
+      (try? await MediaServerAccountBindingClient.listBindings(
+        session: session, forceRefresh: forceRefresh)) ?? []
     async let favoritesTask: [NativeMediaServerPlayItem]? =
-      includeFavorites ? (try? requestMediaServerFavorites(count: 20, page: 1)) : nil
+      try? await requestMediaServerFavorites(count: 20, page: 1)
+
+    let (_, clients, bindings) = await (policyTask, clientsTask, bindingsTask)
+    guard !Task.isCancelled, libraryGeneration == generation else { return }
+
+    let boundServerNames = Set(bindings.filter(\.bound).map(\.server))
+    let orderedClients: [NativeMediaServerClient] = (clients ?? [])
+      .filter { policyStore.isMusicEnabled || $0.type?.lowercased() != "navidrome" }
+      .enumerated()
+      .sorted { lhs, rhs in
+        let lhsBound = lhs.element.name.map { boundServerNames.contains($0) } ?? false
+        let rhsBound = rhs.element.name.map { boundServerNames.contains($0) } ?? false
+        if lhsBound != rhsBound { return lhsBound }
+        return lhs.offset < rhs.offset
+      }
+      .map(\.element)
+    let serverOptions: [NativeLibraryServerOption] = orderedClients.compactMap { client in
+      guard let name = client.name, !name.isEmpty else { return nil }
+      return NativeLibraryServerOption(name: name, type: client.type)
+    }
+    let sources = serverOptions.map(\.name)
+    let storedServer =
+      selectedLibraryServer.isEmpty
+      ? (UserDefaults.standard.string(forKey: libraryServerPreferenceKey) ?? "")
+      : selectedLibraryServer
+    let activeServer =
+      sources.contains(storedServer) ? storedServer : (sources.first ?? "")
+    selectedLibraryServer = activeServer
+    let primaryServer = activeServer.isEmpty ? (sources.first ?? "") : activeServer
+    latestServerName = sources.first
+    latestServers = sources
 
     var continueWatching: [NativeDiscoverProgress] = []
-    var latestItems: [NativeDiscoverMedia] = []
-    var hasMoreLatest = false
     var providers: [NativeDiscoverProvider] = []
-    var nextMediaServerItems: [String: MediaServerNavigationTarget] = [:]
+    var fallbackLatestRail: NativeDiscoverRail?
+    var libraryLatestShelves: [NativeLibraryLatestShelf] = []
 
     if !sources.isEmpty {
       async let allPlayingTask: [(String, [NativeMediaServerPlayItem])] =
@@ -2757,7 +3069,7 @@ struct NativeV2MainShell: View {
       let (playingByServer, latestRows, librariesByServer) = await (
         allPlayingTask, latestTask, allLibrariesTask
       )
-      guard !Task.isCancelled, discoveryGeneration == generation else { return }
+      guard !Task.isCancelled, libraryGeneration == generation else { return }
 
       var seenPlayingKeys: Set<String> = []
       for (clientName, rows) in playingByServer {
@@ -2770,30 +3082,12 @@ struct NativeV2MainShell: View {
           }
         }
       }
-      for progress in continueWatching {
-        if let itemID = progress.itemID, !itemID.isEmpty {
-          nextMediaServerItems[progress.media.id] = .detail(
-            server: progress.server ?? primaryServer,
-            itemID: itemID,
-            fallbackTitle: progress.media.title,
-            fallbackItemType: progress.media.mediaServerItemType,
-            fallbackPoster: progress.media.posterReference
-          )
-        }
+
+      if !latestRows.items.isEmpty {
+        fallbackLatestRail = NativeDiscoverRail(
+          id: "latest", title: "最新入库", items: latestRows.items, hasMore: latestRows.hasMore)
       }
-      hasMoreLatest = latestRows.hasMore
-      latestItems = latestRows.items
-      for media in latestItems {
-        if let itemID = media.mediaServerItemID, !itemID.isEmpty {
-          nextMediaServerItems[media.id] = .detail(
-            server: media.mediaServerName ?? primaryServer,
-            itemID: itemID,
-            fallbackTitle: media.title,
-            fallbackItemType: media.mediaServerItemType,
-            fallbackPoster: media.posterReference
-          )
-        }
-      }
+
       var seenProviderKeys: Set<String> = []
       for (clientName, clientType, rows) in librariesByServer {
         for row in rows {
@@ -2807,47 +3101,367 @@ struct NativeV2MainShell: View {
           }
         }
       }
+
+      // 优先展示继续观看 + 我的媒体库 + 兜底最新入库，随后并发回填各分库最新入库轨道。
+      let initialFavorites = (await favoritesTask ?? []).compactMap {
+        projectLatestItem($0, server: $0.server ?? primaryServer, idPrefix: "favorite")
+      }
+      let initialFavoritesRail =
+        initialFavorites.isEmpty
+        ? nil
+        : NativeDiscoverRail(
+          id: "favorites", title: "我的收藏", items: initialFavorites,
+          hasMore: initialFavorites.count >= 20)
+
+      libraryHome = NativeLibraryHomeContent(
+        servers: serverOptions,
+        continueWatching: continueWatching,
+        providers: providers,
+        libraryLatestShelves: libraryShelvesByServer[activeServer] ?? [],
+        fallbackLatestRail: fallbackLatestRail,
+        favoritesRail: initialFavoritesRail,
+        isLoading: false,
+        loadFailed: false
+      )
+      hasLoadedLibraryOnce = true
+
+      // 按当前选中服务器拆行拉取最新入库（最多前 4 个分库并发请求，避免过多请求风暴）。
+      let shelfTargets = Array(
+        providers.filter { activeServer.isEmpty || $0.server == activeServer }.prefix(4)
+      )
+      libraryLatestShelves = await fetchPerLibraryLatestShelves(shelfTargets)
+      guard !Task.isCancelled, libraryGeneration == generation else { return }
+      libraryShelvesByServer[activeServer] = libraryLatestShelves
+
+      libraryHome = NativeLibraryHomeContent(
+        servers: serverOptions,
+        continueWatching: continueWatching,
+        providers: providers,
+        libraryLatestShelves: libraryLatestShelves,
+        fallbackLatestRail: fallbackLatestRail,
+        favoritesRail: initialFavoritesRail,
+        isLoading: false,
+        loadFailed: false
+      )
+      return
     }
 
     let favoriteRows = await favoritesTask
-    guard !Task.isCancelled, discoveryGeneration == generation else { return }
+    guard !Task.isCancelled, libraryGeneration == generation else { return }
     let favoriteItems = (favoriteRows ?? []).compactMap {
       projectLatestItem($0, server: $0.server ?? primaryServer, idPrefix: "favorite")
     }
-    for media in favoriteItems {
-      if let itemID = media.mediaServerItemID, !itemID.isEmpty {
-        nextMediaServerItems[media.id] = .detail(
-          server: media.mediaServerName ?? primaryServer,
-          itemID: itemID,
-          fallbackTitle: media.title,
-          fallbackItemType: media.mediaServerItemType,
-          fallbackPoster: media.posterReference
+    let favoritesRail =
+      favoriteItems.isEmpty
+      ? nil
+      : NativeDiscoverRail(
+        id: "favorites", title: "我的收藏", items: favoriteItems,
+        hasMore: (favoriteRows?.count ?? 0) >= 20)
+    libraryHome = NativeLibraryHomeContent(
+      servers: serverOptions,
+      continueWatching: [],
+      providers: [],
+      libraryLatestShelves: [],
+      fallbackLatestRail: nil,
+      favoritesRail: favoritesRail,
+      isLoading: false,
+      loadFailed: clients == nil
+    )
+    hasLoadedLibraryOnce = true
+  }
+
+  /// 按实例与账号隔离片库页当前选中的媒体服务器偏好键。
+  private var libraryServerPreferenceKey: String {
+    "moviepilot.library.home.server.\(session.scope.instanceID).\(session.scope.userID)"
+  }
+
+  /// 切换片库顶栏选中的媒体服务器（含本地媒体库），并按该服务器补拉各分库最新入库轨道。
+  private func switchLibraryHomeServer(_ server: String) {
+    guard server != selectedLibraryServer else { return }
+    selectedLibraryServer = server
+    UserDefaults.standard.set(server, forKey: libraryServerPreferenceKey)
+    let cachedShelves = libraryShelvesByServer[server] ?? []
+    libraryHome = NativeLibraryHomeContent(
+      servers: libraryHome.servers,
+      continueWatching: libraryHome.continueWatching,
+      providers: libraryHome.providers,
+      libraryLatestShelves: cachedShelves,
+      fallbackLatestRail: libraryHome.fallbackLatestRail,
+      favoritesRail: libraryHome.favoritesRail,
+      isLoading: false,
+      loadFailed: libraryHome.loadFailed
+    )
+    let shelfTargets = Array(libraryHome.providers.filter { $0.server == server }.prefix(4))
+    let shelfGen = UUID()
+    libraryShelfGeneration = shelfGen
+    guard !shelfTargets.isEmpty else {
+      libraryShelvesByServer[server] = []
+      return
+    }
+    Task {
+      let fetched = await fetchPerLibraryLatestShelves(shelfTargets)
+      guard !Task.isCancelled, libraryShelfGeneration == shelfGen else { return }
+      libraryShelvesByServer[server] = fetched
+      if selectedLibraryServer == server {
+        libraryHome = NativeLibraryHomeContent(
+          servers: libraryHome.servers,
+          continueWatching: libraryHome.continueWatching,
+          providers: libraryHome.providers,
+          libraryLatestShelves: fetched,
+          fallbackLatestRail: libraryHome.fallbackLatestRail,
+          favoritesRail: libraryHome.favoritesRail,
+          isLoading: false,
+          loadFailed: libraryHome.loadFailed
         )
       }
     }
+  }
 
-    mediaServerItems = nextMediaServerItems
-    var mergedRails = discovery.rails.filter { $0.id != "latest" && $0.id != "favorites" }
-    if !latestItems.isEmpty {
-      mergedRails.append(
-        NativeDiscoverRail(
-          id: "latest", title: "最新入库", items: latestItems, hasMore: hasMoreLatest))
+  /// 并发为每个精选媒体分库请求最新入库条目（`GET /api/v1/mediaserver/browse?sort_by=date_created&sort_order=desc`）。
+  private func fetchPerLibraryLatestShelves(
+    _ providers: [NativeDiscoverProvider]
+  ) async -> [NativeLibraryLatestShelf] {
+    guard !providers.isEmpty else { return [] }
+    return await withTaskGroup(of: (Int, NativeLibraryLatestShelf?).self) { group in
+      for (index, provider) in providers.enumerated() {
+        guard let server = provider.server, !server.isEmpty else { continue }
+        group.addTask {
+          let shelf = await self.requestLibraryLatestShelf(provider: provider, server: server)
+          return (index, shelf)
+        }
+      }
+      var collected: [(Int, NativeLibraryLatestShelf)] = []
+      for await (idx, shelf) in group {
+        if let shelf { collected.append((idx, shelf)) }
+      }
+      return collected.sorted { $0.0 < $1.0 }.map(\.1)
     }
-    if !favoriteItems.isEmpty {
-      mergedRails.append(
-        NativeDiscoverRail(
-          id: "favorites", title: "我的收藏", items: favoriteItems,
-          hasMore: (favoriteRows?.count ?? 0) >= 20))
+  }
+
+  /// 请求单个媒体库按入库时间倒序的前 12 条条目，并映射为片库横向海报或音乐方卡轨道。
+  private func requestLibraryLatestShelf(
+    provider: NativeDiscoverProvider, server: String
+  ) async -> NativeLibraryLatestShelf? {
+    var query = [
+      URLQueryItem(name: "server", value: server),
+      URLQueryItem(name: "sort_by", value: MediaServerBrowseSort.dateCreated.rawValue),
+      URLQueryItem(name: "sort_order", value: "desc"),
+      URLQueryItem(
+        name: "item_type",
+        value: MediaServerItemKind.libraryBrowseItemType(for: provider.libraryType)
+      ),
+      URLQueryItem(name: "start_index", value: "0"),
+      URLQueryItem(name: "limit", value: "12"),
+    ]
+    if let libraryID = provider.itemID, !libraryID.isEmpty {
+      query.append(URLQueryItem(name: "library_id", value: libraryID))
     }
-    discovery = NativeDiscoverContent(
-      featuredItems: discovery.featuredItems,
-      rails: mergedRails,
-      continueWatching: continueWatching,
-      providers: providers,
-      categories: discovery.categories,
-      moduleOrder: discovery.moduleOrder,
-      isLoading: discovery.isLoading,
-      loadFailed: discovery.loadFailed
+    guard let endpoint = try? APIEndpoint(path: ["mediaserver", "browse"], query: query),
+      let page = try? await session.request(
+        endpoint, as: MediaServerBrowsePageDTO.self, requiring: .init(category: .library)
+      ).value
+    else { return nil }
+
+    let normalizedLibraryType =
+      (provider.libraryType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalizedLibraryName =
+      provider.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let isExplicitMusicType = [
+      "音乐", "music", "audio", "musicalbum", "music_album", "musicvideos", "音频", "音乐专辑",
+    ].contains(normalizedLibraryType)
+    let isUntypedOrMixedLibrary =
+      normalizedLibraryType.isEmpty
+      || ["mixed", "未知", "unknown", "other", "folder"].contains(normalizedLibraryType)
+    let looksLikeMusicName = [
+      "音乐", "music", "无损", "歌曲", "唱片", "专辑", "flac", "hi-res", "hires", "audio", "ost",
+    ].contains { normalizedLibraryName.contains($0) }
+    let hasExplicitVideoItem = page.items.contains { row in
+      row.kind == .movie || row.kind == .series || row.kind == .season || row.kind == .episode
+    }
+    let isMusicProvider =
+      isExplicitMusicType
+      || provider.serverType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        == "navidrome"
+      || (isUntypedOrMixedLibrary && looksLikeMusicName && !hasExplicitVideoItem)
+    let musicItemCount = page.items.filter { row in
+      let rawItemType = row.itemType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let rawMediaType = (row.mediaType ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+      return row.kind.isMusic
+        || [
+          "musicalbum", "music_album", "album", "audio", "track", "song",
+          "musicartist", "artist", "musicvideo", "playlist", "music", "音乐", "音频", "音乐专辑",
+        ].contains(rawItemType)
+        || ["音乐", "music", "audio", "音频", "音乐专辑"].contains(rawMediaType)
+    }.count
+    let isMusicItems = !page.items.isEmpty && musicItemCount * 2 >= page.items.count
+    let isMusic = isMusicProvider || isMusicItems
+    var seen = Set<String>()
+    let items: [NativeDiscoverMedia] = page.items.compactMap { row in
+      guard policyStore.policy.allowsMediaType(row.itemType) else { return nil }
+      let srv = row.server?.isEmpty == false ? row.server! : server
+      let uniqueID = "lib-latest|\(provider.id)|\(srv)|\(row.itemId)"
+      guard seen.insert(uniqueID).inserted else { return nil }
+      return NativeDiscoverMedia(
+        id: uniqueID,
+        title: row.title,
+        year: row.yearText,
+        detail: row.artist ?? row.subtitle,
+        posterReference: row.poster ?? row.thumb ?? row.backdrop,
+        backdropReference: row.backdrop ?? row.thumb,
+        useCookies: row.useCookies ?? provider.useCookies,
+        identity: nil,
+        mediaServerItemID: row.itemId,
+        mediaServerName: srv,
+        mediaServerItemType: row.itemType,
+        watchState: (isMusic || row.kind.isMusic) ? nil : row.watchState,
+        isFavorited: row.favorite ?? false
+      )
+    }
+    guard !items.isEmpty else { return nil }
+    let rail = NativeDiscoverRail(
+      id: "library_latest:\(provider.id)",
+      title: provider.name,
+      items: items,
+      hasMore: false,
+      style: isMusic ? .square : .poster
+    )
+    return NativeLibraryLatestShelf(id: provider.id, provider: provider, rail: rail)
+  }
+
+  /// 片库横向轨道分页续载（兜底最新入库与我的收藏）。
+  private func loadMoreLibraryRail(_ railID: String) async {
+    guard !loadingRailIDs.contains(railID) else { return }
+    let targetRail: NativeDiscoverRail? =
+      railID == "latest"
+      ? libraryHome.fallbackLatestRail
+      : (railID == "favorites" ? libraryHome.favoritesRail : nil)
+    guard let old = targetRail, old.hasMore else { return }
+    let generation = libraryGeneration
+    loadingRailIDs.insert(railID)
+    defer { loadingRailIDs.remove(railID) }
+    do {
+      let result = try await loadRailPage(railID, page: old.nextPage)
+      guard !Task.isCancelled, libraryGeneration == generation else { return }
+      let updated = old.appendingPage(result)
+      libraryHome = NativeLibraryHomeContent(
+        servers: libraryHome.servers,
+        continueWatching: libraryHome.continueWatching,
+        providers: libraryHome.providers,
+        libraryLatestShelves: libraryHome.libraryLatestShelves,
+        fallbackLatestRail: railID == "latest" ? updated : libraryHome.fallbackLatestRail,
+        favoritesRail: railID == "favorites" ? updated : libraryHome.favoritesRail,
+        isLoading: libraryHome.isLoading,
+        loadFailed: libraryHome.loadFailed
+      )
+    } catch {
+      return
+    }
+  }
+
+  /// 仅按事件影响范围局部刷新片库货架（继续观看 / 收藏 / 最新入库），避免播放停止或收藏切换触发全量重拉。
+  private func refreshLibraryHomeShelves(
+    includePlaying: Bool,
+    includeFavorites: Bool,
+    includeLatest: Bool
+  ) async {
+    let generation = libraryGeneration
+    guard canLibrary, !Task.isCancelled else { return }
+    let sources = latestServers
+    let primaryServer = latestServerName ?? sources.first ?? ""
+
+    async let playingTask: [(String, [NativeMediaServerPlayItem])]? =
+      includePlaying && !sources.isEmpty
+      ? await withTaskGroup(of: (Int, String, [NativeMediaServerPlayItem]).self) { group in
+        for (index, name) in sources.enumerated() {
+          group.addTask {
+            let rows = (try? await self.requestMediaServerPlaying(server: name)) ?? []
+            return (index, name, rows)
+          }
+        }
+        var collected: [(Int, String, [NativeMediaServerPlayItem])] = []
+        for await entry in group { collected.append(entry) }
+        return collected.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
+      }
+      : nil
+
+    async let latestTask: (items: [NativeDiscoverMedia], hasMore: Bool)? =
+      includeLatest && !sources.isEmpty
+      ? await requestLatestPage(servers: sources, page: 1) : nil
+
+    let activeServer = selectedLibraryServer
+    let currentProviders = libraryHome.providers.filter {
+      activeServer.isEmpty || $0.server == activeServer
+    }
+    async let perLibraryTask: [NativeLibraryLatestShelf]? =
+      includeLatest && !currentProviders.isEmpty
+      ? await fetchPerLibraryLatestShelves(Array(currentProviders.prefix(4))) : nil
+
+    async let favoritesTask: [NativeMediaServerPlayItem]? =
+      includeFavorites ? (try? await requestMediaServerFavorites(count: 20, page: 1)) : nil
+
+    let (playingByServer, latestRows, refreshedShelves, favoriteRows) = await (
+      playingTask, latestTask, perLibraryTask, favoritesTask
+    )
+    guard !Task.isCancelled, libraryGeneration == generation else { return }
+
+    var nextContinueWatching = libraryHome.continueWatching
+    var nextFallbackLatest = libraryHome.fallbackLatestRail
+    var nextShelves = libraryHome.libraryLatestShelves
+    var nextFavorites = libraryHome.favoritesRail
+
+    if let playingByServer {
+      var seenPlayingKeys: Set<String> = []
+      var merged: [NativeDiscoverProgress] = []
+      for (clientName, rows) in playingByServer {
+        for row in rows {
+          guard policyStore.policy.allowsMediaType(row.type),
+            let progress = row.continueWatching(on: clientName)
+          else { continue }
+          if seenPlayingKeys.insert(progress.id).inserted {
+            merged.append(progress)
+          }
+        }
+      }
+      nextContinueWatching = merged
+    }
+
+    if let latestRows {
+      nextFallbackLatest =
+        latestRows.items.isEmpty
+        ? nil
+        : NativeDiscoverRail(
+          id: "latest", title: "最新入库", items: latestRows.items, hasMore: latestRows.hasMore)
+    }
+
+    if let refreshedShelves {
+      nextShelves = refreshedShelves
+      if !activeServer.isEmpty {
+        libraryShelvesByServer[activeServer] = refreshedShelves
+      }
+    }
+
+    if includeFavorites, let favoriteRows {
+      let favItems = favoriteRows.compactMap {
+        projectLatestItem($0, server: $0.server ?? primaryServer, idPrefix: "favorite")
+      }
+      nextFavorites =
+        favItems.isEmpty
+        ? nil
+        : NativeDiscoverRail(
+          id: "favorites", title: "我的收藏", items: favItems,
+          hasMore: favoriteRows.count >= 20)
+    }
+
+    libraryHome = NativeLibraryHomeContent(
+      servers: libraryHome.servers,
+      continueWatching: nextContinueWatching,
+      providers: libraryHome.providers,
+      libraryLatestShelves: nextShelves,
+      fallbackLatestRail: nextFallbackLatest,
+      favoritesRail: nextFavorites,
+      isLoading: false,
+      loadFailed: false
     )
   }
 
@@ -2943,131 +3557,16 @@ struct NativeV2MainShell: View {
     )
   }
 
-  /// 仅按事件影响范围局部刷新媒体服务器货架（继续观看 / 收藏 / 最新入库），避免播放停止或收藏切换触发全量发现重拉。
+  /// 仅保留事件刷新桥接，内部统一委托片库首页刷新逻辑。
   private func refreshMediaServerShelves(
     includePlaying: Bool,
     includeFavorites: Bool,
     includeLatest: Bool
   ) async {
-    let generation = discoveryGeneration
-    guard !Task.isCancelled else { return }
-    let sources = latestServers
-    let primaryServer = latestServerName ?? sources.first ?? ""
-    let enabledSet = Set(discoverModules.filter(\.enabled).map(\.id))
-
-    async let playingTask: [(String, [NativeMediaServerPlayItem])]? =
-      includePlaying && !sources.isEmpty
-      ? await withTaskGroup(of: (Int, String, [NativeMediaServerPlayItem]).self) { group in
-        for (index, name) in sources.enumerated() {
-          group.addTask {
-            let rows = (try? await self.requestMediaServerPlaying(server: name)) ?? []
-            return (index, name, rows)
-          }
-        }
-        var collected: [(Int, String, [NativeMediaServerPlayItem])] = []
-        for await entry in group { collected.append(entry) }
-        return collected.sorted { $0.0 < $1.0 }.map { ($0.1, $0.2) }
-      }
-      : nil
-
-    async let latestTask: (items: [NativeDiscoverMedia], hasMore: Bool)? =
-      includeLatest && !sources.isEmpty
-      ? await requestLatestPage(servers: sources, page: 1) : nil
-
-    async let favoritesTask: [NativeMediaServerPlayItem]? =
-      includeFavorites && enabledSet.contains(.favorites)
-      ? (try? await requestMediaServerFavorites(count: 20, page: 1)) : nil
-
-    let (playingByServer, latestRows, favoriteRows) = await (
-      playingTask, latestTask, favoritesTask
-    )
-    guard !Task.isCancelled, discoveryGeneration == generation else { return }
-
-    var nextContinueWatching = discovery.continueWatching
-    var nextRails = discovery.rails
-    var nextItems = mediaServerItems
-
-    if let playingByServer {
-      var seenPlayingKeys: Set<String> = []
-      var merged: [NativeDiscoverProgress] = []
-      for (clientName, rows) in playingByServer {
-        for row in rows {
-          guard policyStore.policy.allowsMediaType(row.type),
-            let progress = row.continueWatching(on: clientName)
-          else { continue }
-          if seenPlayingKeys.insert(progress.id).inserted {
-            merged.append(progress)
-          }
-        }
-      }
-      nextContinueWatching = merged
-      for progress in merged {
-        if let itemID = progress.itemID, !itemID.isEmpty {
-          nextItems[progress.media.id] = .detail(
-            server: progress.server ?? primaryServer,
-            itemID: itemID,
-            fallbackTitle: progress.media.title,
-            fallbackItemType: progress.media.mediaServerItemType,
-            fallbackPoster: progress.media.posterReference
-          )
-        }
-      }
-    }
-
-    if let latestRows {
-      nextRails.removeAll { $0.id == "latest" }
-      if !latestRows.items.isEmpty {
-        nextRails.append(
-          NativeDiscoverRail(
-            id: "latest", title: "最新入库", items: latestRows.items, hasMore: latestRows.hasMore))
-      }
-      for media in latestRows.items {
-        if let itemID = media.mediaServerItemID, !itemID.isEmpty {
-          nextItems[media.id] = .detail(
-            server: media.mediaServerName ?? primaryServer,
-            itemID: itemID,
-            fallbackTitle: media.title,
-            fallbackItemType: media.mediaServerItemType,
-            fallbackPoster: media.posterReference
-          )
-        }
-      }
-    }
-
-    if includeFavorites, enabledSet.contains(.favorites), let favoriteRows {
-      let favItems = favoriteRows.compactMap {
-        projectLatestItem($0, server: $0.server ?? primaryServer, idPrefix: "favorite")
-      }
-      nextRails.removeAll { $0.id == "favorites" }
-      if !favItems.isEmpty {
-        nextRails.append(
-          NativeDiscoverRail(
-            id: "favorites", title: "我的收藏", items: favItems,
-            hasMore: favoriteRows.count >= 20))
-      }
-      for media in favItems {
-        if let itemID = media.mediaServerItemID, !itemID.isEmpty {
-          nextItems[media.id] = .detail(
-            server: media.mediaServerName ?? primaryServer,
-            itemID: itemID,
-            fallbackTitle: media.title,
-            fallbackItemType: media.mediaServerItemType,
-            fallbackPoster: media.posterReference
-          )
-        }
-      }
-    }
-
-    mediaServerItems = nextItems
-    discovery = NativeDiscoverContent(
-      featuredItems: discovery.featuredItems,
-      rails: nextRails,
-      continueWatching: nextContinueWatching,
-      providers: discovery.providers,
-      categories: discovery.categories,
-      moduleOrder: discovery.moduleOrder,
-      isLoading: discovery.isLoading,
-      loadFailed: discovery.loadFailed
+    await refreshLibraryHomeShelves(
+      includePlaying: includePlaying,
+      includeFavorites: includeFavorites,
+      includeLatest: includeLatest
     )
   }
 
@@ -3899,7 +4398,8 @@ enum NativeWorkspaceDestination: Hashable {
   case filesTarget(storage: String?, path: String?)
   case workflows
   case settingsHub
-  case settings
+  case systemMonitor
+  case membersAndAuth(NativeMembersAndAuthPage.Tab)
   case systemModule(NativeSystemModulesPage.Domain)
   case diagnostics(NativeDiagnosticsToolsPage.Tool)
   case users
@@ -3911,7 +4411,6 @@ enum NativeWorkspaceDestination: Hashable {
   case downloadersManage
   case mediaServersManage
   case playbackSettings
-  case assistantSettings
 }
 
 /// 发现导航栈只接收已加载的分区、可验证媒体身份、媒体服务器目标或受控业务页面。
@@ -4098,6 +4597,7 @@ struct NativeMediaArtwork: View {
   let role: NativeDiscoverArtworkRole
   let maximumWidth: Int
   var useCookies: Bool = false
+  var fallbackSymbol: String? = nil
   var contentMode: ContentMode = .fill
   var alignment: Alignment = .center
   var onImageResolved: ((UIImage) -> Void)? = nil
@@ -4286,14 +4786,17 @@ struct NativeMediaArtwork: View {
     }
   }
 
-  /// 按图片角色返回语义缺图图标名。
+  /// 按图片角色返回语义缺图图标名；调用方显式指定时优先使用自定义语义图标。
   private var missingSymbolName: String {
+    if let fallbackSymbol, !fallbackSymbol.isEmpty {
+      return fallbackSymbol
+    }
     switch role {
-    case .poster: "film"
-    case .backdrop: "photo"
-    case .continueWatching: "play.tv"
-    case .provider: "server.rack"
-    case .logo: "sparkles"
+    case .poster: return "film"
+    case .backdrop: return "photo"
+    case .continueWatching: return "play.tv"
+    case .provider: return "server.rack"
+    case .logo: return "sparkles"
     }
   }
 
@@ -4548,6 +5051,12 @@ final class NativePageDataCache {
   func remove(_ key: String, session: NativeSession) {
     ensureOwner(for: session)
     entries.removeValue(forKey: key)
+  }
+
+  /// 按前缀批量移除当前实例与账号作用域内的缓存条目（例如媒体服务器切换后失效所有详情与库缓存）。
+  func removeAll(withPrefix prefix: String, session: NativeSession) {
+    ensureOwner(for: session)
+    entries = entries.filter { !$0.key.hasPrefix(prefix) }
   }
 
   /// 切换服务器或退出登录时清空全部页面缓存。
@@ -4975,6 +5484,7 @@ struct NativeMediaServerPlayItem: Decodable, Sendable {
   let id: NativeMediaServerScalar?
   let itemID: NativeMediaServerScalar?
   let server: String?
+  let serverType: String?
   let type: String?
   let title: String?
   let subtitle: String?
@@ -4988,9 +5498,23 @@ struct NativeMediaServerPlayItem: Decodable, Sendable {
   let unplayedCount: Int?
   let favorite: Bool?
 
+  /// 判断条目是否属于音乐或音频内容（继续观看栏目仅展示影视条目）。
+  var isMusicItem: Bool {
+    let musicTypes: Set<String> = [
+      "音乐", "音频", "music", "audio", "musicalbum", "musicartist", "track",
+    ]
+    let candidates = [type, itemType].compactMap {
+      $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+    if candidates.contains(where: { musicTypes.contains($0) }) {
+      return true
+    }
+    return serverType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "navidrome"
+  }
+
   /// 多服同号时以配置的实例名区分卡片。接口返回的 0.5 和 1 分别表示 0.5% 和 1%。
   func continueWatching(on client: String) -> NativeDiscoverProgress? {
-    guard let title, !title.isEmpty else { return nil }
+    guard !isMusicItem, let title, !title.isEmpty else { return nil }
     let rawID = itemID?.value ?? id?.value
     let source = client.isEmpty ? (server ?? client) : client
     let media = NativeDiscoverMedia(
@@ -5009,6 +5533,7 @@ struct NativeMediaServerPlayItem: Decodable, Sendable {
   private enum CodingKeys: String, CodingKey {
     case id, server, type, title, subtitle, year, image, percent, played, favorite
     case itemID = "item_id"
+    case serverType = "server_type"
     case useCookies = "use_cookies"
     case itemType = "item_type"
     case unplayedCount = "unplayed_count"
@@ -5268,6 +5793,16 @@ private enum NativeMediaServerAppLauncher {
 
 // MARK: - 媒体库入库状态批量查询与绿色对勾角标（对齐 Web `POST /api/v1/media/status` + `ExistIcon.vue`）
 
+/// 已启用媒体服务器客户端条目（含外部服务器与内置本地媒体库）。
+struct NativeActiveMediaServerClient: Decodable, Sendable {
+  let name: String
+  let type: String
+
+  var isLocal: Bool {
+    name == LocalPlaybackOutbox.server || type.lowercased() == "local"
+  }
+}
+
 /// 本地媒体库入库状态批量查询与缓存中心：将同一屏可见海报卡片在 30ms 窗口内自动合并为最多 50 项的单次 `POST /api/v1/media/status` 请求。
 @MainActor
 final class NativeMediaLibraryStatusStore {
@@ -5289,11 +5824,63 @@ final class NativeMediaLibraryStatusStore {
 
   private struct StatusResult: Decodable, Sendable {
     let itemID: String?
-    private enum CodingKeys: String, CodingKey { case itemID = "item_id" }
+    let server: String?
+    private enum CodingKeys: String, CodingKey {
+      case itemID = "item_id"
+      case server
+    }
+  }
+
+  private struct LocalSearchItem: Decodable, Sendable {
+    let id: String?
+    let itemID: String?
+    let title: String?
+    let year: String?
+    let type: String?
+    let server: String?
+
+    private enum CodingKeys: String, CodingKey {
+      case id, title, year, type, server
+      case itemID = "item_id"
+    }
+
+    init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      func lossy(_ key: CodingKeys) -> String? {
+        if let str = try? container.decode(String.self, forKey: key) { return str }
+        if let num = try? container.decode(Int.self, forKey: key) { return String(num) }
+        return nil
+      }
+      id = lossy(.id)
+      itemID = lossy(.itemID)
+      title = lossy(.title)
+      year = lossy(.year)
+      type = lossy(.type)
+      server = lossy(.server)
+    }
+  }
+
+  private struct LocalSearchEnvelope: Decodable, Sendable {
+    let items: [LocalSearchItem]
+    private enum CodingKeys: String, CodingKey { case data }
+    init(from decoder: Decoder) throws {
+      if let direct = try? [LocalSearchItem](from: decoder) {
+        items = direct
+        return
+      }
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      items = (try? container.decode([LocalSearchItem].self, forKey: .data)) ?? []
+    }
   }
 
   private struct CacheEntry {
     let exists: Bool
+    let expiresAt: Date
+  }
+
+  private struct ActiveClientsEntry {
+    let scopeKey: String
+    let clients: [NativeActiveMediaServerClient]
     let expiresAt: Date
   }
 
@@ -5304,6 +5891,7 @@ final class NativeMediaLibraryStatusStore {
   }
 
   private var cache: [String: CacheEntry] = [:]
+  private var activeClientsCache: ActiveClientsEntry?
   private var pendingByScope: [String: (session: NativeSession, items: [PendingItem])] = [:]
   private var flushTasks: [String: Task<Void, Never>] = [:]
 
@@ -5356,9 +5944,106 @@ final class NativeMediaLibraryStatusStore {
     }
   }
 
-  /// 清空入库状态缓存（切换实例、退出登录或刷新数据后调用）。
+  /// 清空入库状态与已启用媒体服务器客户端缓存（切换实例、退出登录、保存媒体服务器或刷新数据后调用）。
   func clearAll() {
     cache.removeAll()
+    activeClientsCache = nil
+  }
+
+  /// 读取当前实例已启用的媒体服务器客户端列表（含内置本地媒体库，20 秒短时缓存）。
+  func activeMediaServerClients(
+    session: NativeSession,
+    forceRefresh: Bool = false
+  ) async -> [NativeActiveMediaServerClient]? {
+    let scopeKey = "\(session.scope.instanceID.uuidString)|\(session.scope.userID)"
+    if !forceRefresh,
+      let entry = activeClientsCache,
+      entry.scopeKey == scopeKey,
+      entry.expiresAt > Date()
+    {
+      return entry.clients
+    }
+    guard let endpoint = try? APIEndpoint(path: ["mediaserver", "clients"]),
+      let clients = try? await session.request(
+        endpoint,
+        as: [NativeActiveMediaServerClient].self,
+        requiring: .init(category: .library)
+      ).value
+    else { return nil }
+    activeClientsCache = ActiveClientsEntry(
+      scopeKey: scopeKey,
+      clients: clients,
+      expiresAt: Date().addingTimeInterval(20)
+    )
+    return clients
+  }
+
+  /// 当后端状态仍返回已停用外部服务器缓存时，按片名、年份和类型在内置本地媒体库中精确回查唯一条目。
+  func resolveLocalLibraryMatch(
+    session: NativeSession,
+    title: String?,
+    originalTitle: String?,
+    year: String?,
+    mediaType: String,
+    localServerName: String
+  ) async -> (itemID: String, server: String)? {
+    let cleanTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanTitle.isEmpty else { return nil }
+    let keyword = String(cleanTitle.prefix(120))
+    var queryItems = [
+      URLQueryItem(name: "keyword", value: keyword),
+      URLQueryItem(name: "server", value: localServerName),
+      URLQueryItem(name: "limit", value: "10"),
+    ]
+    if mediaType == "电影" || mediaType == "电视剧" {
+      queryItems.append(URLQueryItem(name: "type", value: mediaType))
+    }
+    guard let endpoint = try? APIEndpoint(path: ["mediaserver", "search"], query: queryItems),
+      let envelope = try? await session.request(
+        endpoint, as: LocalSearchEnvelope.self, requiring: .init(category: .library)
+      ).value
+    else { return nil }
+
+    let targetTitles = Set(
+      [title, originalTitle]
+        .compactMap { Self.normalizeMatchTitle($0) }
+        .filter { !$0.isEmpty }
+    )
+    let targetYear = (year ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let matched = envelope.items.filter { item in
+      let resolvedID = (item.itemID ?? item.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !resolvedID.isEmpty else { return false }
+      if let itemType = item.type?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !itemType.isEmpty,
+        itemType != mediaType
+      {
+        return false
+      }
+      guard let itemTitle = Self.normalizeMatchTitle(item.title), targetTitles.contains(itemTitle) else {
+        return false
+      }
+      if !targetYear.isEmpty,
+        let itemYear = item.year?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !itemYear.isEmpty,
+        itemYear != targetYear
+      {
+        return false
+      }
+      return true
+    }
+    guard matched.count == 1, let hit = matched.first else { return nil }
+    let hitID = (hit.itemID ?? hit.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let hitServer = hit.server?.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !hitID.isEmpty else { return nil }
+    return (itemID: hitID, server: (hitServer?.isEmpty == false ? hitServer! : localServerName))
+  }
+
+  private static func normalizeMatchTitle(_ value: String?) -> String? {
+    guard let value else { return nil }
+    let lowered = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !lowered.isEmpty else { return nil }
+    let scalars = lowered.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+    return String(String.UnicodeScalarView(scalars))
   }
 
   private func flush(scopeKey: String) async {
@@ -5377,6 +6062,9 @@ final class NativeMediaLibraryStatusStore {
         }
       }
 
+      let activeClientNames: Set<String>? = await activeMediaServerClients(session: bucket.session)
+        .map { Set($0.map { $0.name.lowercased() }) }
+
       var cursor = 0
       while cursor < orderedKeys.count {
         let end = min(cursor + 50, orderedKeys.count)
@@ -5393,7 +6081,16 @@ final class NativeMediaLibraryStatusStore {
           {
             let expires = Date().addingTimeInterval(180)
             for (idx, key) in sliceKeys.enumerated() {
-              let exists = !(results[idx].itemID ?? "").isEmpty
+              let result = results[idx]
+              let hasID = !(result.itemID ?? "").isEmpty
+              let reportedServer = result.server?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+              let serverEnabled: Bool
+              if let activeClientNames, !reportedServer.isEmpty {
+                serverEnabled = activeClientNames.contains(reportedServer.lowercased())
+              } else {
+                serverEnabled = true
+              }
+              let exists = hasID && serverEnabled
               resolved[key] = exists
               cache[key] = CacheEntry(exists: exists, expiresAt: expires)
             }

@@ -918,9 +918,9 @@ data class AgentGlobalPolicyDto(
     /** 仅当后端启用了 Agent 且未隐藏全局悬浮入口时，才允许展示悬浮智能助手与形象开关。 */
     val canShowFloatingAssistant: Boolean get() = appAgentEnabled && enabled && !hideEntry
 
-    /** APP 关闭助手时管理员也不能配置；开启时保留既有管理权限规则。 */
-    fun canShowAssistantSettings(isAdmin: Boolean): Boolean =
-        appAgentEnabled && (isAdmin || canShowFloatingAssistant)
+    /** 仅当后端允许展示悬浮助手入口时在设置中提供入口形象显示开关。 */
+    fun canShowAssistantSettings(isAdmin: Boolean = false): Boolean =
+        canShowFloatingAssistant
 }
 
 /** 按稳定模块标识和目录类型识别站点及下载器检查，避免依赖本地化名称。 */
@@ -1293,7 +1293,35 @@ data class MediaServerBrowseItemDto(
     val tmdbId: Int? = null,
     val mediaId: String? = null,
     val favorite: Boolean? = null,
+    val artist: String = "",
+    val album: String = "",
+    val discNumber: Int? = null,
+    val trackNumber: Int? = null,
 ) {
+    /** 是否为音乐专辑条目。 */
+    val isMusicAlbum: Boolean
+        get() = type.equals("MusicAlbum", ignoreCase = true) || mediaType.equals("MusicAlbum", ignoreCase = true)
+
+    /** 是否为音频单曲条目。 */
+    val isAudioTrack: Boolean
+        get() = type.equals("Audio", ignoreCase = true) || mediaType.equals("Audio", ignoreCase = true)
+
+    /** 是否属于音乐类型条目（专辑、单曲或艺人）。 */
+    val isMusicItem: Boolean
+        get() = isMusicAlbum || isAudioTrack || type.equals("MusicArtist", ignoreCase = true)
+
+    /** 音乐条目展示用艺人名，缺失时回退服务端下发的副标题。 */
+    val resolvedArtist: String
+        get() = artist.trim().ifBlank { subtitle.trim() }
+
+    /** 规范化碟片序号（优先 `disc_number`，兼容回退 `season_number`）。 */
+    val effectiveDiscNumber: Int?
+        get() = (discNumber ?: seasonNumber)?.takeIf { it > 0 }
+
+    /** 规范化曲目序号（优先 `track_number`，兼容回退 `episode_number`）。 */
+    val effectiveTrackNumber: Int?
+        get() = (trackNumber ?: episodeNumber)?.takeIf { it > 0 }
+
     /** 仅整剧和单季使用自身的非负未看集数，不从 childCount 或进度推算。 */
     val unplayedEpisodeCount: Int?
         get() = unplayedCount?.takeIf { it >= 0 && type.lowercase() in setOf("series", "season") }
@@ -2168,7 +2196,27 @@ data class MediaServerItemDetailDto(
     val playUrl: String? = null,
     val canPlay: Boolean = false,
     val favorite: Boolean? = null,
-)
+    val artist: String = "",
+    val album: String = "",
+    val discNumber: Int? = null,
+    val trackNumber: Int? = null,
+) {
+    /** 是否为音乐专辑详情。 */
+    val isMusicAlbum: Boolean
+        get() = itemType.equals("MusicAlbum", ignoreCase = true) || mediaType.equals("MusicAlbum", ignoreCase = true)
+
+    /** 是否为音频单曲详情。 */
+    val isAudioTrack: Boolean
+        get() = itemType.equals("Audio", ignoreCase = true) || mediaType.equals("Audio", ignoreCase = true)
+
+    /** 是否属于音乐类型详情（专辑、单曲或艺人）。 */
+    val isMusicItem: Boolean
+        get() = isMusicAlbum || isAudioTrack || itemType.equals("MusicArtist", ignoreCase = true)
+
+    /** 音乐详情展示用艺人名，缺失时回退副标题。 */
+    val resolvedArtist: String
+        get() = artist.trim().ifBlank { subtitle.trim() }
+}
 
 /** 插件动态注册的推荐榜单数据源（对应 `GET /api/v1/recommend/source`）。 */
 @Serializable

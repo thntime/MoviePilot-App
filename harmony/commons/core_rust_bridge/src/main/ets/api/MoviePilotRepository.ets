@@ -1,7 +1,4 @@
 import { systemDateTime } from '@kit.BasicServicesKit';
-import { ScrapingPolicy } from './ScrapingPolicy';
-import { SystemPolicy } from './SystemPolicy';
-import { SystemField } from './SystemField';
 import {
   PluginSourceInstallOutcome,
   PluginSourceOptions,
@@ -10,25 +7,6 @@ import {
   parsePluginSourceOptionsResponse,
   safePluginSourceUrl
 } from './PluginSourceBinding';
-import {
-  AgentMcpServerConfig,
-  AgentMcpTestResult,
-  llmAuthPollAction,
-  LlmModelCatalogData,
-  LlmProviderAuthSession,
-  LlmProviderInfo,
-  LlmSettingsSnapshot,
-  llmTestParams,
-  LlmTestResult,
-  mergeLlmAuthSession,
-  parseAgentMcpServers,
-  parseAgentMcpTestResult,
-  parseLlmAuthSession,
-  parseLlmModelCatalog,
-  parseLlmProviders,
-  parseLlmTestResult,
-  serializeAgentMcpServer
-} from './LlmProviderSettings';
 import { SitePolicy } from './SitePolicy';
 import { userChannels, userCategories, userFeatures } from './UserFormOptions';
 import { NativePasskeyAuthenticator } from './NativePasskeyAuthenticator';
@@ -952,6 +930,169 @@ export interface MpPluginItem {
   ratingCount?: number;
   pluginLabel?: string;
   pluginColor?: string;
+}
+
+/** 仅在服务端明确缺少分页市场接口（404/405）时回退旧清单接口，不掩盖鉴权或网络故障。 */
+export function shouldFallbackLegacyPluginMarket(status: number): boolean {
+  return status === 404 || status === 405;
+}
+
+/** 规范化旧版市场仓库键：本地仓库统一归并至 `local://`，其余地址去除多余尾斜杠。 */
+export function normalizeLegacyPluginRepoKey(raw?: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed.length === 0) { return ''; }
+  if (trimmed.toLowerCase().startsWith('local://')) { return 'local://'; }
+  return trimmed.replace(/\/+$/, '');
+}
+
+/** 按英文或中文逗号拆分插件作者并去重。 */
+function splitLegacyPluginAuthors(raw?: string): string[] {
+  const parts = (raw ?? '').split(/[,，]/);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < parts.length; i++) {
+    const cleaned = parts[i].trim();
+    if (cleaned.length > 0 && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+/** 按逗号或空白拆分插件标签并去重。 */
+function splitLegacyPluginLabels(raw?: string): string[] {
+  const parts = (raw ?? '').split(/[,，\s]+/);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < parts.length; i++) {
+    const cleaned = parts[i].trim();
+    if (cleaned.length > 0 && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+/** 旧版服务端没有分页市场接口，使用返回的完整市场清单在本地完成筛选、排序与首屏选项组装。 */
+export function buildLegacyPluginMarketPage(queryPairs: string[][], all: MpPluginItem[]): MpPluginMarketPage {
+  let keyword = '';
+  let sortBy = 'default';
+  let view = 'all';
+  const selectedAuthors = new Set<string>();
+  const selectedLabels = new Set<string>();
+  const selectedRepos = new Set<string>();
+  for (let i = 0; i < queryPairs.length; i++) {
+    const pair = queryPairs[i];
+    if (pair.length < 2) { continue; }
+    const key = pair[0];
+    const value = pair[1].trim();
+    if (key === 'keyword') {
+      keyword = value.toLowerCase();
+    } else if (key === 'sort_by' && value.length > 0) {
+      sortBy = value;
+    } else if (key === 'view' && value.length > 0) {
+      view = value;
+    } else if (key === 'author' && value.length > 0) {
+      selectedAuthors.add(value);
+    } else if (key === 'label' && value.length > 0) {
+      selectedLabels.add(value);
+    } else if (key === 'repo' && value.length > 0) {
+      const repoKey = normalizeLegacyPluginRepoKey(value);
+      if (repoKey.length > 0) { selectedRepos.add(repoKey); }
+    }
+  }
+
+  const authorSet = new Set<string>();
+  const labelSet = new Set<string>();
+  const repoSet = new Set<string>();
+  const updates: MpPluginItem[] = [];
+  const matchedIndices: number[] = [];
+  let hash = 0x811c9dc5;
+
+  for (let i = 0; i < all.length; i++) {
+    const item = all[i];
+    const sig = `${item.id}@${item.pluginVersion}@${item.installed ? '1' : '0'}@${item.hasUpdate === true ? '1' : '0'}|`;
+    for (let c = 0; c < sig.length; c++) {
+      hash ^= sig.charCodeAt(c);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    if (item.hasUpdate === true) {
+      updates.push(item);
+    }
+    const itemAuthors = splitLegacyPluginAuthors(item.pluginAuthor);
+    for (let j = 0; j < itemAuthors.length; j++) { authorSet.add(itemAuthors[j]); }
+    const itemLabels = splitLegacyPluginLabels(item.pluginLabel);
+    for (let j = 0; j < itemLabels.length; j++) { labelSet.add(itemLabels[j]); }
+    const itemRepo = normalizeLegacyPluginRepoKey(item.repoUrl);
+    if (itemRepo.length > 0) { repoSet.add(itemRepo); }
+
+    if (view === 'updates' && item.hasUpdate !== true) { continue; }
+    if (view === 'available' && item.installed) { continue; }
+    if (selectedAuthors.size > 0 && !itemAuthors.some((a: string) => selectedAuthors.has(a))) { continue; }
+    if (selectedLabels.size > 0 && !itemLabels.some((l: string) => selectedLabels.has(l))) { continue; }
+    if (selectedRepos.size > 0 && !selectedRepos.has(itemRepo)) { continue; }
+    if (keyword.length > 0) {
+      const hitBasic = item.id.toLowerCase().includes(keyword)
+        || item.pluginName.toLowerCase().includes(keyword)
+        || item.pluginDesc.toLowerCase().includes(keyword)
+        || item.pluginAuthor.toLowerCase().includes(keyword);
+      const hitLabel = itemLabels.some((l: string) => l.toLowerCase().includes(keyword));
+      if (!hitBasic && !hitLabel) { continue; }
+    }
+    matchedIndices.push(i);
+  }
+
+  if (sortBy === 'latest') {
+    matchedIndices.sort((lhsIdx: number, rhsIdx: number): number => {
+      const lhs = all[lhsIdx];
+      const rhs = all[rhsIdx];
+      const a = (lhs.addTime ?? 0) > 0 ? (lhs.addTime ?? 0) : 2147483647;
+      const b = (rhs.addTime ?? 0) > 0 ? (rhs.addTime ?? 0) : 2147483647;
+      if (a !== b) { return a - b; }
+      const nameCmp = lhs.pluginName.toLowerCase().localeCompare(rhs.pluginName.toLowerCase());
+      return nameCmp !== 0 ? nameCmp : lhsIdx - rhsIdx;
+    });
+  } else if (sortBy === 'count') {
+    matchedIndices.sort((lhsIdx: number, rhsIdx: number): number => {
+      const diff = (all[rhsIdx].installCount ?? 0) - (all[lhsIdx].installCount ?? 0);
+      return diff !== 0 ? diff : lhsIdx - rhsIdx;
+    });
+  } else if (sortBy === 'average_rating') {
+    matchedIndices.sort((lhsIdx: number, rhsIdx: number): number => {
+      const diff = (all[rhsIdx].averageRating ?? 0) - (all[lhsIdx].averageRating ?? 0);
+      return diff !== 0 ? diff : lhsIdx - rhsIdx;
+    });
+  } else if (sortBy === 'plugin_name') {
+    matchedIndices.sort((lhsIdx: number, rhsIdx: number): number => {
+      const cmp = all[lhsIdx].pluginName.toLowerCase().localeCompare(all[rhsIdx].pluginName.toLowerCase());
+      return cmp !== 0 ? cmp : lhsIdx - rhsIdx;
+    });
+  }
+
+  const items: MpPluginItem[] = [];
+  for (let i = 0; i < matchedIndices.length; i++) {
+    items.push(all[matchedIndices[i]]);
+  }
+  const authors = Array.from(authorSet).sort((a: string, b: string) => a.localeCompare(b));
+  const labels = Array.from(labelSet).sort((a: string, b: string) => a.localeCompare(b));
+  const repos = Array.from(repoSet).sort((a: string, b: string): number => {
+    if (a === 'local://' && b !== 'local://') { return -1; }
+    if (a !== 'local://' && b === 'local://') { return 1; }
+    return a.localeCompare(b);
+  });
+
+  return {
+    items: items,
+    updates: updates,
+    authors: authors,
+    labels: labels,
+    repos: repos,
+    total: items.length,
+    revision: `legacy:${all.length}:${hash.toString(16)}`,
+    stale: false
+  };
 }
 
 /** 携带登录代次的用户管理快照，仅供当前实例的编辑器使用。 */
@@ -2213,6 +2354,10 @@ export interface MpMediaServerEpisode {
   playedKnown?: boolean;
   playedPercentage: number;
   resumePositionMs: number;
+  artist?: string;
+  album?: string;
+  discNumber?: number;
+  trackNumber?: number;
 }
 
 /** 单来源媒体评分微标展示模型（如 IMDb / TMDB / 烂番茄新鲜度 / 豆瓣 / Bangumi）。 */
@@ -2288,6 +2433,7 @@ export interface MpMediaServerDetail {
   episodeNumber: number;
   seasonCount: number;
   episodeCount: number;
+  childCount?: number;
   played: boolean;
   playedKnown?: boolean;
   playedPercentage: number;
@@ -2298,6 +2444,66 @@ export interface MpMediaServerDetail {
   playUrl: string;
   canPlay: boolean;
   favorite?: boolean;
+  artist?: string;
+  album?: string;
+  discNumber?: number;
+  trackNumber?: number;
+}
+
+/** Navidrome 专辑曲目优先走 `season-episodes`，本地与 Emby/Jellyfin 优先走 `browse?parent_id=...`。 */
+export function prefersSeasonEpisodesForAlbumTracks(serverType: string): boolean {
+  return (serverType ?? '').trim().toLowerCase() === 'navidrome';
+}
+
+/** 过滤去重专辑曲目；仅存在显式碟片/曲目序号时按 `(disc, track)` 稳定排序，否则保留服务端顺序。 */
+export function filterAndSortAlbumTracks(items: MpMediaServerEpisode[]): MpMediaServerEpisode[] {
+  const audioOnly: MpMediaServerEpisode[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const kind = (it.itemType ?? '').trim().toLowerCase();
+    if (kind === 'audio' || kind === '') {
+      audioOnly.push(it);
+    }
+  }
+  const source: MpMediaServerEpisode[] = audioOnly.length > 0 ? audioOnly : items.filter((it: MpMediaServerEpisode) => {
+    const kind = (it.itemType ?? '').trim().toLowerCase();
+    return kind !== 'musicalbum' && kind !== 'music_album' && kind !== 'series' && kind !== 'season' && kind !== 'folder' && kind !== 'boxset';
+  });
+  const seen = new Set<string>();
+  const deduped: MpMediaServerEpisode[] = [];
+  for (let i = 0; i < source.length; i++) {
+    const it = source[i];
+    if (it.itemId.length > 0 && !seen.has(it.itemId)) {
+      seen.add(it.itemId);
+      deduped.push(it);
+    }
+  }
+  const hasExplicitOrder = deduped.some((it: MpMediaServerEpisode) => {
+    const trackNo = (it.trackNumber ?? 0) > 0 ? (it.trackNumber ?? 0) : it.episodeNumber;
+    const discNo = (it.discNumber ?? 0) > 0 ? (it.discNumber ?? 0) : (it.seasonNumber > 0 ? it.seasonNumber : 0);
+    return trackNo > 0 || discNo > 0;
+  });
+  if (!hasExplicitOrder) {
+    return deduped;
+  }
+  const indexed: Array<[number, MpMediaServerEpisode]> = [];
+  for (let i = 0; i < deduped.length; i++) {
+    indexed.push([i, deduped[i]]);
+  }
+  indexed.sort((a: [number, MpMediaServerEpisode], b: [number, MpMediaServerEpisode]) => {
+    const discA = (a[1].discNumber ?? 0) > 0 ? (a[1].discNumber ?? 1) : (a[1].seasonNumber > 0 ? a[1].seasonNumber : 1);
+    const discB = (b[1].discNumber ?? 0) > 0 ? (b[1].discNumber ?? 1) : (b[1].seasonNumber > 0 ? b[1].seasonNumber : 1);
+    if (discA !== discB) { return discA - discB; }
+    const trackA = (a[1].trackNumber ?? 0) > 0 ? (a[1].trackNumber ?? 0) : (a[1].episodeNumber > 0 ? a[1].episodeNumber : Number.MAX_SAFE_INTEGER);
+    const trackB = (b[1].trackNumber ?? 0) > 0 ? (b[1].trackNumber ?? 0) : (b[1].episodeNumber > 0 ? b[1].episodeNumber : Number.MAX_SAFE_INTEGER);
+    if (trackA !== trackB) { return trackA - trackB; }
+    return a[0] - b[0];
+  });
+  const sorted: MpMediaServerEpisode[] = [];
+  for (let i = 0; i < indexed.length; i++) {
+    sorted.push(indexed[i][1]);
+  }
+  return sorted;
 }
 
 function gcdPositive(a: number, b: number): number {
@@ -2591,6 +2797,8 @@ export class MoviePilotRepository {
   readonly transport: NativeRcpTransport = new NativeRcpTransport();
   private multiRatingsCache: Map<string, MpMediaRatingBadge[]> = new Map<string, MpMediaRatingBadge[]>();
   private nativePasskeySessionGeneration: number = 0;
+  private legacyMarketPluginsCache: MpPluginItem[] | null = null;
+  private legacyMarketSessionGen: number = -1;
   private globalPolicyRequest: number = 0;
   private appliedGlobalPolicyRequest: number = 0;
   private appliedGlobalPolicy: MpAgentGlobalPolicy | null = null;
@@ -2662,6 +2870,8 @@ export class MoviePilotRepository {
     this.dashboardScheduleCacheGen = -1;
     this.dashboardScheduleInflight = null;
     this.dashboardScheduleInflightGen = -1;
+    this.legacyMarketPluginsCache = null;
+    this.legacyMarketSessionGen = -1;
     this.freshLoginUserResolvedGen = -1;
     this.freshLoginUserResolvedAt = 0;
     this.siteIconInflight.clear();
@@ -2756,6 +2966,16 @@ export class MoviePilotRepository {
   /** 音乐关闭时排除音频与音乐分类，影视及自动类型继续沿用原流程。 */
   static allowsMediaType(type: string): boolean {
     return MoviePilotRepository.isMusicEnabled() || !['音乐', '音频', 'music', 'audio', 'musicalbum'].includes(type.trim().toLowerCase());
+  }
+
+  /** 判断继续观看条目是否属于音乐或音频内容（继续观看栏目仅展示影视条目）。 */
+  static isMusicContinueWatchingItem(type: string, itemType: string = '', serverType: string = ''): boolean {
+    const musicTypes: string[] = ['音乐', '音频', 'music', 'audio', 'musicalbum', 'musicartist', 'track'];
+    if (musicTypes.includes((type ?? '').trim().toLowerCase()) ||
+      musicTypes.includes((itemType ?? '').trim().toLowerCase())) {
+      return true;
+    }
+    return (serverType ?? '').trim().toLowerCase() === 'navidrome';
   }
 
   /** 纯音乐来源受开关约束，豆瓣等影视混合来源保留。 */
@@ -2984,6 +3204,7 @@ export class MoviePilotRepository {
       MoviePilotRepository.setMusicEnabled(true);
     }
     CloudflareAccessOAuthManager.shared().hydrateOrigin(this.baseUrl).catch(() => {});
+    this.warmClientDeviceIdentity();
     this.token = token;
     this.transport.setSessionToken(token);
     this.userName = userName;
@@ -3011,6 +3232,7 @@ export class MoviePilotRepository {
       MoviePilotRepository.setMusicEnabled(true);
     }
     CloudflareAccessOAuthManager.shared().hydrateOrigin(this.baseUrl).catch(() => {});
+    this.warmClientDeviceIdentity();
   }
 
   /** 更新当前会话访问令牌。 */
@@ -3020,7 +3242,17 @@ export class MoviePilotRepository {
     this.token = token;
     this.permissionState = newUnknownPermissionState();
     this.transport.setSessionToken(token);
+    this.warmClientDeviceIdentity();
     this.resumeLocalProgress();
+  }
+
+  /** 在配置实例或激活会话时提前预热持久化设备标识，供同步请求头注入立即携带。 */
+  private warmClientDeviceIdentity(): void {
+    try {
+      HarmonyPlaybackProgressReporter.shared().ensureClientId().catch((): void => {});
+    } catch {
+      // 脱离鸿蒙运行时的单测桩忽略预热
+    }
   }
 
   /** 仅在确定实例与成员身份后恢复本地进度，网络切换时重新获取当前登录。 */
@@ -3240,6 +3472,38 @@ export class MoviePilotRepository {
     return RustCoreBridge.buildV3EndpointUrl(this.baseUrl, segments, query, trailingSlash);
   }
 
+  /** 全部已认证 API 请求统一同步附带客户端设备上下文头，不引入额外微任务且调用方显式同名头优先。 */
+  private withAuthenticatedClientHeaders(
+    extraHeaders?: Record<string, string>
+  ): Record<string, string> | undefined {
+    if (!this.token || this.token.length === 0) {
+      return extraHeaders;
+    }
+    let clientHeaders: Record<string, string> | null = null;
+    try {
+      clientHeaders = HarmonyPlaybackProgressReporter.shared().getClientHeadersSync();
+    } catch {
+      return extraHeaders;
+    }
+    if (!clientHeaders) {
+      return extraHeaders;
+    }
+    const merged: Record<string, string> = {};
+    const clientKeys = Object.keys(clientHeaders);
+    for (let i = 0; i < clientKeys.length; i++) {
+      const k = clientKeys[i];
+      merged[k] = clientHeaders[k];
+    }
+    if (extraHeaders) {
+      const extraKeys = Object.keys(extraHeaders);
+      for (let i = 0; i < extraKeys.length; i++) {
+        const k = extraKeys[i];
+        merged[k] = extraHeaders[k];
+      }
+    }
+    return merged;
+  }
+
   /** 使用当前实例的鉴权边界执行带查询参数的 GET 请求。 */
   async get(
     segments: string[],
@@ -3250,7 +3514,8 @@ export class MoviePilotRepository {
   ): Promise<NativeHttpResponse> {
     if (this.musicRequestDisabled(segments, query)) { return { status: 403, body: '{"message":"音乐功能已关闭"}' }; }
     const url = this.buildEndpointUrlSafe(segments, query, trailingSlash);
-    return this.transport.execute(url, 'GET', this.token, '', 'application/json', extraHeaders, readTimeoutMs);
+    const headers = this.withAuthenticatedClientHeaders(extraHeaders);
+    return this.transport.execute(url, 'GET', this.token, '', 'application/json', headers, readTimeoutMs);
   }
 
   /** 支持同名重复查询参数（如多个 `media_source` 或 `type`）的带鉴权 GET 请求。 */
@@ -3258,7 +3523,8 @@ export class MoviePilotRepository {
     segments: string[],
     queryPairs: string[][],
     trailingSlash: boolean = false,
-    extraHeaders?: Record<string, string>
+    extraHeaders?: Record<string, string>,
+    readTimeoutMs?: number
   ): Promise<NativeHttpResponse> {
     if (this.musicRequestDisabled(segments) || queryPairs.some((pair: string[]) => {
       const query: Record<string, string> = {};
@@ -3280,7 +3546,8 @@ export class MoviePilotRepository {
         url += `?${encodedPairs.join('&')}`;
       }
     }
-    return this.transport.execute(url, 'GET', this.token, '', 'application/json', extraHeaders);
+    const headers = this.withAuthenticatedClientHeaders(extraHeaders);
+    return this.transport.execute(url, 'GET', this.token, '', 'application/json', headers, readTimeoutMs);
   }
 
   /** 执行业务 JSON 请求前复核当前音乐策略。 */
@@ -3292,31 +3559,36 @@ export class MoviePilotRepository {
   ): Promise<NativeHttpResponse> {
     if (this.musicRequestDisabled(segments) || this.musicPayloadDisabled(segments, payload)) { return { status: 403, body: '{"message":"音乐功能已关闭"}' }; }
     const url = this.buildEndpointUrlSafe(segments, {}, trailingSlash);
-    return this.transport.execute(url, 'POST', this.token, payload, 'application/json', extraHeaders);
+    const headers = this.withAuthenticatedClientHeaders(extraHeaders);
+    return this.transport.execute(url, 'POST', this.token, payload, 'application/json', headers);
   }
 
   /** 将查询参数与 JSON 请求体分别编码，保留存储操作的原始文件定位信息。 */
   async postJsonQuery(segments: string[], query: Record<string, string>, payload: string, trailingSlash: boolean = false): Promise<NativeHttpResponse> {
     if (this.musicRequestDisabled(segments, query) || this.musicPayloadDisabled(segments, payload)) { return { status: 403, body: '{"message":"音乐功能已关闭"}' }; }
     const url = this.buildEndpointUrlSafe(segments, query, trailingSlash);
-    return this.transport.execute(url, 'POST', this.token, payload, 'application/json');
+    const headers = this.withAuthenticatedClientHeaders();
+    return this.transport.execute(url, 'POST', this.token, payload, 'application/json', headers);
   }
 
   /** 更新业务前复核策略；隐藏音乐配置仍可随系统配置原样保存。 */
   async putJson(segments: string[], payload: string, trailingSlash: boolean = false): Promise<NativeHttpResponse> {
     if (this.musicRequestDisabled(segments) || this.musicPayloadDisabled(segments, payload)) { return { status: 403, body: '{"message":"音乐功能已关闭"}' }; }
     const url = this.buildEndpointUrlSafe(segments, {}, trailingSlash);
-    return this.transport.execute(url, 'PUT', this.token, payload, 'application/json');
+    const headers = this.withAuthenticatedClientHeaders();
+    return this.transport.execute(url, 'PUT', this.token, payload, 'application/json', headers);
   }
 
   async putJsonQuery(segments: string[], query: Record<string, string>, payload: string = '{}', trailingSlash: boolean = false): Promise<NativeHttpResponse> {
     const url = this.buildEndpointUrlSafe(segments, query, trailingSlash);
-    return this.transport.execute(url, 'PUT', this.token, payload, 'application/json');
+    const headers = this.withAuthenticatedClientHeaders();
+    return this.transport.execute(url, 'PUT', this.token, payload, 'application/json', headers);
   }
 
   async deleteReq(segments: string[], query: Record<string, string> = {}, trailingSlash: boolean = false, body: string = ''): Promise<NativeHttpResponse> {
     const url = this.buildEndpointUrlSafe(segments, query, trailingSlash);
-    return this.transport.execute(url, 'DELETE', this.token, body, 'application/json');
+    const headers = this.withAuthenticatedClientHeaders();
+    return this.transport.execute(url, 'DELETE', this.token, body, 'application/json', headers);
   }
 
   /** 新认证尝试同步撤销旧结果和落盘任务；密码、OTP 和两种通行密钥共用。 */
@@ -4206,6 +4478,12 @@ export class MoviePilotRepository {
     return Array.from((await this.mediaServerClientTypes()).keys());
   }
 
+  /** 读取当前会话已缓存的媒体服务器类型（本地媒体库固定返回 `local`）。 */
+  cachedMediaServerType(serverName: string): string {
+    if (serverName === 'MoviePilot Local') { return 'local'; }
+    return this.cachedMediaServers.get(serverName) ?? serverName;
+  }
+
   /** 从所有已登录账号可用的接口读取服务器类型，并按当前会话缓存。 */
   private async mediaServerClientTypes(): Promise<Map<string, string>> {
     const cached = this.cachedMediaServers;
@@ -4295,8 +4573,17 @@ export class MoviePilotRepository {
       const arr = unwrapArray(parseJsonSafe(resp.body));
       const items: MpMediaItem[] = [];
       for (let i = 0; i < arr.length; i++) {
+        const rec = asRec(arr[i]);
+        const itemServerType = (rec ? strVal(rec, 'server_type') : '') || (this.cachedMediaServers.get(serverName) ?? '');
+        if (rec && MoviePilotRepository.isMusicContinueWatchingItem(
+          strVal(rec, 'type') || strVal(rec, 'media_type'),
+          strVal(rec, 'item_type'),
+          itemServerType,
+        )) {
+          continue;
+        }
         const it = this.parseMediaItem(arr[i], 'mediaserver');
-        if (it) {
+        if (it && !MoviePilotRepository.isMusicContinueWatchingItem(it.type, it.serverItemType ?? '', itemServerType)) {
           it.inLibrary = true;
           if (!it.serverName) { it.serverName = serverName; }
           if (!it.serverItemId && it.id.length > 0) { it.serverItemId = it.id; }
@@ -5275,13 +5562,113 @@ export class MoviePilotRepository {
       }
       seasonNums.sort((a: number, b: number) => a - b);
     }
+    let resolvedItemId = strVal(r, 'item_id');
+    let resolvedServer = strVal(r, 'server');
+    if (resolvedServer.length > 0 && resolvedServer.toLowerCase() !== 'moviepilot local') {
+      const activeClients = await this.fetchActiveMediaServerClientsOrNull();
+      if (activeClients !== null) {
+        const lowerServer = resolvedServer.toLowerCase();
+        const isEnabled = activeClients.some((c: string) => c.toLowerCase() === lowerServer);
+        if (!isEnabled) {
+          resolvedItemId = '';
+          resolvedServer = '';
+          const localServer = activeClients.find((c: string) => c === 'MoviePilot Local');
+          if (localServer) {
+            const hit = await this.resolveLocalLibraryFallbackMatch(item, mtype, localServer);
+            if (hit) {
+              resolvedItemId = hit.itemId;
+              resolvedServer = hit.server;
+            }
+          }
+        }
+      }
+    }
     return {
       subscribed: boolVal(r, 'subscribed', false) || seasonNums.length > 0,
       seasons: seasonNums,
-      itemId: strVal(r, 'item_id'),
-      server: strVal(r, 'server'),
+      itemId: resolvedItemId,
+      server: resolvedServer,
       ok: true
     };
+  }
+
+  private async fetchActiveMediaServerClientsOrNull(): Promise<string[] | null> {
+    const owner = this.settingsSessionGeneration();
+    if (
+      this.cachedOrderedMediaServers !== null &&
+      this.cachedOrderedMediaServersGen === owner &&
+      (Date.now() - this.cachedOrderedMediaServersAt) < 20_000
+    ) {
+      return [...this.cachedOrderedMediaServers];
+    }
+    const resp = await this.get(['mediaserver', 'clients']);
+    if (owner !== this.settingsSessionGeneration() || resp.status !== 200) {
+      return null;
+    }
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const names: string[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const row = asRec(arr[i]);
+      const name = strVal(row, 'name');
+      if (name.length > 0 && !names.includes(name)) {
+        names.push(name);
+      }
+    }
+    this.cachedOrderedMediaServers = names;
+    this.cachedOrderedMediaServersAt = Date.now();
+    this.cachedOrderedMediaServersGen = owner;
+    return [...names];
+  }
+
+  private normalizeLocalMatchTitle(value: string): string {
+    return value.trim().toLowerCase().replace(/[\s·:：\-—_'"‘’“”.,!?！？()（）[\]【】]+/g, '');
+  }
+
+  private async resolveLocalLibraryFallbackMatch(
+    item: MpMediaItem,
+    mtype: string,
+    localServerName: string
+  ): Promise<MpMediaStatusResult | null> {
+    const cleanTitle = item.title.trim();
+    if (cleanTitle.length === 0) { return null; }
+    const pairs: string[][] = [
+      ['keyword', cleanTitle.length > 120 ? cleanTitle.substring(0, 120) : cleanTitle],
+      ['server', localServerName],
+      ['limit', '10']
+    ];
+    if (mtype === '电影' || mtype === '电视剧') {
+      pairs.push(['type', mtype]);
+    }
+    const resp = await this.getMultiQuery(['mediaserver', 'search'], pairs);
+    if (resp.status !== 200) { return null; }
+    const targetTitles: string[] = [];
+    const primaryNorm = this.normalizeLocalMatchTitle(item.title);
+    if (primaryNorm.length > 0) { targetTitles.push(primaryNorm); }
+    const enNorm = this.normalizeLocalMatchTitle(item.enTitle);
+    if (enNorm.length > 0 && !targetTitles.includes(enNorm)) { targetTitles.push(enNorm); }
+    const targetYear = item.year.trim();
+    const arr = unwrapArray(parseJsonSafe(resp.body));
+    const hits: MpMediaStatusResult[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const row = asRec(arr[i]);
+      if (!row) { continue; }
+      const hitId = (strVal(row, 'item_id') || strVal(row, 'id')).trim();
+      if (hitId.length === 0) { continue; }
+      const candType = strVal(row, 'type').trim();
+      if (candType.length > 0 && candType !== mtype) { continue; }
+      const candTitle = this.normalizeLocalMatchTitle(strVal(row, 'title'));
+      if (candTitle.length === 0 || !targetTitles.includes(candTitle)) { continue; }
+      const candYear = strVal(row, 'year').trim();
+      if (targetYear.length > 0 && candYear.length > 0 && candYear !== targetYear) { continue; }
+      hits.push({
+        subscribed: false,
+        seasons: [],
+        itemId: hitId,
+        server: strVal(row, 'server') || localServerName,
+        ok: true
+      });
+    }
+    return hits.length === 1 ? hits[0] : null;
   }
 
   /**
@@ -7569,7 +7956,7 @@ export class MoviePilotRepository {
       })
       .catch(() => new Map<string, [number, number]>());
 
-    const resp = await this.get(['plugin'], q, true);
+    const resp = await this.get(['plugin'], q, true, undefined, forceRefresh ? 300000 : undefined);
     const remoteVueIds = await remotesPromise;
     const statsMap = await statsPromise;
     const ratingsMap = await ratingsPromise;
@@ -7578,12 +7965,45 @@ export class MoviePilotRepository {
     return this.parsePluginRows(arr, state, remoteVueIds, statsMap, ratingsMap);
   }
 
-  /** 复用会话鉴权和同名参数编码，拒绝异常信封和不完整的首屏。 */
-  async fetchPluginMarketPage(query: string[][], page: number, refresh: boolean): Promise<MpPluginMarketPage | null> {
+  /** 复用会话鉴权和同名参数编码，拒绝异常信封和不完整的首屏；旧服务端返回 404/405 时回退旧市场清单并复用会话缓存。 */
+  async fetchPluginMarketPage(
+    query: string[][],
+    page: number,
+    refresh: boolean,
+    force: boolean = false
+  ): Promise<MpPluginMarketPage | null> {
+    const sessionGen = this.nativePasskeySessionGeneration;
+    if (
+      page === 1 && !refresh && !force &&
+      this.legacyMarketSessionGen === sessionGen &&
+      this.legacyMarketPluginsCache !== null
+    ) {
+      return buildLegacyPluginMarketPage(query, this.legacyMarketPluginsCache);
+    }
     const params = query.slice();
     params.push(['page', String(page)], ['count', '20'], ['view', 'all'], ['refresh', String(refresh)]);
-    const response = await this.getMultiQuery(['plugin', 'market', 'page'], params);
+    if (page === 1 && force) {
+      params.push(['force', 'true']);
+    }
+    const response = await this.getMultiQuery(
+      ['plugin', 'market', 'page'], params, false, undefined, (page === 1 && force) ? 300000 : undefined
+    );
+    if (page === 1 && shouldFallbackLegacyPluginMarket(response.status)) {
+      if (sessionGen !== this.nativePasskeySessionGeneration) { return null; }
+      if (!refresh && !force && this.legacyMarketSessionGen === sessionGen && this.legacyMarketPluginsCache !== null) {
+        return buildLegacyPluginMarketPage(query, this.legacyMarketPluginsCache);
+      }
+      const legacy = await this.fetchPluginsOrNull('market', force);
+      if (legacy === null || sessionGen !== this.nativePasskeySessionGeneration) { return null; }
+      this.legacyMarketPluginsCache = legacy;
+      this.legacyMarketSessionGen = sessionGen;
+      return buildLegacyPluginMarketPage(query, legacy);
+    }
     if (response.status !== 200) { return null; }
+    if (this.legacyMarketSessionGen === sessionGen) {
+      this.legacyMarketSessionGen = -1;
+      this.legacyMarketPluginsCache = null;
+    }
     const root = unwrapObject(parseJsonSafe(response.body));
     if (!root || !Array.isArray(root['items']) || !strVal(root, 'revision')) { return null; }
     const options = asRec(root['options']);
@@ -7658,13 +8078,17 @@ export class MoviePilotRepository {
     if (repoUrl.length > 0) { q['repo_url'] = repoUrl; }
     q['force'] = force ? 'true' : 'false';
     const resp = await this.get(['plugin', 'install', pluginId], q);
-    return resp.status >= 200 && resp.status < 300;
+    const ok = resp.status >= 200 && resp.status < 300;
+    if (ok) { this.legacyMarketPluginsCache = null; }
+    return ok;
   }
 
   /** 卸载已安装插件（`DELETE /api/v1/plugin/{pluginId}`）。 */
   async uninstallPlugin(pluginId: string): Promise<boolean> {
     const resp = await this.deleteReq(['plugin', pluginId]);
-    return resp.status >= 200 && resp.status < 300;
+    const ok = resp.status >= 200 && resp.status < 300;
+    if (ok) { this.legacyMarketPluginsCache = null; }
+    return ok;
   }
 
   /** 重置插件配置与状态（`GET /api/v1/plugin/reset/{pluginId}`）。 */
@@ -7762,7 +8186,9 @@ export class MoviePilotRepository {
     if (!this.canConfigureSystem(owner)) {
       throw new Error('请求所属会话已切换，请在当前实例重新打开插件菜单');
     }
-    return parsePluginSourceInstallResponse(resp.status, resp.body);
+    const outcome = parsePluginSourceInstallResponse(resp.status, resp.body);
+    if (outcome.ok) { this.legacyMarketPluginsCache = null; }
+    return outcome;
   }
 
   /** 读取有限插件日志快照；正数 length 会开启持续 SSE，使用 -1 后在本地截取最新行。 */
@@ -8487,9 +8913,15 @@ export class MoviePilotRepository {
     return lines.slice(0, Math.max(1, limit)).reverse();
   }
 
+  private static readonly RESOURCE_MODULE_IDS: string[] = [
+    'indexermodule', 'subtitlemodule', 'filtermodule',
+    'qbittorrentmodule', 'rtorrentmodule', 'transmissionmodule'
+  ];
+
   /** 按后端稳定 ID 排除站点索引、站点字幕、资源过滤和下载器，避免依赖本地化名称。 */
   static allowsHealthModule(moduleId: string): boolean {
-    return MoviePilotRepository.isResourceSearchEnabled() || !SystemField.isResourceModule(moduleId);
+    return MoviePilotRepository.isResourceSearchEnabled() ||
+      !MoviePilotRepository.RESOURCE_MODULE_IDS.includes(moduleId.trim().toLowerCase());
   }
 
   /** 拉取后端系统健康检查模块清单（`GET /api/v1/system/modulelist`）。 */
@@ -8953,23 +9385,72 @@ export class MoviePilotRepository {
     }
   }
 
-  /** 读取媒体库专辑下的实际音频条目，保留服务与曲目身份。 */
-  async fetchMediaServerAlbumTracks(server: string, albumId: string): Promise<MpMediaServerEpisode[]> {
-    const response = await this.get(['mediaserver', 'browse'], {
-      'server': server, 'parent_id': albumId, 'item_type': 'Audio',
-      'sort_by': 'name', 'sort_order': 'asc', 'limit': '100'
-    });
-    const body = parseJsonSafe(response.body);
-    if (response.status !== 200 || asRec(body)?.['success'] === false) { throw new Error('曲目加载失败'); }
-    const tracks: MpMediaServerEpisode[] = [];
-    for (const raw of unwrapArray(body)) {
-      const row = asRec(raw);
-      if (row && strVal(row, 'item_type').toLowerCase() === 'audio') {
-        const track = this.parseMediaServerEpisodeCard(row, server);
-        if (track) { tracks.push(track); }
+  /**
+   * 读取媒体库专辑下的全部音频曲目（与 Web 本地/Emby/Navidrome 契约对齐）：
+   * - Navidrome 优先调用 `season-episodes`；
+   * - 本地 / Emby / Jellyfin / Plex 分页调用 `browse?parent_id=...&item_type=Audio`；
+   * - browse 为空时回退 `season-episodes` 兼容旧服务。
+   */
+  async fetchMediaServerAlbumTracks(
+    server: string,
+    albumId: string,
+    serverType: string = ''
+  ): Promise<MpMediaServerEpisode[]> {
+    const cleanServer = server.trim();
+    const cleanAlbumId = albumId.trim();
+    if (!cleanServer || !cleanAlbumId) { return []; }
+
+    if (prefersSeasonEpisodesForAlbumTracks(serverType)) {
+      const direct = await this.fetchMediaServerSeasonEpisodes(cleanAlbumId, cleanServer);
+      if (direct.length > 0) {
+        return filterAndSortAlbumTracks(direct);
       }
     }
-    return tracks;
+
+    const pageSize = 100;
+    let startIndex = 0;
+    const collected: MpMediaServerEpisode[] = [];
+    for (let page = 0; page < 20; page++) {
+      const response = await this.get(['mediaserver', 'browse'], {
+        'server': cleanServer,
+        'parent_id': cleanAlbumId,
+        'item_type': 'Audio',
+        'start_index': String(startIndex),
+        'limit': String(pageSize)
+      });
+      if (response.status !== 200) { break; }
+      const body = parseJsonSafe(response.body);
+      const root = asRec(body);
+      if (root && root['success'] === false) { break; }
+      const data = (root ? asRec(root['data']) : null) ?? root;
+      const rawItems = unwrapArray(body);
+      if (rawItems.length === 0) { break; }
+      for (let i = 0; i < rawItems.length; i++) {
+        const track = this.parseMediaServerEpisodeCard(rawItems[i], cleanServer);
+        if (track) {
+          collected.push(track);
+        }
+      }
+      const nextStartIndex = data ? numVal(data, 'next_start_index', startIndex + rawItems.length) : startIndex + rawItems.length;
+      const total = data ? numVal(data, 'total_count', numVal(data, 'total', nextStartIndex)) : nextStartIndex;
+      const explicitMore = data ? data['has_more'] : undefined;
+      const hasMore = typeof explicitMore === 'boolean' ? explicitMore : nextStartIndex < total;
+      if (!hasMore || nextStartIndex <= startIndex) { break; }
+      startIndex = nextStartIndex;
+    }
+
+    const sorted = filterAndSortAlbumTracks(collected);
+    if (sorted.length > 0) {
+      return sorted;
+    }
+
+    if (!prefersSeasonEpisodesForAlbumTracks(serverType)) {
+      const fallback = await this.fetchMediaServerSeasonEpisodes(cleanAlbumId, cleanServer);
+      if (fallback.length > 0) {
+        return filterAndSortAlbumTracks(fallback);
+      }
+    }
+    return [];
   }
 
   /** 完整分页浏览媒体库，首屏与续页均显式传递库类型、排序、搜索和风格。 */
@@ -9923,7 +10404,11 @@ export class MoviePilotRepository {
       played: boolVal(r, 'played', false),
       playedKnown: typeof r['played'] === 'boolean',
       playedPercentage: numVal(r, 'played_percentage', 0),
-      resumePositionMs: Math.round(numVal(r, 'resume_position_ms', 0))
+      resumePositionMs: Math.round(numVal(r, 'resume_position_ms', 0)),
+      artist: strVal(r, 'artist') || undefined,
+      album: strVal(r, 'album') || undefined,
+      discNumber: r['disc_number'] !== undefined && r['disc_number'] !== null ? Math.round(numVal(r, 'disc_number', 0)) : undefined,
+      trackNumber: r['track_number'] !== undefined && r['track_number'] !== null ? Math.round(numVal(r, 'track_number', 0)) : undefined
     };
   }
 
@@ -10149,6 +10634,7 @@ export class MoviePilotRepository {
       episodeNumber: Math.round(numVal(r, 'episode_number', 0)),
       seasonCount: Math.round(numVal(r, 'season_count', 0)),
       episodeCount: Math.round(numVal(r, 'episode_count', 0)),
+      childCount: r['child_count'] !== undefined && r['child_count'] !== null ? Math.round(numVal(r, 'child_count', 0)) : undefined,
       played: boolVal(r, 'played', false),
       playedKnown: typeof r['played'] === 'boolean',
       playedPercentage: numVal(r, 'played_percentage', 0),
@@ -10158,7 +10644,11 @@ export class MoviePilotRepository {
       parts: parts,
       playUrl: strVal(r, 'play_url') || strVal(r, 'link'),
       canPlay: boolVal(r, 'can_play', false),
-      favorite: typeof r['favorite'] === 'boolean' ? Boolean(r['favorite']) : undefined
+      favorite: typeof r['favorite'] === 'boolean' ? Boolean(r['favorite']) : undefined,
+      artist: strVal(r, 'artist') || undefined,
+      album: strVal(r, 'album') || undefined,
+      discNumber: r['disc_number'] !== undefined && r['disc_number'] !== null ? Math.round(numVal(r, 'disc_number', 0)) : undefined,
+      trackNumber: r['track_number'] !== undefined && r['track_number'] !== null ? Math.round(numVal(r, 'track_number', 0)) : undefined
     };
   }
 
@@ -11047,7 +11537,8 @@ export class MoviePilotRepository {
     const request = editor.submission();
     if (!request) { return undefined; }
     const url = this.buildEndpointUrlSafe(['download', target.hash]);
-    const response = await this.transport.execute(url, 'PATCH', this.token, request.body);
+    const headers = this.withAuthenticatedClientHeaders();
+    const response = await this.transport.execute(url, 'PATCH', this.token, request.body, 'application/json', headers);
     return editor.accept(request, this.downloadReceipt(target, response));
   }
 
@@ -11380,6 +11871,7 @@ export class MoviePilotRepository {
     const value = data['data'] as MpLocalLibraries;
     if (!value || !value.revision || !value.members || !Array.isArray(value.folders)) { throw new Error('配置格式无效'); }
     this.cachedMediaServers = new Map<string, string>();
+    this.invalidateMediaServersCache();
     if (change && change.action !== 'refresh') {
       AppStorage.setOrCreate<string>(MoviePilotRepository.KEY_LOCAL_LIBRARY_REVISION, value.revision);
     }
@@ -12506,30 +12998,6 @@ export class MoviePilotRepository {
     return this.saveRawSettingArray('Notifications', next);
   }
 
-  /** 读取管理员刮削策略，不能把读取失败或账号切换当作默认配置。 */
-  async readScrapingPolicy(owner: number): Promise<ScrapingPolicy> {
-    if (!this.canConfigureSystem(owner)) { throw new Error('需要管理员权限'); }
-    const value = await this.fetchSystemSettingValue('ScrapingSwitchs');
-    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
-    return new ScrapingPolicy(owner, value);
-  }
-
-  /** 写前重新读取并合并，写后按同一份草稿核实生效结果。 */
-  async saveScrapingPolicy(policy: ScrapingPolicy, draft: Record<string, string>): Promise<ScrapingPolicy> {
-    const latest = await this.readScrapingPolicy(policy.owner);
-    if (!this.canConfigureSystem(policy.owner)) { throw new Error('会话已变化'); }
-    const music = MoviePilotRepository.isMusicEnabled();
-    const updated = policy.update(draft, latest, music);
-    if (updated === null) { return latest; }
-    const response = await this.postJson(['system', 'setting', 'ScrapingSwitchs'], JSON.stringify(updated));
-    if (!this.canConfigureSystem(policy.owner) || !this.settingsWriteSucceeded(response)) {
-      throw new Error('保存刮削策略失败');
-    }
-    const saved = await this.readScrapingPolicy(policy.owner);
-    if (policy.update(draft, saved, music) !== null) { throw new Error('刮削策略尚未生效'); }
-    return saved;
-  }
-
   /** 只读取音乐能力目录中的启用站点，失败时不为设置页提供空的可写基线。 */
   async fetchMusicSiteIds(): Promise<number[]> {
     const resp = await this.get(['site', 'media', 'music']);
@@ -12687,169 +13155,6 @@ export class MoviePilotRepository {
       login: typeof login === 'string' ? login : '',
       needsReauthorization: data['needs_reauthorization'] === true
     };
-  }
-
-  /** 按当前环境快照读取动态模块，旧版本不提供模块配置时跳过。 */
-  async readSystemPolicy(owner: number): Promise<SystemPolicy> {
-    if (!this.canConfigureSystem(owner)) { throw new Error('需要管理员权限'); }
-    const env = await this.fetchSystemEnv();
-    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
-    let catalog: Object[] = [];
-    if (env['MODULE_ENABLE'] !== undefined) {
-      const response = await this.get(['system', 'module-settings']);
-      const rows = this.requireSettingsObject(response, '模块读取失败')['modules'];
-      if (!this.canConfigureSystem(owner) || !Array.isArray(rows)) { throw new Error('无效模块配置'); }
-      catalog = rows as Object[];
-    }
-    return new SystemPolicy(owner, env, catalog);
-  }
-
-  /** 对照服务端最新设置，仅提交未生效差量，回读失败保留草稿。 */
-  async saveSystemPolicy(policy: SystemPolicy, draft: Record<string, string>): Promise<void> {
-    const latest = await this.readSystemPolicy(policy.owner);
-    const changes = policy.patch(draft, latest, MoviePilotRepository.isResourceSearchEnabled());
-    if (!this.canConfigureSystem(policy.owner)) { throw new Error('会话已变化'); }
-    if (!Object.keys(changes).length) { return; }
-    const reply = await this.postJson(['system', 'env'], JSON.stringify(changes));
-    if (!this.canConfigureSystem(policy.owner) || !this.settingsWriteSucceeded(reply)) { throw new Error('未能保存设置'); }
-    const saved = await this.readSystemPolicy(policy.owner);
-    if (Object.keys(policy.patch(draft, saved, MoviePilotRepository.isResourceSearchEnabled())).length) {
-      throw new Error('部分配置未生效');
-    }
-  }
-
-  /** 调用 `POST /api/v1/llm/manage`，透传服务端失败说明。 */
-  private async llmManageRequest(
-    owner: number,
-    target: string,
-    action: string,
-    params: Record<string, Object | null> = {}
-  ): Promise<Object | null> {
-    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
-    const body: Record<string, Object | null> = {};
-    body['target'] = target;
-    body['action'] = action;
-    body['params'] = params;
-    const resp = await this.postJson(['llm', 'manage'], JSON.stringify(body));
-    if (!this.canConfigureSystem(owner) || resp.status < 200 || resp.status >= 300) {
-      throw new Error(`操作失败（HTTP ${resp.status}）`);
-    }
-    const envelope = asRec(parseJsonSafe(resp.body));
-    if (!envelope || envelope['success'] !== true) {
-      const message = envelope && typeof envelope['message'] === 'string' ? envelope['message'] as string : '';
-      throw new Error(message || '操作失败');
-    }
-    return envelope['data'] ?? null;
-  }
-
-  /** 查询全部 LLM 提供商目录及当前授权状态。 */
-  async listLlmProviders(owner: number): Promise<LlmProviderInfo[]> {
-    const data = await this.llmManageRequest(owner, '', 'list_providers');
-    return parseLlmProviders(data);
-  }
-
-  /** 按当前草稿查询指定供应商的可用模型目录。 */
-  async listLlmModels(
-    owner: number,
-    providerId: string,
-    draft: Record<string, string>,
-    forceRefresh: boolean
-  ): Promise<LlmModelCatalogData> {
-    const params: Record<string, Object | null> = {};
-    params['force_refresh'] = forceRefresh;
-    params['use_proxy'] = draft['LLM_USE_PROXY'] === 'true';
-    const apiKey = (draft['LLM_API_KEY'] ?? '').trim();
-    const baseUrl = (draft['LLM_BASE_URL'] ?? '').trim();
-    const preset = (draft['LLM_BASE_URL_PRESET'] ?? '').trim();
-    const userAgent = (draft['LLM_USER_AGENT'] ?? '').trim();
-    if (apiKey.length > 0) { params['api_key'] = apiKey; }
-    if (baseUrl.length > 0) { params['base_url'] = baseUrl; }
-    if (preset.length > 0) { params['base_url_preset'] = preset; }
-    if (userAgent.length > 0) { params['user_agent'] = userAgent; }
-    const data = await this.llmManageRequest(owner, providerId, 'list_models', params);
-    return parseLlmModelCatalog(data);
-  }
-
-  /** 启动指定供应商的 OAuth / 设备码授权会话。 */
-  async startLlmAuth(owner: number, providerId: string, methodId: string): Promise<LlmProviderAuthSession> {
-    const params: Record<string, Object | null> = {};
-    params['method'] = methodId;
-    const data = await this.llmManageRequest(owner, providerId, 'start_auth', params);
-    return parseLlmAuthSession(data);
-  }
-
-  /** 查询或轮询授权会话进度；浏览器 OAuth 使用只读 `auth_status`。 */
-  async checkLlmAuth(
-    owner: number,
-    providerId: string,
-    session: LlmProviderAuthSession
-  ): Promise<LlmProviderAuthSession> {
-    const params: Record<string, Object | null> = {};
-    params['session_id'] = session.sessionId;
-    const data = await this.llmManageRequest(owner, providerId, llmAuthPollAction(session), params);
-    return mergeLlmAuthSession(session, parseLlmAuthSession(data));
-  }
-
-  /** 断开指定供应商的已保存 OAuth 授权。 */
-  async disconnectLlmAuth(owner: number, providerId: string): Promise<void> {
-    await this.llmManageRequest(owner, providerId, 'disconnect');
-  }
-
-  /** 使用当前冻结配置快照执行一次最小 LLM 可用性测试。 */
-  async testLlmConnection(owner: number, snapshot: LlmSettingsSnapshot): Promise<LlmTestResult> {
-    const data = await this.llmManageRequest(owner, snapshot.provider, 'test', llmTestParams(snapshot));
-    return parseLlmTestResult(data);
-  }
-
-  /** 读取已配置的外部 MCP 服务器列表。 */
-  async fetchAgentMcpServers(owner: number): Promise<AgentMcpServerConfig[]> {
-    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
-    const resp = await this.get(['message', 'agent', 'mcp', 'servers']);
-    if (!this.canConfigureSystem(owner) || resp.status < 200 || resp.status >= 300) {
-      throw new Error(`读取 MCP 服务器失败（HTTP ${resp.status}）`);
-    }
-    const envelope = asRec(parseJsonSafe(resp.body));
-    if (!envelope || envelope['success'] !== true) {
-      const msg = envelope && typeof envelope['message'] === 'string' ? envelope['message'] as string : '';
-      throw new Error(msg || '读取 MCP 服务器失败');
-    }
-    const dataObj = asRec(envelope['data']);
-    return parseAgentMcpServers(dataObj ? dataObj['servers'] : null);
-  }
-
-  /** 保存外部 MCP 服务器列表。 */
-  async saveAgentMcpServers(owner: number, servers: AgentMcpServerConfig[]): Promise<void> {
-    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
-    const list: Record<string, Object | null>[] = [];
-    for (let i = 0; i < servers.length; i++) { list.push(serializeAgentMcpServer(servers[i])); }
-    const body: Record<string, Object> = {};
-    body['servers'] = list;
-    const resp = await this.postJson(['message', 'agent', 'mcp', 'servers'], JSON.stringify(body));
-    if (!this.canConfigureSystem(owner) || resp.status < 200 || resp.status >= 300) {
-      throw new Error(`MCP 配置保存失败（HTTP ${resp.status}）`);
-    }
-    const envelope = asRec(parseJsonSafe(resp.body));
-    if (!envelope || envelope['success'] !== true) {
-      const msg = envelope && typeof envelope['message'] === 'string' ? envelope['message'] as string : '';
-      throw new Error(msg || 'MCP 配置保存失败');
-    }
-  }
-
-  /** 测试单个 MCP 服务器连接并返回发现的工具清单。 */
-  async testAgentMcpServer(owner: number, server: AgentMcpServerConfig): Promise<AgentMcpTestResult> {
-    if (!this.canConfigureSystem(owner)) { throw new Error('会话已变化'); }
-    const body: Record<string, Object> = {};
-    body['server'] = serializeAgentMcpServer(server);
-    const resp = await this.postJson(['message', 'agent', 'mcp', 'servers', 'test'], JSON.stringify(body));
-    if (!this.canConfigureSystem(owner) || resp.status < 200 || resp.status >= 300) {
-      throw new Error(`MCP 连接测试失败（HTTP ${resp.status}）`);
-    }
-    const envelope = asRec(parseJsonSafe(resp.body));
-    if (!envelope || envelope['success'] !== true) {
-      const msg = envelope && typeof envelope['message'] === 'string' ? envelope['message'] as string : '';
-      throw new Error(msg || 'MCP 连接测试失败');
-    }
-    return parseAgentMcpTestResult(envelope['data']);
   }
 
   /** 读取系统环境变量配置（`GET /api/v1/system/env`）。 */

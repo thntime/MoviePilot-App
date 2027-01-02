@@ -126,6 +126,9 @@ final class TVMediaAPI {
     req.httpMethod = method
     req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Accept")
+    for (headerName, headerValue) in ClientDeviceContext.currentHeaders() {
+      req.setValue(headerValue, forHTTPHeaderField: headerName)
+    }
     if let body {
       req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
       req.httpBody = body
@@ -451,14 +454,14 @@ final class TVMediaAPI {
     return dtos.map { $0.toCard(fallbackServer: server) }
   }
 
-  /// 获取账号的继续观看队列。
+  /// 获取账号的继续观看队列（仅保留影视条目，排除音乐与音频）。
   func fetchPlaying(server: String) async throws -> [TVMediaCard] {
     let dtos = try await requestDecoded(
       [TVMediaServerHomeItemDTO].self,
       path: ["mediaserver", "playing"],
       query: [URLQueryItem(name: "server", value: server)]
     )
-    return dtos.map { $0.toCard(fallbackServer: server) }
+    return dtos.filter { !$0.isMusicItem }.map { $0.toCard(fallbackServer: server) }
   }
 
   /// 读取当前成员的收藏列表。
@@ -616,17 +619,34 @@ final class TVMediaAPI {
       [MediaServerBrowseItemDTO].self, path: ["mediaserver", "season-episodes"], query: query)
   }
 
-  /// Emby 的分集接口只支持剧集；专辑通过父条目标识浏览 Audio 子项。
-  func fetchAlbumTracks(server: String, albumID: String) async throws -> [MediaServerBrowseItemDTO]
-  {
-    let query = [
-      URLQueryItem(name: "server", value: server), URLQueryItem(name: "parent_id", value: albumID),
-      URLQueryItem(name: "item_type", value: "Audio"), URLQueryItem(name: "sort_by", value: "name"),
-      URLQueryItem(name: "sort_order", value: "asc"), URLQueryItem(name: "limit", value: "100"),
-    ]
-    let page = try await requestDecoded(
-      TVMediaServerBrowsePayloadDTO.self, path: ["mediaserver", "browse"], query: query)
-    return page.items.filter { MediaServerItemKind(rawItemType: $0.itemType) == .audio }
+  /// 本地库与 Emby/Jellyfin 通过 `parent_id` 分页浏览专辑下 `Audio` 子项；Navidrome 走 `/mediaserver/season-episodes` 并在浏览为空时自动兜底。
+  func fetchAlbumTracks(
+    server: String,
+    albumID: String,
+    serverType: String? = nil
+  ) async throws -> [MediaServerBrowseItemDTO] {
+    if MediaServerAlbumTrackLoader.prefersSeasonEpisodesEndpoint(serverType: serverType) {
+      let tracks = try await fetchSeasonEpisodes(server: server, seriesID: albumID)
+      return MediaServerAlbumTrackLoader.filterAndSortTracks(tracks)
+    }
+    var collected: [MediaServerBrowseItemDTO] = []
+    var startIndex = 0
+    for _ in 0..<20 {
+      let query = MediaServerAlbumTrackLoader.browseQueryItems(
+        server: server, albumID: albumID, startIndex: startIndex, limit: 100
+      )
+      let page = try await requestDecoded(
+        TVMediaServerBrowsePayloadDTO.self, path: ["mediaserver", "browse"], query: query)
+      collected.append(contentsOf: page.items)
+      guard let nextOffset = page.nextOffset(after: startIndex) else { break }
+      startIndex = nextOffset
+    }
+    let resolved = MediaServerAlbumTrackLoader.filterAndSortTracks(collected)
+    if !resolved.isEmpty {
+      return resolved
+    }
+    let fallback = (try? await fetchSeasonEpisodes(server: server, seriesID: albumID)) ?? []
+    return MediaServerAlbumTrackLoader.filterAndSortTracks(fallback)
   }
 
   /// 检索媒体服务器中已入库内容（关键词去空白并截断至 120 字符防止后端 422）。
@@ -1148,6 +1168,9 @@ final class TVMediaAPI {
     var req = URLRequest(url: url)
     req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Accept")
+    for (headerName, headerValue) in ClientDeviceContext.currentHeaders() {
+      req.setValue(headerValue, forHTTPHeaderField: headerName)
+    }
     let (data, response) = try await session.data(for: req)
     guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
       throw URLError(.badServerResponse)

@@ -22,6 +22,7 @@ struct NativeMediaServerDetailPage: View {
   @State private var enrichedIDs = MediaServerEnrichedIDs()
   @State private var seasons: [MediaServerBrowseItemDTO] = []
   @State private var episodes: [MediaServerBrowseItemDTO] = []
+  @State private var isLoadingTracks = false
   @State private var collectionItems: [MediaServerBrowseItemDTO] = []
   @State private var similarItems: [MediaServerSimilarCardItem] = []
   @State private var prePlayState = MediaServerPrePlaySelectionState()
@@ -234,75 +235,23 @@ struct NativeMediaServerDetailPage: View {
         ScrollView {
           VStack(alignment: .leading, spacing: 0) {
             if let detail {
-              heroHeaderOverlay(
-                detail,
-                height: heroHeight,
-                margin: margin,
-                isWide: isWide,
-                isCompactLandscape: isCompactLandscape
+              AnyView(
+                heroHeaderOverlay(
+                  detail,
+                  height: heroHeight,
+                  margin: margin,
+                  isWide: isWide,
+                  isCompactLandscape: isCompactLandscape
+                )
               )
               .frame(maxWidth: 1020, alignment: .center)
               .frame(maxWidth: .infinity)
 
               VStack(alignment: .leading, spacing: isCompactLandscape ? 16 : 22) {
-                if let feedbackMessage {
-                  feedbackBanner(feedbackMessage.text, isError: feedbackMessage.isError)
-                }
-
-                if detail.kind == .season
-                  || (detail.kind == .episode && resolvedSeriesTitle(detail) == nil)
-                {
-                  hierarchyBreadcrumb(detail)
-                }
-
-                actionBar(detail, isCompactLandscape: isCompactLandscape)
-
-                if detail.kind != .musicAlbum, let source = activeMediaSource {
-                  prePlayTrackSelectorCard(sources: activeMediaSources, source: source)
-                }
-
-                if let partDetail, !MediaServerMultipart.playableParts(partDetail.parts).isEmpty {
-                  partSelector(partDetail)
-                }
-
-                synopsisSection(detail)
-
-                if detail.kind == .boxSet, !collectionItems.isEmpty {
-                  collectionItemsSection(detail, containerWidth: viewportWidth)
-                }
-
-                if detail.kind == .series, !seasons.isEmpty {
-                  seasonsSection(detail)
-                }
-
-                if detail.kind == .series || detail.kind == .season || detail.kind == .musicAlbum,
-                  !episodes.isEmpty
-                {
-                  episodesSection(detail, isWide: isWide)
-                }
-
-                if detail.kind == .episode, !episodes.isEmpty {
-                  adjacentEpisodesStrip(detail)
-                }
-
-                if !detail.people.isEmpty {
-                  castSection(detail.people)
-                }
-
-                if !similarItems.isEmpty {
-                  similarWorksSection(detail)
-                }
-
-                let links = resolvedExternalLinks(detail)
-                if !links.isEmpty {
-                  externalLinksSection(links)
-                }
-
-                if let infoSource = displayInfoMediaSource, !infoSource.streams.isEmpty {
-                  mediaStreamsInfoSection(infoSource)
-                }
-
-                metadataCard(detail)
+                detailPrimaryContent(detail, isCompactLandscape: isCompactLandscape)
+                detailHierarchyContent(
+                  detail, viewportWidth: viewportWidth, isWide: isWide)
+                detailSecondaryContent(detail)
               }
               .frame(maxWidth: 1020, alignment: .leading)
               .padding(.horizontal, margin)
@@ -310,22 +259,24 @@ struct NativeMediaServerDetailPage: View {
               .padding(.bottom, 40)
               .frame(maxWidth: .infinity)
             } else if loadFailed {
-              failureCard
+              AnyView(failureCard)
                 .frame(maxWidth: 820)
                 .padding(.horizontal, margin)
                 .padding(.top, 110)
                 .frame(maxWidth: .infinity)
             } else {
-              NativeMediaServerDetailSkeletonView(
-                heroHeight: heroHeight,
-                viewportWidth: viewportWidth,
-                horizontalMargin: margin,
-                isWide: isWide,
-                isCompactLandscape: isCompactLandscape,
-                fallbackTitle: fallbackTitle,
-                fallbackItemType: fallbackItemType,
-                canSubscribe: canSubscribe,
-                canSearchResources: canSearchResources
+              AnyView(
+                NativeMediaServerDetailSkeletonView(
+                  heroHeight: heroHeight,
+                  viewportWidth: viewportWidth,
+                  horizontalMargin: margin,
+                  isWide: isWide,
+                  isCompactLandscape: isCompactLandscape,
+                  fallbackTitle: fallbackTitle,
+                  fallbackItemType: fallbackItemType,
+                  canSubscribe: canSubscribe,
+                  canSearchResources: canSearchResources
+                )
               )
               .transition(.opacity)
             }
@@ -548,20 +499,96 @@ struct NativeMediaServerDetailPage: View {
     }
   }
 
-  /// 沉浸式海报背景：顶部叠加克制护读渐变确保状态栏与返回键清晰可读，竖屏手机优先竖版海报、宽屏/分集优先横版剧照，底部平滑融入页面背景。
+  /// 拆分详情主体上半段并擦除泛型嵌套深度，避免 iOS 26 缩放转场构造视图元数据栈溢出。
+  private func detailPrimaryContent(
+    _ detail: MediaServerItemDetailDTO, isCompactLandscape: Bool
+  ) -> AnyView {
+    AnyView(
+      VStack(alignment: .leading, spacing: isCompactLandscape ? 16 : 22) {
+        if let feedbackMessage {
+          feedbackBanner(feedbackMessage.text, isError: feedbackMessage.isError)
+        }
+        if detail.kind == .season
+          || (detail.kind == .episode && resolvedSeriesTitle(detail) == nil)
+        {
+          hierarchyBreadcrumb(detail)
+        }
+        actionBar(detail, isCompactLandscape: isCompactLandscape)
+        if detail.kind != .musicAlbum, let source = activeMediaSource {
+          prePlayTrackSelectorCard(sources: activeMediaSources, source: source)
+        }
+        if let partDetail, !MediaServerMultipart.playableParts(partDetail.parts).isEmpty {
+          partSelector(partDetail)
+        }
+        synopsisSection(detail)
+      }
+    )
+  }
+
+  /// 拆分合集、季、集与专辑曲目列表段，限制单次类型元数据的递归深度。
+  private func detailHierarchyContent(
+    _ detail: MediaServerItemDetailDTO, viewportWidth: CGFloat, isWide: Bool
+  ) -> AnyView {
+    AnyView(
+      VStack(alignment: .leading, spacing: 22) {
+        if detail.kind == .boxSet, !collectionItems.isEmpty {
+          collectionItemsSection(detail, containerWidth: viewportWidth)
+        }
+        if detail.kind == .series, !seasons.isEmpty {
+          seasonsSection(detail)
+        }
+        if detail.kind == .musicAlbum, !episodes.isEmpty || isLoadingTracks {
+          episodesSection(detail, isWide: isWide)
+        } else if detail.kind == .series || detail.kind == .season, !episodes.isEmpty {
+          episodesSection(detail, isWide: isWide)
+        }
+        if detail.kind == .episode, !episodes.isEmpty {
+          adjacentEpisodesStrip(detail)
+        }
+      }
+    )
+  }
+
+  /// 拆分演职员、相似推荐、外链、媒体流与元数据信息段，进一步压平泛型签名深度。
+  private func detailSecondaryContent(_ detail: MediaServerItemDetailDTO) -> AnyView {
+    let links = resolvedExternalLinks(detail)
+    return AnyView(
+      VStack(alignment: .leading, spacing: 22) {
+        if !detail.people.isEmpty {
+          castSection(detail.people)
+        }
+        if !similarItems.isEmpty {
+          similarWorksSection(detail)
+        }
+        if !links.isEmpty {
+          externalLinksSection(links)
+        }
+        if let infoSource = displayInfoMediaSource, !infoSource.streams.isEmpty {
+          mediaStreamsInfoSection(infoSource)
+        }
+        metadataCard(detail)
+      }
+    )
+  }
+
+  /// 沉浸式海报背景：顶部叠加克制护读渐变确保状态栏与返回键清晰可读，竖屏手机优先竖版海报、宽屏/分集优先横版剧照，音乐条目采用柔焦氛围底图避免无封面时出现通用图片图标。
   private func heroBackdrop(
     _ detail: MediaServerItemDetailDTO, width: CGFloat, height: CGFloat,
     topSafeInset: CGFloat = 54,
     isPortraitPhone: Bool, progress: CGFloat, eased: CGFloat
   ) -> some View {
     let ref: String? =
-      if detail.kind == .episode {
+      if detail.kind.isMusic {
+        detail.poster ?? detail.thumb ?? detail.backdrop
+      } else if detail.kind == .episode {
         detail.thumb ?? detail.backdrop ?? detail.poster
       } else if isPortraitPhone {
         detail.poster ?? detail.backdrop ?? detail.thumb
       } else {
         detail.backdrop ?? detail.poster ?? detail.thumb
       }
+    let hasMusicArtwork =
+      detail.kind.isMusic && !(ref?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     let scrollUp = max(-scrollOffset, 0)
     let pullDown = max(scrollOffset, 0)
     let backdropHeight = height * 1.06 + pullDown
@@ -576,10 +603,44 @@ struct NativeMediaServerDetailPage: View {
       : Color(red: 10 / 255, green: 10 / 255, blue: 22 / 255)
 
     return ZStack(alignment: .bottom) {
-      NativeMediaArtwork(session: session, reference: ref, role: .backdrop, maximumWidth: 1280)
+      if detail.kind.isMusic {
+        if hasMusicArtwork {
+          NativeMediaArtwork(
+            session: session,
+            reference: ref,
+            role: .backdrop,
+            maximumWidth: 720,
+            useCookies: detail.useCookies == true,
+            fallbackSymbol: detail.kind.artworkFallbackSymbol
+          )
+          .frame(width: width, height: backdropHeight)
+          .scaleEffect(heroScale * 1.12, anchor: UnitPoint(x: 0.5, y: 0.38))
+          .blur(radius: 38)
+          .opacity(isLight ? 0.34 : 0.46)
+          .clipped()
+        } else {
+          LinearGradient(
+            colors: [
+              appearance.accentColor.opacity(isLight ? 0.14 : 0.20),
+              fadeBase.opacity(0.0),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+          )
+          .frame(width: width, height: backdropHeight)
+        }
+      } else {
+        NativeMediaArtwork(
+          session: session,
+          reference: ref,
+          role: .backdrop,
+          maximumWidth: 1280,
+          useCookies: detail.useCookies == true
+        )
         .frame(width: width, height: backdropHeight)
         .scaleEffect(heroScale, anchor: UnitPoint(x: 0.5, y: 0.38))
         .clipped()
+      }
 
       // 仅底部平滑融底托起 Logo 与信息区，顶部保持 100% 纯净无遮挡。
       LinearGradient(
@@ -635,8 +696,39 @@ struct NativeMediaServerDetailPage: View {
     let logoRef = directLogo ?? (fetchedLogo?.url.isEmpty == false ? fetchedLogo?.url : nil)
     let logoLanguage = directLogo != nil ? detail.logoLanguage : fetchedLogo?.logoLanguage
     let originalLanguage = fetchedLogo?.originalLanguage
+    let musicCoverSize: CGFloat = isCompactLandscape ? 96 : (isWide ? 196 : 168)
+    let musicSubtitle: String? =
+      if detail.kind == .audio {
+        [detail.resolvedArtist, detail.album?.trimmingCharacters(in: .whitespacesAndNewlines)]
+          .compactMap { $0 }
+          .filter { !$0.isEmpty }
+          .joined(separator: " · ")
+      } else if detail.kind == .musicAlbum {
+        detail.resolvedArtist
+      } else {
+        nil
+      }
     return VStack(alignment: .center, spacing: isCompactLandscape ? 5 : 10) {
       Spacer(minLength: isCompactLandscape ? 44 : 0)
+
+      if detail.kind.isMusic {
+        NativeMediaArtwork(
+          session: session,
+          reference: detail.poster ?? detail.thumb ?? detail.backdrop,
+          role: .poster,
+          maximumWidth: 512,
+          useCookies: detail.useCookies == true,
+          fallbackSymbol: detail.kind.artworkFallbackSymbol
+        )
+        .frame(width: musicCoverSize, height: musicCoverSize)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+          RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .strokeBorder(.primary.opacity(isLight ? 0.14 : 0.18), lineWidth: 0.7)
+        }
+        .shadow(color: .black.opacity(isLight ? 0.14 : 0.42), radius: 20, y: 8)
+        .padding(.bottom, isCompactLandscape ? 2 : 6)
+      }
 
       if detail.kind == .episode, let seriesTitle = resolvedSeriesTitle(detail) {
         episodeSeriesEyebrow(
@@ -675,6 +767,14 @@ struct NativeMediaServerDetailPage: View {
         .accessibilityIdentifier("native-mediaserver-detail-title")
       }
 
+      if let musicSubtitle, !musicSubtitle.isEmpty {
+        Text(musicSubtitle)
+          .font(isCompactLandscape ? .footnote.weight(.medium) : .subheadline.weight(.medium))
+          .foregroundStyle(isLight ? Color.primary.opacity(0.76) : Color.white.opacity(0.78))
+          .multilineTextAlignment(.center)
+          .lineLimit(1)
+      }
+
       let meta = metadataLineParts(detail)
       if !meta.isEmpty {
         Text(meta.joined(separator: " · "))
@@ -710,18 +810,20 @@ struct NativeMediaServerDetailPage: View {
             .background(.primary.opacity(0.12), in: Capsule())
         }
 
-        if detail.played == true {
-          Label("已看", systemImage: "checkmark.circle.fill")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(NativeTheme.success)
-        } else if detail.kind == .episode {
-          Text(detail.played == false ? "未播放" : "播放状态未知")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-        } else if let pct = detail.playedPercentage, pct > 1 {
-          Text("已观看 \(Int(pct.rounded()))%")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(appearance.accentColor)
+        if !detail.kind.isMusic {
+          if detail.played == true {
+            Label("已看", systemImage: "checkmark.circle.fill")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(NativeTheme.success)
+          } else if detail.kind == .episode {
+            Text(detail.played == false ? "未播放" : "播放状态未知")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(.secondary)
+          } else if let pct = detail.playedPercentage, pct > 1 {
+            Text("已观看 \(Int(pct.rounded()))%")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(appearance.accentColor)
+          }
         }
       }
 
@@ -1316,7 +1418,11 @@ struct NativeMediaServerDetailPage: View {
           }
           .accessibilityIdentifier("native-mediaserver-preplay-source")
         } else {
-          selectorRow(label: "视频", value: source.specSummary, showChevron: false)
+          selectorRow(
+            label: detail?.kind == .audio ? "音频" : "视频",
+            value: source.specSummary,
+            showChevron: false
+          )
         }
 
         // 2. 音轨选择行
@@ -1640,7 +1746,7 @@ struct NativeMediaServerDetailPage: View {
             .background(appearance.accentColor.opacity(0.14), in: Capsule())
           }
           .accessibilityIdentifier("native-mediaserver-series-season-picker")
-        } else {
+        } else if !episodes.isEmpty {
           Text("共 \(episodes.count) \(detail.kind == .musicAlbum ? "首" : "集")")
             .font(.caption.weight(.medium))
             .foregroundStyle(.primary.opacity(0.60))
@@ -1648,9 +1754,18 @@ struct NativeMediaServerDetailPage: View {
       }
 
       if detail.kind == .musicAlbum {
-        VStack(spacing: 10) {
-          ForEach(Array(episodes.enumerated()), id: \.element.id) { index, ep in
-            audioTrackRowCard(ep, index: index, parentDetail: detail)
+        if isLoadingTracks && episodes.isEmpty {
+          NativeCardListSkeletonView(count: 6, style: .trackList)
+        } else {
+          CinematicPanel(padding: 0) {
+            VStack(spacing: 0) {
+              ForEach(Array(episodes.enumerated()), id: \.element.id) { index, ep in
+                if index > 0 {
+                  Divider().overlay(.primary.opacity(0.10)).padding(.leading, 54)
+                }
+                audioTrackRowCard(ep, index: index, parentDetail: detail)
+              }
+            }
           }
         }
       } else {
@@ -1834,58 +1949,77 @@ struct NativeMediaServerDetailPage: View {
     }
   }
 
-  /// 音乐专辑曲目纵向行卡片。
+  /// 音乐专辑曲目纵向行：对齐 Web `local.vue` 曲目列表，整行点按即可从当前曲目起播整张专辑队列。
   private func audioTrackRowCard(
     _ ep: MediaServerBrowseItemDTO, index: Int, parentDetail: MediaServerItemDetailDTO
   ) -> some View {
-    CinematicPanel(padding: 10) {
+    let trackNum = ep.effectiveTrackNumber ?? (index + 1)
+    let artistLine: String? = {
+      guard let artist = ep.resolvedArtist, !artist.isEmpty else { return nil }
+      if let albumArtist = parentDetail.resolvedArtist, albumArtist == artist {
+        return nil
+      }
+      return artist
+    }()
+    return Button {
+      Task { await playEpisodeAt(index: index) }
+    } label: {
       HStack(alignment: .center, spacing: 12) {
-        NavigationLink {
-          NativeMediaServerDetailPage(
-            session: session,
-            server: ep.server ?? resolvedServer,
-            itemID: ep.itemId,
-            fallbackTitle: ep.title,
-            fallbackItemType: ep.itemType,
-            fallbackPoster: ep.thumb ?? ep.poster ?? parentDetail.backdrop
-          )
-        } label: {
-          HStack(alignment: .center, spacing: 12) {
-            Text("\(ep.episodeNumber ?? (index + 1))")
-              .font(.subheadline.weight(.semibold).monospacedDigit())
-              .foregroundStyle(.primary.opacity(0.60))
-              .frame(width: 26)
+        Text("\(trackNum)")
+          .font(.subheadline.weight(.semibold).monospacedDigit())
+          .foregroundStyle(.primary.opacity(0.55))
+          .frame(width: 28, alignment: .center)
 
-            VStack(alignment: .leading, spacing: 3) {
-              Text(ep.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-              if let dur = ep.formattedDuration {
-                Text(dur)
-                  .font(.caption2)
-                  .foregroundStyle(.primary.opacity(0.55))
-              }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(ep.title)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          if let artistLine {
+            Text(artistLine)
+              .font(.caption)
+              .foregroundStyle(.primary.opacity(0.58))
+              .lineLimit(1)
           }
-          .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("native-mediaserver-episode-row-\(ep.itemId)")
+        .frame(maxWidth: .infinity, alignment: .leading)
 
-        Button {
-          Task { await playEpisodeAt(index: index) }
-        } label: {
-          Image(systemName: "play.circle.fill")
-            .font(.system(size: 30))
-            .foregroundStyle(appearance.accentColor)
-            .frame(width: 38, height: 38)
+        if let dur = ep.formattedTrackDuration {
+          Text(dur)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.primary.opacity(0.58))
         }
-        .buttonStyle(.plain)
-        .disabled(isLaunchingPlayback)
-        .accessibilityLabel("播放 \(ep.title)")
-        .accessibilityIdentifier("native-mediaserver-episode-play-\(ep.itemId)")
+
+        Image(systemName: "play.circle.fill")
+          .font(.system(size: 24))
+          .foregroundStyle(appearance.accentColor)
+          .frame(width: 32, height: 32)
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 11)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(isLaunchingPlayback)
+    .accessibilityLabel("播放 \(ep.title)")
+    .accessibilityIdentifier("native-mediaserver-episode-row-\(ep.itemId)")
+    .contextMenu {
+      Button {
+        Task { await playEpisodeAt(index: index) }
+      } label: {
+        Label("播放", systemImage: "play.fill")
+      }
+      NavigationLink {
+        NativeMediaServerDetailPage(
+          session: session,
+          server: ep.server ?? resolvedServer,
+          itemID: ep.itemId,
+          fallbackTitle: ep.title,
+          fallbackItemType: ep.itemType,
+          fallbackPoster: ep.poster ?? ep.thumb ?? parentDetail.poster
+        )
+      } label: {
+        Label("查看曲目详情", systemImage: "info.circle")
       }
     }
   }
@@ -2604,12 +2738,21 @@ struct NativeMediaServerDetailPage: View {
   private func metadataLineParts(_ detail: MediaServerItemDetailDTO) -> [String] {
     var parts: [String] = []
     if let year = detail.yearText, !year.isEmpty { parts.append(year) }
-    if let dur = detail.formattedDuration { parts.append(dur) }
+    if detail.kind == .audio {
+      if let dur = detail.formattedTrackDuration { parts.append(dur) }
+    } else if let dur = detail.formattedDuration {
+      parts.append(dur)
+    }
     if detail.kind == .series {
       if let sc = detail.seasonCount, sc > 0 { parts.append("共 \(sc) 季") }
       if let ec = detail.episodeCount, ec > 0 { parts.append("\(ec) 集") }
     } else if detail.kind == .season, let ec = detail.episodeCount ?? detail.childCount, ec > 0 {
       parts.append("共 \(ec) 集")
+    } else if detail.kind == .musicAlbum,
+      let count = (episodes.isEmpty ? (detail.childCount ?? detail.episodeCount) : episodes.count),
+      count > 0
+    {
+      parts.append("共 \(count) 首")
     } else if detail.kind == .boxSet,
       let count = detail.childCount ?? (collectionItems.isEmpty ? nil : collectionItems.count),
       count > 0
@@ -2654,10 +2797,14 @@ struct NativeMediaServerDetailPage: View {
 
   private func primaryPlayLabel(_ detail: MediaServerItemDetailDTO) -> String {
     if detail.kind.isDirectlyPlayable {
-      if let resume = detail.resumePositionMs, resume > 30_000 {
-        return "继续播放"
-      }
-      return "立即播放"
+      let hasResume =
+        if detail.kind == .audio {
+          detail.played != true
+            && ((detail.resumePositionMs ?? 0) > 1_000 || (detail.playedPercentage ?? 0) > 1)
+        } else {
+          (detail.resumePositionMs ?? 0) > 30_000
+        }
+      return hasResume ? "继续播放" : "立即播放"
     }
     if detail.kind == .series || detail.kind == .season {
       if let target = nextPlayableEpisodeIndex(), episodes.indices.contains(target) {
@@ -2668,7 +2815,16 @@ struct NativeMediaServerDetailPage: View {
       }
       return detail.kind == .season ? "播放本季" : "开始播放"
     }
-    if detail.kind == .musicAlbum { return "播放全部" }
+    if detail.kind == .musicAlbum {
+      if let target = nextPlayableEpisodeIndex(), episodes.indices.contains(target) {
+        let ep = episodes[target]
+        let isResuming =
+          ep.played != true
+          && ((ep.resumePositionMs ?? 0) > 1_000 || (ep.playedPercentage ?? 0) > 1)
+        if isResuming { return "继续播放" }
+      }
+      return "播放全部"
+    }
     return "立即播放"
   }
 
@@ -2722,7 +2878,13 @@ struct NativeMediaServerDetailPage: View {
   }
 
   private func nextPlayableEpisodeIndex() -> Int? {
-    if let resumeIdx = episodes.firstIndex(where: {
+    if detail?.kind == .musicAlbum {
+      if let resumeIdx = episodes.firstIndex(where: {
+        $0.played != true && (($0.resumePositionMs ?? 0) > 1_000 || ($0.playedPercentage ?? 0) > 1)
+      }) {
+        return resumeIdx
+      }
+    } else if let resumeIdx = episodes.firstIndex(where: {
       ($0.resumePositionMs ?? 0) > 30_000 && $0.played != true
     }) {
       return resumeIdx
@@ -2737,15 +2899,23 @@ struct NativeMediaServerDetailPage: View {
 
   /// 构造保留服务端顺序的同季或专辑队列。
   private func makeEpisodeQueue() -> [MediaPlaybackQueueItem] {
-    episodes.map { ep in
-      MediaPlaybackQueueItem(
+    let isAlbum = detail?.kind == .musicAlbum
+    let albumTitle = isAlbum ? detail?.title : nil
+    let albumArtist = isAlbum ? detail?.resolvedArtist : nil
+    return episodes.map { ep in
+      let rawArt =
+        isAlbum ? (ep.poster ?? ep.thumb ?? detail?.poster) : (ep.thumb ?? ep.poster)
+      return MediaPlaybackQueueItem(
         itemId: ep.itemId,
         title: ep.title,
         server: ep.server ?? resolvedServer,
         artworkURL: NativeMediaPlaybackLauncher.proxiedArtworkURL(
-          session: session, raw: ep.thumb ?? ep.poster
+          session: session, raw: rawArt
         )?.absoluteString,
-        subtitle: ep.episodeCode
+        artist: isAlbum ? (ep.resolvedArtist ?? albumArtist) : nil,
+        album: albumTitle,
+        subtitle: isAlbum ? (ep.resolvedArtist ?? albumTitle) : ep.episodeCode,
+        durationMs: ep.durationMs
       )
     }
   }
@@ -3136,6 +3306,7 @@ struct NativeMediaServerDetailPage: View {
       ).value
       guard isCurrentDetailLoad(loadID) else { return }
       detail = loaded
+      isLoadingTracks = loaded.kind == .musicAlbum
       if let fav = loaded.favorite {
         isFavorited = fav
       }
@@ -3595,19 +3766,7 @@ struct NativeMediaServerDetailPage: View {
       }
 
     case .musicAlbum:
-      if let endpoint = try? APIEndpoint(
-        path: ["mediaserver", "season-episodes"],
-        query: [
-          URLQueryItem(name: "itemid", value: loaded.itemId),
-          URLQueryItem(name: "server", value: srv),
-        ]
-      ),
-        let tracks = try? await session.request(
-          endpoint, as: [MediaServerBrowseItemDTO].self, requiring: .init(category: .library)
-        ).value, isCurrentDetailLoad(loadID)
-      {
-        episodes = tracks
-      }
+      await loadMusicAlbumTracks(for: loaded, server: srv, loadID: loadID)
 
     case .boxSet:
       if let endpoint = try? APIEndpoint(
@@ -3627,6 +3786,71 @@ struct NativeMediaServerDetailPage: View {
 
     default:
       break
+    }
+  }
+
+  /// 读取音乐专辑下的全部曲目：本地库与 Emby/Jellyfin 按 `parent_id` 分页浏览 `Audio` 子项（对齐 Web），Navidrome 走 `/mediaserver/season-episodes` 并在浏览为空时自动兜底。
+  private func loadMusicAlbumTracks(
+    for album: MediaServerItemDetailDTO,
+    server srv: String,
+    loadID: UUID
+  ) async {
+    defer {
+      if isCurrentDetailLoad(loadID) {
+        isLoadingTracks = false
+      }
+    }
+    if MediaServerAlbumTrackLoader.prefersSeasonEpisodesEndpoint(serverType: album.serverType) {
+      if let endpoint = try? APIEndpoint(
+        path: ["mediaserver", "season-episodes"],
+        query: [
+          URLQueryItem(name: "itemid", value: album.itemId),
+          URLQueryItem(name: "server", value: srv),
+        ]
+      ),
+        let tracks = try? await session.request(
+          endpoint, as: [MediaServerBrowseItemDTO].self, requiring: .init(category: .library)
+        ).value, isCurrentDetailLoad(loadID)
+      {
+        episodes = MediaServerAlbumTrackLoader.filterAndSortTracks(tracks)
+      }
+      return
+    }
+
+    var collected: [MediaServerBrowseItemDTO] = []
+    var startIndex = 0
+    for _ in 0..<20 {
+      guard isCurrentDetailLoad(loadID) else { return }
+      let query = MediaServerAlbumTrackLoader.browseQueryItems(
+        server: srv, albumID: album.itemId, startIndex: startIndex, limit: 100
+      )
+      guard let endpoint = try? APIEndpoint(path: ["mediaserver", "browse"], query: query),
+        let page = try? await session.request(
+          endpoint, as: MediaServerBrowsePageDTO.self, requiring: .init(category: .library)
+        ).value, isCurrentDetailLoad(loadID)
+      else { break }
+      collected.append(contentsOf: page.items)
+      guard page.hasMore, page.nextStartIndex > startIndex else { break }
+      startIndex = page.nextStartIndex
+    }
+
+    var resolved = MediaServerAlbumTrackLoader.filterAndSortTracks(collected)
+    if resolved.isEmpty, isCurrentDetailLoad(loadID),
+      let fallbackEP = try? APIEndpoint(
+        path: ["mediaserver", "season-episodes"],
+        query: [
+          URLQueryItem(name: "itemid", value: album.itemId),
+          URLQueryItem(name: "server", value: srv),
+        ]
+      ),
+      let fallbackTracks = try? await session.request(
+        fallbackEP, as: [MediaServerBrowseItemDTO].self, requiring: .init(category: .library)
+      ).value, isCurrentDetailLoad(loadID)
+    {
+      resolved = MediaServerAlbumTrackLoader.filterAndSortTracks(fallbackTracks)
+    }
+    if isCurrentDetailLoad(loadID) {
+      episodes = resolved
     }
   }
 
@@ -3796,6 +4020,12 @@ struct NativeMediaServerDetailSkeletonView: View {
     VStack(alignment: .leading, spacing: 0) {
       VStack(alignment: .center, spacing: isCompactLandscape ? 5 : 10) {
         Spacer(minLength: isCompactLandscape ? 44 : 0)
+
+        if kind.isMusic {
+          let coverSize: CGFloat = isCompactLandscape ? 96 : (isWide ? 196 : 168)
+          NativeSkeletonBlock(width: coverSize, height: coverSize, cornerRadius: 20)
+            .padding(.bottom, isCompactLandscape ? 2 : 6)
+        }
 
         if let fallbackTitle,
           !fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

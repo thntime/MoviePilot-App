@@ -324,6 +324,7 @@ class MoviePilotRepository internal constructor(
     private var inFlightAgentPolicy: Pair<Long, CompletableDeferred<AgentGlobalPolicyDto?>>? = null
     private var cachedDiscoveryServers: TimedSessionCache<List<Pair<String, String>>>? = null
     private var inFlightDiscoveryServers: Pair<Long, CompletableDeferred<List<Pair<String, String>>>>? = null
+    private var cachedActiveMediaServerClients: TimedSessionCache<List<MediaServerClientDto>>? = null
     private var cachedMediaServers: TimedSessionCache<List<ServiceConfigDto>>? = null
     private var inFlightMediaServers: Pair<Long, CompletableDeferred<List<ServiceConfigDto>>>? = null
 
@@ -335,6 +336,7 @@ class MoviePilotRepository internal constructor(
     private fun invalidateMediaServerDiscoveryCache() = synchronized(sessionLock) {
         cachedDiscoveryServers = null
         inFlightDiscoveryServers = null
+        cachedActiveMediaServerClients = null
         cachedMediaServers = null
         inFlightMediaServers = null
     }
@@ -359,6 +361,8 @@ class MoviePilotRepository internal constructor(
     var cachedInstalledPlugins: List<PluginItemDto>? = null
     @Volatile
     var cachedMarketPlugins: List<PluginItemDto>? = null
+    @Volatile
+    private var legacyPluginMarketSession: SessionState.Authenticated? = null
 
     /** 清空当前会话内存数据缓存（在登出、切换实例或遗忘实例时调用）。 */
     fun clearSessionCaches() {
@@ -372,6 +376,7 @@ class MoviePilotRepository internal constructor(
         cachedSettingsSummary = null
         cachedInstalledPlugins = null
         cachedMarketPlugins = null
+        legacyPluginMarketSession = null
         siteIconCache.clear()
         siteIconNegativeCache.clear()
         mediaLogoCache.clear()
@@ -383,6 +388,7 @@ class MoviePilotRepository internal constructor(
             inFlightAgentPolicy = null
             cachedDiscoveryServers = null
             inFlightDiscoveryServers = null
+            cachedActiveMediaServerClients = null
             cachedMediaServers = null
             inFlightMediaServers = null
         }
@@ -460,6 +466,7 @@ class MoviePilotRepository internal constructor(
             inFlightAgentPolicy = null
             cachedDiscoveryServers = null
             inFlightDiscoveryServers = null
+            cachedActiveMediaServerClients = null
             cachedMediaServers = null
             inFlightMediaServers = null
             siteIconCache.clear()
@@ -471,6 +478,7 @@ class MoviePilotRepository internal constructor(
             _pluginInstalledListSync.value = null
             cachedInstalledPlugins = null
             cachedMarketPlugins = null
+            legacyPluginMarketSession = null
             val serverUrl = when (next) {
                 is SessionState.Authenticated -> next.serverUrl
                 is SessionState.NeedsLogin -> next.serverUrl
@@ -1438,13 +1446,16 @@ class MoviePilotRepository internal constructor(
             } else captureAuthFailureHandler(url, auth.token)
             onAuthFailure to transport.captureCookieRequest(url, auth.token)
         }
+        // 全部已认证 API 请求统一附带客户端设备上下文头（X-MP-Client-Id 等），
+        // 让服务端在浏览、详情等代客户端向媒体服务器发起的请求上也能识别真实设备身份。
+        val requestHeaders = playbackProgressReporter.clientHeaders() + extraHeaders
         val resp = runCatching {
             transport.execute(
                 url = url,
                 method = method,
                 token = auth.token,
                 body = body,
-                extraHeaders = extraHeaders,
+                extraHeaders = requestHeaders,
                 readTimeoutSeconds = readTimeoutSeconds,
                 callTimeoutSeconds = callTimeoutSeconds,
                 cancellable = cancellable,
@@ -2765,6 +2776,15 @@ class MoviePilotRepository internal constructor(
                     parseOnDefault {
                         extractArray(resp?.body).mapNotNull { el ->
                             val obj = el.asObj() ?: return@mapNotNull null
+                            val itemServerType = obj.str("server_type")?.takeIf { it.isNotBlank() } ?: srvType
+                            if (isMusicContinueWatchingItem(
+                                    type = obj.str("type") ?: obj.str("media_type"),
+                                    itemType = obj.str("item_type"),
+                                    serverType = itemServerType,
+                                )
+                            ) {
+                                return@mapNotNull null
+                            }
                             ContinueWatchingItem(
                                 id = obj.str("id") ?: obj.str("item_id") ?: "",
                                 title = obj.str("title") ?: obj.str("name") ?: "",
@@ -2776,7 +2796,7 @@ class MoviePilotRepository internal constructor(
                                 ),
                                 percent = (obj.dbl("percent") ?: 0.0).roundToInt().coerceIn(0, 100),
                                 server = obj.str("server") ?: srv,
-                                serverType = obj.str("server_type")?.takeIf { it.isNotBlank() } ?: srvType,
+                                serverType = itemServerType,
                                 type = obj.str("type") ?: "电视剧",
                                 link = obj.str("link"),
                                 played = obj.strictBoolean("played"),
@@ -3778,6 +3798,29 @@ class MoviePilotRepository internal constructor(
                 }
                 if (resServer.isNotBlank()) {
                     server = resServer
+                }
+                // 核对返回的外部媒体服务器是否仍处于启用状态（MoviePilot Local 为后端实时鉴权投影，无需额外核对）：
+                // 已禁用外部服务器（如 Emby）不继续显示入库/播放入口，若本地媒体库已启用则自动精确回查本地条目并切换直放来源。
+                if (server.isNotBlank() && !server.equals("MoviePilot Local", ignoreCase = true)) {
+                    val activeClients = fetchActiveMediaServerClientsOrNull()
+                    if (activeClients != null && activeClients.none { it.name.equals(server, ignoreCase = true) }) {
+                        inLib = false
+                        server = ""
+                        serverType = ""
+                        itemId = ""
+                        val localClient = activeClients.firstOrNull {
+                            it.name == "MoviePilot Local" || it.type.equals("local", ignoreCase = true)
+                        }
+                        if (localClient != null) {
+                            val localHit = resolveLocalLibraryFallbackMatch(item, mtype, localClient.name)
+                            if (localHit != null) {
+                                inLib = true
+                                itemId = localHit.first
+                                server = localHit.second
+                                serverType = "local"
+                            }
+                        }
+                    }
                 }
                 val parsedSubscribed = statusObj.bool("subscribed")
                 if (parsedSubscribed != null) {
@@ -6003,192 +6046,6 @@ class MoviePilotRepository internal constructor(
         require(json.parseToJsonElement(reply.body).asObj()?.strictBoolean("success") == true)
     }
 
-    /** 解包显式空值和真实策略表，缺少 value 或损坏响应时禁止写入。 */
-    suspend fun readScrapingPolicy(owner: Any): Result<ScrapingPolicy> = runCatching {
-        val raw = systemObject(owner, "setting", "ScrapingSwitchs").getValue("value")
-        ScrapingPolicy(owner, if (raw == JsonNull) JsonObject(emptyMap()) else raw as JsonObject)
-    }
-
-    /** 回写前核对最新值和管理员身份，部分保存后仅重试尚未生效的行。 */
-    suspend fun saveScrapingPolicy(policy: ScrapingPolicy, draft: Map<String, String>): Result<ScrapingPolicy> = runCatching {
-        val owner = policy.owner
-        val latest = readScrapingPolicy(owner).getOrThrow()
-        val music = musicEnabled.value
-        val payload = policy.update(draft, latest, music) ?: return@runCatching latest
-        writeSystemValue(owner, listOf("setting", "ScrapingSwitchs"), payload)
-        val saved = readScrapingPolicy(owner).getOrThrow()
-        check(policy.update(draft, saved, music) == null)
-        saved
-    }
-
-    /** 模块标识由服务端返回，旧后端缺少模块配置时只编辑已提供的环境项。 */
-    suspend fun readSystemPolicy(owner: Any): Result<SystemPolicy> = runCatching {
-        val env = systemObject(owner, "env")
-        val catalog = if ("MODULE_ENABLE" in env) systemObject(owner, "module-settings").getValue("modules") as JsonArray
-            else JsonArray(emptyList())
-        SystemPolicy(owner, env, catalog)
-    }
-
-    /** 仅发一次差量，再读回确认。失败时保留原基线以便重试未生效字段。 */
-    suspend fun saveSystemPolicy(policy: SystemPolicy, draft: Map<String, String>): Result<SystemPolicy> = runCatching {
-        val owner = policy.owner
-        val latest = readSystemPolicy(owner).getOrThrow()
-        val patch = policy.patch(draft, latest, resourceSearchEnabled.value)
-        if (patch.isEmpty()) return@runCatching latest
-        require(canConfigureSystem(owner))
-        val reply = authedRequest(listOf("system", "env"), method = "POST", body = patch.toString(),
-            expectedSettingsOwner = owner).getOrThrow()
-        require(canConfigureSystem(owner) && reply.status in 200..299)
-        require(json.parseToJsonElement(reply.body).asObj()?.strictBoolean("success") == true)
-        val saved = readSystemPolicy(owner).getOrThrow()
-        check(policy.patch(draft, saved, resourceSearchEnabled.value).isEmpty())
-        saved
-    }
-
-    /** 调用 `POST /api/v1/llm/manage`，透传服务端 `message` 以便准确提示失败原因。 */
-    private suspend fun llmManageRequest(
-        owner: Any,
-        target: String,
-        action: String,
-        params: JsonObject = JsonObject(emptyMap()),
-    ): JsonObject {
-        require(canConfigureSystem(owner))
-        val payload = buildJsonObject {
-            put("target", target)
-            put("action", action)
-            put("params", params)
-        }
-        val reply = authedRequest(
-            listOf("llm", "manage"),
-            method = "POST",
-            body = payload.toString(),
-            cancellable = true,
-            expectedSettingsOwner = owner,
-        ).getOrThrow()
-        require(canConfigureSystem(owner) && reply.status in 200..299)
-        val envelope = json.parseToJsonElement(reply.body) as JsonObject
-        if (envelope.strictBoolean("success") != true) {
-            throw IllegalStateException((envelope["message"] as? JsonPrimitive)?.content.orEmpty().ifBlank { "操作失败" })
-        }
-        return envelope
-    }
-
-    /** 查询全部 LLM 提供商目录及当前授权状态。 */
-    suspend fun listLlmProviders(owner: Any): Result<List<LlmProviderInfo>> = runCatching {
-        val data = llmManageRequest(owner, "", "list_providers")["data"] as? JsonArray ?: JsonArray(emptyList())
-        data.mapNotNull { (it as? JsonObject)?.let(LlmProviderInfo::fromJson) }
-    }
-
-    /** 按当前草稿查询指定供应商的可用模型目录。 */
-    suspend fun listLlmModels(
-        owner: Any,
-        providerId: String,
-        draft: Map<String, String>,
-        forceRefresh: Boolean,
-    ): Result<LlmModelCatalogData> = runCatching {
-        val params = buildJsonObject {
-            put("force_refresh", forceRefresh)
-            put("use_proxy", draft["LLM_USE_PROXY"] == "true")
-            listOf(
-                "LLM_API_KEY" to "api_key",
-                "LLM_BASE_URL" to "base_url",
-                "LLM_BASE_URL_PRESET" to "base_url_preset",
-                "LLM_USER_AGENT" to "user_agent",
-            ).forEach { (draftKey, paramKey) ->
-                val value = draft[draftKey].orEmpty().trim()
-                if (value.isNotEmpty()) put(paramKey, value)
-            }
-        }
-        val data = llmManageRequest(owner, providerId, "list_models", params)["data"] as? JsonObject
-            ?: throw IllegalStateException("获取模型列表失败")
-        LlmModelCatalogData.fromJson(data)
-    }
-
-    /** 启动指定供应商的 OAuth / 设备码授权会话。 */
-    suspend fun startLlmAuth(owner: Any, providerId: String, methodId: String): Result<LlmProviderAuthSession> = runCatching {
-        val params = buildJsonObject { put("method", methodId) }
-        val data = llmManageRequest(owner, providerId, "start_auth", params)["data"] as? JsonObject
-            ?: throw IllegalStateException("发起授权失败")
-        LlmProviderAuthSession.fromJson(data)
-    }
-
-    /** 查询或轮询授权会话进度；浏览器 OAuth 使用只读 `auth_status`。 */
-    suspend fun checkLlmAuth(
-        owner: Any,
-        providerId: String,
-        session: LlmProviderAuthSession,
-    ): Result<LlmProviderAuthSession> = runCatching {
-        val params = buildJsonObject { put("session_id", session.sessionId) }
-        val data = llmManageRequest(owner, providerId, session.pollActionName, params)["data"] as? JsonObject
-            ?: throw IllegalStateException("检查授权状态失败")
-        session.merging(LlmProviderAuthSession.fromJson(data))
-    }
-
-    /** 断开指定供应商的已保存 OAuth 授权。 */
-    suspend fun disconnectLlmAuth(owner: Any, providerId: String): Result<Unit> = runCatching {
-        llmManageRequest(owner, providerId, "disconnect")
-    }
-
-    /** 使用当前冻结配置快照执行一次最小 LLM 可用性测试。 */
-    suspend fun testLlmConnection(owner: Any, snapshot: LlmSettingsSnapshot): Result<LlmTestResult> = runCatching {
-        val data = llmManageRequest(owner, snapshot.provider, "test", snapshot.toTestParams())["data"] as? JsonObject
-        LlmTestResult.fromJson(data)
-    }
-
-    /** 读取已配置的外部 MCP 服务器列表。 */
-    suspend fun fetchAgentMcpServers(owner: Any): Result<List<AgentMcpServerConfig>> = runCatching {
-        require(canConfigureSystem(owner))
-        val reply = authedRequest(
-            listOf("message", "agent", "mcp", "servers"),
-            expectedSettingsOwner = owner,
-        ).getOrThrow()
-        require(canConfigureSystem(owner) && reply.status in 200..299)
-        val envelope = json.parseToJsonElement(reply.body) as JsonObject
-        if (envelope.strictBoolean("success") != true) {
-            throw IllegalStateException((envelope["message"] as? JsonPrimitive)?.content.orEmpty().ifBlank { "读取 MCP 服务器失败" })
-        }
-        val servers = (envelope["data"] as? JsonObject)?.get("servers") as? JsonArray ?: JsonArray(emptyList())
-        servers.mapNotNull { (it as? JsonObject)?.let(AgentMcpServerConfig::fromJson) }
-    }
-
-    /** 保存外部 MCP 服务器列表。 */
-    suspend fun saveAgentMcpServers(owner: Any, servers: List<AgentMcpServerConfig>): Result<Unit> = runCatching {
-        require(canConfigureSystem(owner))
-        val payload = buildJsonObject {
-            put("servers", JsonArray(servers.map { it.toJson() }))
-        }
-        val reply = authedRequest(
-            listOf("message", "agent", "mcp", "servers"),
-            method = "POST",
-            body = payload.toString(),
-            expectedSettingsOwner = owner,
-        ).getOrThrow()
-        require(canConfigureSystem(owner) && reply.status in 200..299)
-        val envelope = json.parseToJsonElement(reply.body) as JsonObject
-        if (envelope.strictBoolean("success") != true) {
-            throw IllegalStateException((envelope["message"] as? JsonPrimitive)?.content.orEmpty().ifBlank { "MCP 配置保存失败" })
-        }
-    }
-
-    /** 测试单个 MCP 服务器连接并返回发现的工具清单。 */
-    suspend fun testAgentMcpServer(owner: Any, server: AgentMcpServerConfig): Result<AgentMcpTestResult> = runCatching {
-        require(canConfigureSystem(owner))
-        val payload = buildJsonObject { put("server", server.toJson()) }
-        val reply = authedRequest(
-            listOf("message", "agent", "mcp", "servers", "test"),
-            method = "POST",
-            body = payload.toString(),
-            cancellable = true,
-            expectedSettingsOwner = owner,
-        ).getOrThrow()
-        require(canConfigureSystem(owner) && reply.status in 200..299)
-        val envelope = json.parseToJsonElement(reply.body) as JsonObject
-        if (envelope.strictBoolean("success") != true) {
-            throw IllegalStateException((envelope["message"] as? JsonPrimitive)?.content.orEmpty().ifBlank { "MCP 连接测试失败" })
-        }
-        AgentMcpTestResult.fromJson(envelope["data"] as? JsonObject)
-    }
-
     /** 站点系统配置仅供当前实例的超级管理员使用。 */
     fun canConfigureSites(owner: Any): Boolean = synchronized(sessionLock) {
         canManageSites(owner) && (_session.value as? SessionState.Authenticated)?.identity?.isSuperuser == true
@@ -6760,7 +6617,10 @@ class MoviePilotRepository internal constructor(
             body = next.toString(), expectedSettingsOwner = owner).getOrNull() ?: return false
         val ok = response.status in 200..299 && canManageMediaServers(owner) &&
             runCatching { json.parseToJsonElement(response.body).asObj()?.strictBoolean("success") }.getOrNull() == true
-        if (ok) invalidateMediaServerDiscoveryCache()
+        if (ok) {
+            invalidateMediaServerDiscoveryCache()
+            contentScopeKey?.let { ContentInvalidationTracker.mark(it, setOf(InvalidatedContentKind.Library)) }
+        }
         return ok
     }
 
@@ -8505,7 +8365,15 @@ class MoviePilotRepository internal constructor(
         fetchPluginsOrNull(installedOnly = installedOnly, forceRefresh = forceRefresh).orEmpty()
 
     /** 查询已安装或市场插件列表；失败返回 null，旧数据不被伪装成空成功结果。 */
-    suspend fun fetchPluginsOrNull(installedOnly: Boolean, forceRefresh: Boolean = false): List<PluginItemDto>? {
+    suspend fun fetchPluginsOrNull(installedOnly: Boolean, forceRefresh: Boolean = false): List<PluginItemDto>? =
+        fetchPluginsInternal(installedOnly, forceRefresh, forceMarket = false)
+
+    /** 兼容旧版服务端的插件列表读取；仅市场强制刷新透传旧接口支持的 force 参数。 */
+    private suspend fun fetchPluginsInternal(
+        installedOnly: Boolean,
+        forceRefresh: Boolean,
+        forceMarket: Boolean,
+    ): List<PluginItemDto>? {
         val expectedSession = capturePluginFormSession() ?: return null
         val auth = synchronized(sessionLock) { pluginFormAuth(expectedSession) } ?: return null
         val installedReadTicket = if (installedOnly) {
@@ -8535,7 +8403,10 @@ class MoviePilotRepository internal constructor(
         }
         /** 固定插件会话执行列表请求，过期后忽略其结果。 */
         suspend fun pluginRequest(
-            segments: List<String>, query: List<Pair<String, String>> = emptyList(), trailingSlash: Boolean = false,
+            segments: List<String>,
+            query: List<Pair<String, String>> = emptyList(),
+            trailingSlash: Boolean = false,
+            timeoutSeconds: Long? = null,
         ): NativeHttpResponse? {
             return try {
                 currentCoroutineContext().ensureActive()
@@ -8546,6 +8417,8 @@ class MoviePilotRepository internal constructor(
                     trailingSlash = trailingSlash,
                     expectedSession = auth,
                     cancellable = true,
+                    readTimeoutSeconds = timeoutSeconds,
+                    callTimeoutSeconds = timeoutSeconds,
                 ).getOrThrow()
                 currentCoroutineContext().ensureActive()
                 response.takeIf { isPluginFormSessionCurrent(expectedSession) }
@@ -8560,8 +8433,12 @@ class MoviePilotRepository internal constructor(
             val listDeferred = async {
                 pluginRequest(
                     segments = listOf("plugin"),
-                    query = listOf("state" to state),
+                    query = buildList {
+                        add("state" to state)
+                        if (!installedOnly && forceMarket) add("force" to "true")
+                    },
                     trailingSlash = true,
+                    timeoutSeconds = if (!installedOnly && forceMarket) 300L else null,
                 )
             }
             val remotesDeferred = async {
@@ -8712,6 +8589,12 @@ class MoviePilotRepository internal constructor(
     ): PluginMarketPage? {
         val expected = capturePluginFormSession() ?: return null
         val auth = synchronized(sessionLock) { pluginFormAuth(expected) } ?: return null
+        if (page == 1 && refresh == PluginMarketRefresh.NONE) {
+            val cachedLegacy = synchronized(sessionLock) {
+                if (pluginFormAuth(expected) === auth && legacyPluginMarketSession === auth) cachedMarketPlugins else null
+            }
+            if (cachedLegacy != null) return legacyPluginMarketPage(query, cachedLegacy)
+        }
         val timeout = if (page == 1 && refresh == PluginMarketRefresh.UPSTREAM) 300L else null
         val response = authedRequest(
             listOf("plugin", "market", "page"), query = query.parameters(page, refresh),
@@ -8719,7 +8602,23 @@ class MoviePilotRepository internal constructor(
             readTimeoutSeconds = timeout, callTimeoutSeconds = timeout,
         ).getOrNull() ?: return null
         currentCoroutineContext().ensureActive()
-        if (!isPluginFormSessionCurrent(expected) || response.status !in 200..299) return null
+        if (!isPluginFormSessionCurrent(expected)) return null
+        if (page == 1 && response.status in setOf(404, 405)) {
+            synchronized(sessionLock) {
+                if (pluginFormAuth(expected) === auth) legacyPluginMarketSession = auth
+            }
+            // 已发布服务端尚未提供分页市场接口，回退旧市场清单并在本地完成筛选、排序。
+            val legacy = fetchPluginsInternal(
+                installedOnly = false,
+                forceRefresh = refresh != PluginMarketRefresh.NONE,
+                forceMarket = refresh == PluginMarketRefresh.UPSTREAM,
+            ) ?: return null
+            return legacyPluginMarketPage(query, legacy)
+        }
+        if (response.status !in 200..299) return null
+        synchronized(sessionLock) {
+            if (legacyPluginMarketSession === auth) legacyPluginMarketSession = null
+        }
         val root = extractObject(response.body) ?: return null
         val options = root["options"].asObj()
         if (page == 1 && options == null) return null
@@ -9107,6 +9006,73 @@ class MoviePilotRepository internal constructor(
         }
     }
 
+    /** 20 秒短时缓存读取已启用媒体服务器列表；仅在网络/HTTP 失败时返回 null，合法空列表返回 emptyList。 */
+    private suspend fun fetchActiveMediaServerClientsOrNull(): List<MediaServerClientDto>? {
+        val now = System.currentTimeMillis()
+        val startingGen = synchronized(sessionLock) {
+            val cached = cachedActiveMediaServerClients
+            if (cached != null && cached.generation == sessionGeneration && now - cached.fetchedAtMs < 20_000L) {
+                return cached.value
+            }
+            sessionGeneration
+        }
+        val resp = authedRequest(listOf("mediaserver", "clients"), cancellable = true).getOrNull() ?: return null
+        if (resp.status !in 200..299) return null
+        val clients = parseOnDefault {
+            extractArray(resp.body).mapNotNull { el ->
+                val obj = el.asObj() ?: return@mapNotNull null
+                val name = obj.str("name") ?: return@mapNotNull null
+                MediaServerClientDto(name = name, type = obj.str("type").orEmpty())
+            }
+        }
+        synchronized(sessionLock) {
+            if (sessionGeneration == startingGen) {
+                cachedActiveMediaServerClients = TimedSessionCache(startingGen, clients, System.currentTimeMillis())
+            }
+        }
+        return clients
+    }
+
+    private fun normalizeLocalMatchTitle(value: String?): String =
+        value.orEmpty().trim().lowercase().filter { it.isLetterOrDigit() }
+
+    /** 当外部媒体服务器已禁用且内置本地媒体库启用时，按片名、年份和类型回查唯一本地条目。 */
+    private suspend fun resolveLocalLibraryFallbackMatch(
+        item: MediaCardItem,
+        mtype: String,
+        localServerName: String,
+    ): Pair<String, String>? {
+        val cleanTitle = item.title.trim()
+        if (cleanTitle.isEmpty()) return null
+        val query = buildList {
+            add("keyword" to cleanTitle.take(120))
+            add("server" to localServerName)
+            add("limit" to "10")
+            if (mtype == "电影" || mtype == "电视剧") add("type" to mtype)
+        }
+        val resp = authedRequest(listOf("mediaserver", "search"), query = query, cancellable = true).getOrNull() ?: return null
+        if (resp.status !in 200..299) return null
+        val targetTitles = setOfNotNull(
+            normalizeLocalMatchTitle(item.title).takeIf { it.isNotEmpty() },
+        )
+        val targetYear = item.year.trim()
+        val matched = parseOnDefault {
+            extractArray(resp.body).mapNotNull { el ->
+                val obj = el.asObj() ?: return@mapNotNull null
+                val resolvedId = (obj.str("item_id") ?: obj.str("id")).orEmpty().trim()
+                if (resolvedId.isEmpty()) return@mapNotNull null
+                val candType = obj.str("type").orEmpty().trim()
+                if (candType.isNotEmpty() && candType != mtype) return@mapNotNull null
+                val candTitle = normalizeLocalMatchTitle(obj.str("title"))
+                if (candTitle.isEmpty() || candTitle !in targetTitles) return@mapNotNull null
+                val candYear = obj.str("year").orEmpty().trim()
+                if (targetYear.isNotEmpty() && candYear.isNotEmpty() && candYear != targetYear) return@mapNotNull null
+                resolvedId to (obj.str("server")?.takeIf { it.isNotBlank() } ?: localServerName)
+            }
+        }
+        return matched.singleOrNull()
+    }
+
     /** 并发拉取媒体服务器同步范围内的媒体库列表（`GET /api/v1/mediaserver/library?server=...&hidden=true`；未指定 server 时自动并发遍历已配置服务器聚合）。 */
     suspend fun fetchMediaServerLibraries(server: String? = null): List<MediaServerLibraryDto> {
         val targetServers = if (!server.isNullOrBlank()) {
@@ -9270,6 +9236,10 @@ class MoviePilotRepository internal constructor(
             tmdbId = obj.int("tmdbid") ?: obj.int("tmdb_id") ?: obj.str("tmdb_id")?.toIntOrNull(),
             mediaId = obj.str("media_id"),
             favorite = obj.strictBoolean("favorite"),
+            artist = obj.str("artist").orEmpty(),
+            album = obj.str("album").orEmpty(),
+            discNumber = obj.int("disc_number"),
+            trackNumber = obj.int("track_number"),
         )
     }
 
@@ -9498,6 +9468,10 @@ class MoviePilotRepository internal constructor(
                 playUrl = obj.str("play_url")?.takeIf { it.isNotBlank() },
                 canPlay = obj.bool("can_play") ?: false,
                 favorite = obj.strictBoolean("favorite"),
+                artist = obj.str("artist").orEmpty(),
+                album = obj.str("album").orEmpty(),
+                discNumber = obj.int("disc_number"),
+                trackNumber = obj.int("track_number"),
             )
         } ?: return null
 
@@ -9638,6 +9612,72 @@ class MoviePilotRepository internal constructor(
         ).getOrNull() ?: return emptyList()
         if (resp.status !in 200..299) return emptyList()
         return extractArray(resp.body).mapNotNull { parseMediaServerBrowseItem(it, defaultServer = server) }
+    }
+
+    /**
+     * 查询媒体服务器音乐专辑下的全部音频曲目（与 Web 本地/Emby/Navidrome 契约对齐）：
+     * - Navidrome 优先调用 `GET /api/v1/mediaserver/season-episodes`；
+     * - MoviePilot Local / Emby / Jellyfin / Plex 等服务分页调用 `GET /api/v1/mediaserver/browse?parent_id=...&item_type=Audio`；
+     * - 若 browse 返回空，再回退 `season-episodes` 兼容旧服务。
+     */
+    suspend fun fetchMediaServerAlbumTracks(
+        albumId: String,
+        server: String,
+        serverType: String = "",
+    ): List<MediaServerBrowseItemDto> {
+        val cleanAlbumId = albumId.trim()
+        val cleanServer = server.trim()
+        if (cleanAlbumId.isEmpty() || cleanServer.isEmpty()) return emptyList()
+
+        if (prefersSeasonEpisodesForAlbumTracks(serverType)) {
+            val direct = fetchMediaServerSeasonEpisodes(seriesId = cleanAlbumId, server = cleanServer)
+            if (direct.isNotEmpty()) return filterAndSortAlbumTracks(direct)
+        }
+
+        val pageSize = 100
+        var startIndex = 0
+        val collected = mutableListOf<MediaServerBrowseItemDto>()
+        for (page in 0 until 20) {
+            val q = listOf(
+                "server" to cleanServer,
+                "parent_id" to cleanAlbumId,
+                "item_type" to "Audio",
+                "start_index" to startIndex.toString(),
+                "limit" to pageSize.toString(),
+            )
+            val resp = authedRequest(
+                segments = listOf("mediaserver", "browse"),
+                query = q,
+                cancellable = true,
+            ).getOrNull() ?: break
+            if (resp.status !in 200..299) break
+            val parsed = parseOnDefault {
+                val root = extractObject(resp.body) ?: return@parseOnDefault MediaServerBrowsePageDto()
+                val rawItems = root["items"].asArr() ?: extractArray(resp.body)
+                val total = root.int("total_count") ?: root.int("total") ?: rawItems.size
+                val hasMore = root.bool("has_more") ?: (startIndex + rawItems.size < total)
+                val items = rawItems.mapNotNull { el -> parseMediaServerBrowseItem(el, defaultServer = cleanServer) }
+                MediaServerBrowsePageDto(
+                    items = items,
+                    totalCount = total,
+                    hasMore = hasMore,
+                    nextStartIndex = root.int("next_start_index") ?: (startIndex + rawItems.size),
+                )
+            }
+            if (parsed.items.isEmpty()) break
+            collected += parsed.items
+            if (!parsed.hasMore || parsed.nextStartIndex <= startIndex) break
+            startIndex = parsed.nextStartIndex
+        }
+
+        val sorted = filterAndSortAlbumTracks(collected)
+        if (sorted.isNotEmpty()) return sorted
+
+        if (!prefersSeasonEpisodesForAlbumTracks(serverType)) {
+            val fallback = fetchMediaServerSeasonEpisodes(seriesId = cleanAlbumId, server = cleanServer)
+            if (fallback.isNotEmpty()) return filterAndSortAlbumTracks(fallback)
+        }
+        return emptyList()
     }
 
     /** 为继续观看等单集播放入口补全同季分集列表与当前条目索引；非单集或不足两集返回 null。 */
@@ -11482,6 +11522,25 @@ class MoviePilotRepository internal constructor(
         /** AI 附件单文件上限，与后端 Web Agent 上传合同保持一致（32 MiB）。 */
         const val AGENT_ATTACHMENT_MAX_BYTES: Long = 32L * 1024L * 1024L
 
+        private val MUSIC_CONTINUE_WATCHING_TYPES = setOf(
+            "音乐", "音频", "music", "audio", "musicalbum", "musicartist", "track",
+        )
+
+        /** 判断继续观看条目是否属于音乐或音频内容（继续观看栏目仅展示影视条目）。 */
+        fun isMusicContinueWatchingItem(
+            type: String? = null,
+            itemType: String? = null,
+            serverType: String? = null,
+        ): Boolean {
+            if (listOf(type, itemType).any {
+                    it?.trim()?.lowercase() in MUSIC_CONTINUE_WATCHING_TYPES
+                }
+            ) {
+                return true
+            }
+            return serverType?.trim()?.lowercase() == "navidrome"
+        }
+
         /** 判断附件字节数是否符合非空且不超过统一上限的上传合同。 */
         fun isAgentAttachmentSizeAllowed(size: Long): Boolean =
             size in 1L..AGENT_ATTACHMENT_MAX_BYTES
@@ -11673,6 +11732,62 @@ class MoviePilotRepository internal constructor(
             val unplayedIdx = episodes.indexOfFirst { !it.played }
             if (unplayedIdx >= 0) return unplayedIdx
             return 0
+        }
+
+        /** Navidrome 专辑曲目优先走 `season-episodes` 接口，其余服务优先走 `browse?parent_id=...`。 */
+        fun prefersSeasonEpisodesForAlbumTracks(serverType: String): Boolean =
+            serverType.trim().equals("navidrome", ignoreCase = true)
+
+        /** 过滤去重专辑音频曲目；仅当存在显式碟片/曲目号时按 `(disc, track)` 稳定排序，否则保留服务端顺序。 */
+        fun filterAndSortAlbumTracks(items: List<MediaServerBrowseItemDto>): List<MediaServerBrowseItemDto> {
+            val audioOnly = items.filter { it.isAudioTrack || it.type.isBlank() }
+            val source = if (audioOnly.isNotEmpty()) {
+                audioOnly
+            } else {
+                items.filterNot {
+                    it.isMusicAlbum ||
+                        it.type.equals("Series", ignoreCase = true) ||
+                        it.type.equals("Season", ignoreCase = true) ||
+                        it.type.equals("Folder", ignoreCase = true) ||
+                        it.type.equals("BoxSet", ignoreCase = true)
+                }
+            }
+            val seen = HashSet<String>(source.size)
+            val deduped = source.filter { it.itemId.isNotBlank() && seen.add(it.itemId) }
+            val hasExplicitTrackOrder = deduped.any { it.effectiveTrackNumber != null || it.effectiveDiscNumber != null }
+            if (!hasExplicitTrackOrder) return deduped
+            return deduped
+                .withIndex()
+                .sortedWith(
+                    compareBy<IndexedValue<MediaServerBrowseItemDto>>(
+                        { it.value.effectiveDiscNumber ?: 1 },
+                        { it.value.effectiveTrackNumber ?: Int.MAX_VALUE },
+                        { it.index },
+                    ),
+                )
+                .map { it.value }
+        }
+
+        /** 专辑智能续播定位（对齐 Web 1 秒 / 1% 阈值）：优先继续有播放进度的曲目，否则从首曲开始。 */
+        fun smartNextPlayableTrackIndex(tracks: List<MediaServerBrowseItemDto>): Int? {
+            if (tracks.isEmpty()) return null
+            val resumingIdx = tracks.indexOfFirst { it.resumePositionMs >= 1_000L || it.playedPercentage > 1.0 }
+            return if (resumingIdx >= 0) resumingIdx else 0
+        }
+
+        /** 将音轨毫秒时长格式化为与 Web 曲目表一致的 `m:ss` 或 `h:mm:ss` 字符串。 */
+        fun formatTrackDurationMs(durationMs: Long?): String? {
+            val ms = durationMs?.takeIf { it > 0L } ?: return null
+            val totalSeconds = (ms / 1_000L).toInt()
+            if (totalSeconds <= 0) return null
+            val hours = totalSeconds / 3600
+            val minutes = (totalSeconds % 3600) / 60
+            val seconds = totalSeconds % 60
+            return if (hours > 0) {
+                "%d:%02d:%02d".format(hours, minutes, seconds)
+            } else {
+                "%d:%02d".format(minutes, seconds)
+            }
         }
 
         private val SUBSCRIBE_QUALITY_ALIASES = mapOf(

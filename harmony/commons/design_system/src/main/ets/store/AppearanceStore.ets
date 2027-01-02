@@ -114,22 +114,19 @@ export interface ExtraDiscoverRecommendMeta {
 }
 
 export const DEFAULT_DISCOVER_MODULES: CustomModulePref[] = [
-  { id: 'continue', title: '继续观看', enabled: true },
   { id: 'movies', title: '热门电影', enabled: true },
   { id: 'tvs', title: '热门剧集', enabled: true },
   { id: 'trending', title: '本周趋势', enabled: true },
   { id: 'douban_music', title: '热门音乐', enabled: true },
   { id: 'douban_showing', title: '豆瓣热映', enabled: false },
   { id: 'douban_top250', title: '豆瓣 Top250', enabled: false },
-  { id: 'latest', title: '最新入库', enabled: true },
-  { id: 'favorites', title: '我的收藏', enabled: true },
-  { id: 'libraries', title: '我的媒体库', enabled: true },
   { id: 'categories', title: '分类浏览', enabled: true }
 ];
 
 export const DEFAULT_DASHBOARD_MODULES: CustomModulePref[] = [
   { id: 'medals', title: '社区勋章', enabled: true },
   { id: 'media_stats', title: '媒体库统计', enabled: true },
+  { id: 'diagnostics', title: '系统诊断', enabled: true },
   { id: 'storage', title: '存储空间', enabled: true },
   { id: 'downloader', title: '下载器', enabled: true },
   { id: 'memory', title: '内存占用', enabled: true },
@@ -610,7 +607,21 @@ export class HarmonyAppearanceStore {
       }
       for (let i = 0; i < fallback.length; i++) {
         if (!seen.has(fallback[i].id)) {
-          out.push({ id: fallback[i].id, title: fallback[i].title, enabled: fallback[i].enabled });
+          const added: CustomModulePref = {
+            id: fallback[i].id,
+            title: fallback[i].title,
+            enabled: fallback[i].enabled
+          };
+          if (dashboard && added.id === 'diagnostics') {
+            const storageIdx = out.findIndex((m: CustomModulePref) => m.id === 'storage');
+            if (storageIdx >= 0) {
+              out.splice(storageIdx, 0, added);
+            } else {
+              out.push(added);
+            }
+          } else {
+            out.push(added);
+          }
         }
       }
       return out;
